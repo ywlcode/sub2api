@@ -8,7 +8,12 @@ import (
 
 // Each canonical record is tokenized independently. Appending a new turn cannot
 // move an earlier record's BPE boundary or invalidate its measured usage anchor.
-func (e *Engine) promptParts(body []byte, hint string) (parts []string, protocol, layout, identity string, opaque int, opaqueHashes [][32]byte, reason string) {
+func (e *Engine) promptPartsTrace(body []byte, hint string, shape *traceShape) (parts []string, protocol, layout, identity string, opaque int, opaqueHashes [][32]byte, reason string) {
+	var trace *shapeCapture
+	if shape != nil {
+		*shape = traceShape{}
+		trace = newShapeCapture(e)
+	}
 	var root map[string]json.RawMessage
 	if json.Unmarshal(body, &root) != nil {
 		reason = "invalid_json"
@@ -41,6 +46,10 @@ func (e *Engine) promptParts(body []byte, hint string) (parts []string, protocol
 			reason = "invalid_prompt"
 			return false
 		}
+		if trace != nil && len(controls) > 0 {
+			start := trace.before("controls", []any{value}, false)
+			trace.after(start, "controls", data, false)
+		}
 		parts = append(parts, string(data)+"\n")
 		return true
 	}
@@ -58,6 +67,10 @@ func (e *Engine) promptParts(body []byte, hint string) (parts []string, protocol
 			reason = "invalid_prompt"
 			return false
 		}
+		start := 0
+		if trace != nil {
+			start = trace.before(field, promptItems(value, split), sanitize)
+		}
 		if sanitize {
 			var err error
 			value, err = e.normalizeContent(value, &opaque, 0, &opaqueHashes)
@@ -66,19 +79,19 @@ func (e *Engine) promptParts(body []byte, hint string) (parts []string, protocol
 				return false
 			}
 		}
-		items, array := value.([]any)
-		if split && array && len(items) > maxAttemptPoints {
+		items := promptItems(value, split)
+		if split && len(items) > maxAttemptPoints {
 			reason = "fingerprint_limit"
 			return false
 		}
-		if !split || !array {
-			items = []any{value}
-		}
-		for _, item := range items {
+		for i, item := range items {
 			data, err := canonicalJSON(item)
 			if err != nil {
 				reason = "invalid_prompt"
 				return false
+			}
+			if trace != nil {
+				trace.after(start+i, field, data, sanitize)
 			}
 			parts = append(parts, string(data)+"\n")
 		}
@@ -117,7 +130,17 @@ func (e *Engine) promptParts(body []byte, hint string) (parts []string, protocol
 	_ = decodeExactJSON(root["prompt_cache_key"], &cacheIdentity)
 	data, _ := json.Marshal(cacheIdentity)
 	identity = string(data)
+	if trace != nil {
+		*shape = trace.shape
+	}
 	return
+}
+
+func promptItems(value any, split bool) []any {
+	if items, ok := value.([]any); split && ok {
+		return items
+	}
+	return []any{value}
 }
 
 func (e *Engine) normalizeContent(value any, opaque *int, depth int, hashes *[][32]byte) (any, error) {
@@ -191,8 +214,8 @@ func (e *Engine) recordDigest(prior [32]byte, record []byte) [32]byte {
 	return e.digest(value[:])
 }
 
-// ObserveOutput retains only a chained fingerprint. It does not retain response
-// content, invent missing SSE output, or commit anything before success.
+// ObserveOutput fingerprints the first complete output. Trace metadata follows
+// the same normalization and installation as the prediction's output anchor.
 func (a *Attempt) ObserveOutput(raw []byte) bool {
 	if a == nil || a.SkipReason != "" || len(raw) > a.engine.MaxBodyBytes() {
 		return false
@@ -200,6 +223,17 @@ func (a *Attempt) ObserveOutput(raw []byte) bool {
 	var items []any
 	if decodeExactJSON(raw, &items) != nil || len(items) == 0 {
 		return false
+	}
+	var trace *shapeCapture
+	if a.captureTrace {
+		a.engine.mu.Lock()
+		capture, seed := a.traceSlot && !a.OutputIndexed, a.traceInput.end
+		a.engine.mu.Unlock()
+		if capture {
+			trace = newShapeCapture(a.engine)
+			trace.shape.base, trace.shape.end = seed, seed
+			trace.before("output", items, true)
+		}
 	}
 	var hashes [][32]byte
 	value, err := a.engine.normalizeContent(items, new(int), 0, &hashes)
@@ -211,10 +245,13 @@ func (a *Attempt) ObserveOutput(raw []byte) bool {
 		return false
 	}
 	hash := a.recordHash
-	for _, item := range normalized {
+	for i, item := range normalized {
 		data, err := canonicalJSON(item)
 		if err != nil {
 			return false
+		}
+		if trace != nil {
+			trace.after(i, "output", data, true)
 		}
 		hash = a.engine.recordDigest(hash, append(data, '\n'))
 	}
@@ -234,5 +271,8 @@ func (a *Attempt) ObserveOutput(raw []byte) bool {
 	a.reserved += len(hashes)
 	a.engine.retainedPoints += len(hashes)
 	a.outputHash, a.OutputIndexed = hash, true
+	if trace != nil && a.traceSlot {
+		a.traceOutput = trace.shape
+	}
 	return true
 }

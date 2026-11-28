@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/promptcache"
+	"github.com/Wei-Shaw/sub2api/internal/site"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
@@ -71,7 +72,14 @@ func (s *promptCacheShadowState) init(cfg *config.Config) {
 		}
 		s.workers = make(chan struct{}, concurrency)
 		var err error
-		s.engine, err = promptcache.New(promptcache.Options{TTL: time.Duration(settings.TTLSeconds) * time.Second, MinPrefixTokens: settings.MinPrefixTokens, PrefixTokensStep: settings.PrefixTokensStep, MaxEntries: settings.MaxEntries, MaxBodyBytes: settings.MaxBodyBytes})
+		s.engine, err = promptcache.New(promptcache.Options{
+			TTL:              time.Duration(settings.TTLSeconds) * time.Second,
+			MinPrefixTokens:  settings.MinPrefixTokens,
+			PrefixTokensStep: settings.PrefixTokensStep,
+			MaxEntries:       settings.MaxEntries,
+			MaxBodyBytes:     settings.MaxBodyBytes,
+			TraceFullHits:    cfg.Site.EffectiveMode() == site.Primary,
+		})
 		if err != nil {
 			logger.L().Warn("prompt_cache.shadow_disabled", zap.String("reason", "random_source_unavailable"))
 			return
@@ -489,6 +497,10 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 	committed := false
 	if a.attempt != nil {
 		p := a.attempt
+		// A later trace can reference this instance's observation even if its upstream cache count is unknown.
+		if id := p.ObservationID(); id > 0 {
+			fields = append(fields, zap.Uint64("shadow_observation_id", id))
+		}
 		fields = append(fields,
 			zap.Bool("output_prefix_indexed", p.OutputIndexed),
 			zap.Int("opaque_blocks", p.OpaqueBlocks),
@@ -531,6 +543,12 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 			)
 			if known {
 				fields = append(fields, zap.Int("cache_read_error_tokens", predicted-cached), zap.Float64("upstream_cache_hit_rate", float64(cached)/float64(input)), zap.Float64("simulated_cache_hit_rate", float64(predicted)/float64(input)))
+			}
+			if comparable && predicted == input {
+				// Freeze the trace for the async writer before CommitUsage releases the attempt.
+				if trace := p.FullHitTrace(input); trace != nil {
+					fields = append(fields, zap.Any("full_hit_trace", trace))
+				}
 			}
 		} else {
 			fields = append(fields, zap.Any("simulated_cache_read_tokens", nil))

@@ -2,6 +2,8 @@
 
 仅观测 OpenAI 平台，不修改用户计费、额度、调度或响应。boscserver 是当前观测节点，ecosserver、xs199 不启用。离线工具只读本地 JSONL/gzip，使用 Python 3.9+ 标准库，不保存提示词或请求标识。
 
+主站出现模拟命中数恰好等于输入数时，可用[100% 命中的来源与分块对照](full-hit-diagnostics.md)核对实际被选中的历史请求、是否包含旧输出，以及两轮从哪一块开始不同。
+
 ```bash
 python3 -B deploy/prompt-cache-shadow/analyze.py --account-id 130 --json shadow.jsonl.gz
 python3 -B -m unittest discover -s deploy/prompt-cache-shadow -p 'test_*.py' -v

@@ -18,6 +18,7 @@ import (
 )
 
 type Options struct {
+	TraceFullHits                                               bool // Primary-only, bounded diagnostics; never consulted by Compare.
 	TTL                                                         time.Duration
 	MinPrefixTokens, PrefixTokensStep, MaxEntries, MaxBodyBytes int
 }
@@ -60,11 +61,13 @@ type point struct {
 	hash   [32]byte
 	tokens int
 	anchor bool
+	record uint16 // 1-based canonical part, shared by its token checkpoints.
 }
 type entry struct {
 	key              [32]byte
 	expires, written time.Time
 	inputTokens      int
+	origin           traceOrigin // Process-local; old/restored entries deliberately have no origin.
 }
 
 type Engine struct {
@@ -77,6 +80,7 @@ type Engine struct {
 	instanceID          string
 	retainedPoints      int
 	stateRevision       uint64
+	trace               *traceHistory
 }
 
 type prefixCache struct {
@@ -99,6 +103,9 @@ func New(options Options) (*Engine, error) {
 	accountLimit := max(1, opts.MaxEntries/4)
 	anchorLimit := min(100000, opts.MaxEntries/10)
 	e := &Engine{options: opts, prefixCache: newPrefixCache(accountLimit), shared: newPrefixCache(opts.MaxEntries - accountLimit - anchorLimit), warm: newPrefixCache(min(10000, max(16, opts.MaxEntries))), anchors: newPrefixCache(anchorLimit), opaqueSeen: newPrefixCache(min(10000, opts.MaxEntries))}
+	if opts.TraceFullHits {
+		e.trace = newTraceHistory()
+	}
 	if _, err := rand.Read(e.secret[:]); err != nil {
 		return nil, err
 	}
@@ -128,6 +135,7 @@ func (e *Engine) RoutingFingerprint(session, conversation string) string {
 // Attempt contains fingerprints only and freezes the lookup before submission.
 // Concurrent requests cannot claim their own future cache writes as hits.
 type Attempt struct {
+	traceAttempt
 	engine                                                      *Engine
 	points                                                      []point
 	accountNamespace, sharedNamespace, warmNamespace            [32]byte
@@ -166,7 +174,13 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 		a.SkipReason = "body_limit"
 		return a
 	}
-	parts, protocol, layout, identity, opaque, opaqueHashes, reason := e.promptParts(body, scope.Protocol)
+	shape := a.beginTrace()
+	defer func() {
+		if a.SkipReason != "" {
+			a.releaseTraceSlot()
+		}
+	}()
+	parts, protocol, layout, identity, opaque, opaqueHashes, reason := e.promptPartsTrace(body, scope.Protocol, shape)
 	a.Protocol, a.Layout = protocol, layout
 	a.OpaqueBlocks = opaque
 	if reason != "" {
@@ -187,7 +201,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 	a.warmNamespace = e.digest(warm)
 	h := hmac.New(sha256.New, e.secret[:])
 	var token [8]byte
-	for _, part := range parts {
+	for index, part := range parts {
 		ids, err := encode(part)
 		if err != nil {
 			a.SkipReason = "tokenizer_error"
@@ -207,7 +221,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				}
 				var hash [32]byte
 				copy(hash[:], h.Sum(nil))
-				a.points = append(a.points, point{hash: hash, tokens: n})
+				a.points = append(a.points, point{hash: hash, tokens: n, record: uint16(index + 1)})
 			}
 		}
 		a.recordHash = e.recordDigest(a.recordHash, []byte(part))
@@ -217,7 +231,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				a.SkipReason = "fingerprint_limit"
 				return a
 			}
-			a.points = append(a.points, point{hash: a.recordHash, tokens: a.EstimatedInputTokens, anchor: true})
+			a.points = append(a.points, point{hash: a.recordHash, tokens: a.EstimatedInputTokens, anchor: true, record: uint16(index + 1)})
 		}
 	}
 	a.CacheableInputTokens = a.EstimatedInputTokens
@@ -246,6 +260,9 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 	// Freeze immediately before submission, after tokenization. A concurrent
 	// successful request may have refreshed a prefix while we were encoding.
 	now = now.Add(time.Since(start))
+	if a.traceID != 0 {
+		a.traceLookupAt = now
+	}
 	_, seen := e.warm.lookup(a.warmNamespace, now)
 	a.AccountEvictions, a.SharedEvictions, a.WarmStateEvictions = e.evictions, e.shared.evictions, e.warm.evictions
 	a.AccountLiveEvictions, a.AccountExpiredReclaims = e.liveEvictions, e.expiredReclaims
@@ -271,6 +288,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				continue
 			}
 			a.MatchedPrefixTokens = a.points[i].tokens
+			a.rememberLocalMatch(a.points[i], item, "account")
 			a.CacheAge = now.Sub(item.written)
 			a.Decision = "hit"
 			break
@@ -288,6 +306,9 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				continue
 			}
 			a.SharedPrefixTokens = a.points[i].tokens
+			if a.SharedPrefixTokens > a.MatchedPrefixTokens {
+				a.rememberLocalMatch(a.points[i], item, "shared")
+			}
 			break
 		}
 	}
@@ -301,6 +322,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 		if item, ok := e.anchors.lookup(key, now); ok && item.inputTokens >= e.options.MinPrefixTokens {
 			if item.inputTokens > a.MatchedInputTokens {
 				a.MatchedInputTokens, a.MeasuredAnchorAge = item.inputTokens, now.Sub(item.written)
+				a.rememberMeasuredMatch(p, item, "protected")
 			}
 		} else if elem := e.anchors.entries[key]; elem != nil {
 			item, _ := elem.Value.(entry)
@@ -311,10 +333,12 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 		for _, candidate := range []struct {
 			cache *prefixCache
 			ns    [32]byte
-		}{{&e.prefixCache, a.accountNamespace}, {&e.shared, a.sharedNamespace}} {
+			name  string
+		}{{&e.prefixCache, a.accountNamespace, "account"}, {&e.shared, a.sharedNamespace, "shared"}} {
 			if item, ok := candidate.cache.lookup(e.key(candidate.ns, p.hash), now); ok && item.inputTokens >= e.options.MinPrefixTokens {
 				if item.inputTokens > a.MatchedInputTokens {
 					a.MatchedInputTokens, a.MeasuredAnchorAge = item.inputTokens, now.Sub(item.written)
+					a.rememberMeasuredMatch(p, item, candidate.name)
 				}
 			}
 		}
@@ -354,6 +378,8 @@ func (a *Attempt) CommitUsage(inputTokens, outputTokens int, now time.Time) (com
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.stateRevision++
+		a.saveTraceSource(inputTokens, outputTokens, now)
+		inputOrigin := a.inputOrigin()
 		// Warmth describes the user's logical model cache, independent of an
 		// upstream account, routing key or evictable prefix.
 		e.warm.put(a.warmNamespace, now, 0)
@@ -364,28 +390,30 @@ func (a *Attempt) CommitUsage(inputTokens, outputTokens int, now time.Time) (com
 			}
 			if p.anchor {
 				key := e.key(a.sharedNamespace, p.hash)
-				anchorMeasured := measured
+				anchorMeasured, origin := measured, inputOrigin
 				if item, ok := e.anchors.lookup(key, now); ok {
-					anchorMeasured = max(anchorMeasured, item.inputTokens)
+					if item.inputTokens >= anchorMeasured {
+						anchorMeasured, origin = item.inputTokens, item.origin
+					}
 				}
 				// Successful continued use renews the measured prefix, matching
 				// the ordinary index TTL. Failed requests cannot renew it.
 				if anchorMeasured >= e.options.MinPrefixTokens {
-					e.anchors.putMeasured(key, now, e.options.TTL, anchorMeasured)
+					e.anchors.putOrigin(key, now, e.options.TTL, anchorMeasured, origin)
 				}
 			}
-			e.putMeasured(e.key(a.accountNamespace, p.hash), now, e.options.TTL, measured)
-			e.shared.putMeasured(e.key(a.sharedNamespace, p.hash), now, e.options.TTL, measured)
+			e.putOrigin(e.key(a.accountNamespace, p.hash), now, e.options.TTL, measured, inputOrigin)
+			e.shared.putOrigin(e.key(a.sharedNamespace, p.hash), now, e.options.TTL, measured, inputOrigin)
 		}
 		if a.OutputIndexed && inputTokens > 0 && outputTokens >= 0 && outputTokens <= int(^uint(0)>>1)-inputTokens {
 			for _, candidate := range []struct {
 				cache *prefixCache
 				ns    [32]byte
 			}{{&e.prefixCache, a.accountNamespace}, {&e.shared, a.sharedNamespace}} {
-				candidate.cache.putMeasured(e.key(candidate.ns, a.outputHash), now, e.options.TTL, inputTokens+outputTokens)
+				candidate.cache.putOrigin(e.key(candidate.ns, a.outputHash), now, e.options.TTL, inputTokens+outputTokens, inputOrigin.output())
 			}
 			if inputTokens+outputTokens >= e.options.MinPrefixTokens {
-				e.anchors.putMeasured(e.key(a.sharedNamespace, a.outputHash), now, e.options.TTL, inputTokens+outputTokens)
+				e.anchors.putOrigin(e.key(a.sharedNamespace, a.outputHash), now, e.options.TTL, inputTokens+outputTokens, inputOrigin.output())
 			}
 		}
 		for _, key := range a.opaqueKeys {
@@ -409,6 +437,7 @@ func (a *Attempt) Release() {
 		e := a.engine
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		a.releaseTraceLocked()
 		e.retainedPoints -= a.reserved
 		a.reserved = 0
 		a.points = nil
@@ -457,16 +486,24 @@ func (e *prefixCache) put(key [32]byte, now time.Time, ttl time.Duration) {
 	e.putMeasured(key, now, ttl, 0)
 }
 func (e *prefixCache) putMeasured(key [32]byte, now time.Time, ttl time.Duration, measured int) {
+	e.putOrigin(key, now, ttl, measured, 0)
+}
+
+func (e *prefixCache) putOrigin(key [32]byte, now time.Time, ttl time.Duration, measured int, origin traceOrigin) {
 	if e.limit <= 0 {
 		return
 	}
-	item := entry{key: key, written: now, inputTokens: measured}
+	item := entry{key: key, written: now, inputTokens: measured, origin: origin}
 	if ttl > 0 {
 		item.expires = now.Add(ttl)
 	}
 	if elem := e.entries[key]; elem != nil {
 		if prior, ok := elem.Value.(entry); ok {
-			item.inputTokens = max(item.inputTokens, prior.inputTokens)
+			// A refresh must preserve the writer of the retained positive maximum,
+			// including an unknown origin restored from an older snapshot.
+			if prior.inputTokens > 0 && prior.inputTokens >= item.inputTokens {
+				item.inputTokens, item.origin = prior.inputTokens, prior.origin
+			}
 		}
 		elem.Value = item
 		e.lru.MoveToFront(elem)

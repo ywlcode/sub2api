@@ -310,6 +310,8 @@ jobs:
       - run: bash -n .github/release-tools/release-images.sh
       - run: bash -n deploy/upgrade-k3s.sh
       - run: python -m unittest discover -s deploy/tests -p 'test_upgrade_k3s.py'
+      - name: Test prompt-cache observation reports
+        run: python -B -m unittest discover -s deploy/prompt-cache-shadow -p 'test_*.py'
       - name: Install checksum-pinned Kustomize for offline gateway rendering
         run: |
           mkdir -p "$RUNNER_TEMP/sub2api-kustomize"
