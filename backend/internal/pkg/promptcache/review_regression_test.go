@@ -75,7 +75,10 @@ func TestShadowReviewSnapshotToleratesSmallClockRollback(t *testing.T) {
 		}
 		for _, cache := range []*prefixCache{&next.prefixCache, &next.shared, &next.anchors, &next.warm} {
 			for _, elem := range cache.entries {
-				item := elem.Value.(entry)
+				item, ok := elem.Value.(entry)
+				if !ok {
+					t.Fatal("invalid restored entry type")
+				}
 				if item.written.After(now) || !item.expires.IsZero() && item.expires.After(now.Add(next.options.TTL)) {
 					t.Fatal("restoration retained future age or extended TTL")
 				}
