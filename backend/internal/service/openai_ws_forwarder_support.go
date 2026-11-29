@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -76,27 +77,33 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		prewarmPayload[k] = v
 	}
 	prewarmPayload["generate"] = false
-	prewarmPayloadJSON := payloadAsJSONBytes(prewarmPayload)
-	// wsjson.Write adds a newline. The extra generate=false field may exceed
-	// the limit even when the validated main request fits exactly.
-	if decision.Reason == openAIOAuthWSSSEAccelerationReason && int64(len(prewarmPayloadJSON))+1 > s.openAIWSSSEMaxPayloadBytes() {
-		return errOpenAIWSSSEPayloadTooLarge
+	maxBytes := int64(math.MaxInt64)
+	if decision.Reason == openAIOAuthWSSSEAccelerationReason {
+		maxBytes = s.openAIWSSSEMaxPayloadBytes()
 	}
-
-	if err := s.acquireOpenAIRPMForSend(ctx, account); err != nil {
+	// This control frame has no shadow observer. The size guard and the
+	// synchronous writer can borrow the encoder output until the write returns.
+	var payloadBytes int
+	err := encodeOpenAIWSSSEPayload(prewarmPayload, maxBytes, func(encoded []byte) error {
+		if err := s.acquireOpenAIRPMForSend(ctx, account); err != nil {
+			return err
+		}
+		frame := lease.conn.mapFrame(encoded)
+		payloadBytes = len(frame)
+		if err := lease.WriteJSONWithContextTimeout(ctx, frame, s.openAIWSWriteTimeout()); err != nil {
+			lease.MarkBroken()
+			logOpenAIWSModeInfo(
+				"prewarm_write_fail account_id=%d conn_id=%s cause=%s",
+				account.ID, connID, truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
+			)
+			return wrapOpenAIWSFallback("prewarm_write", err)
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	if err := lease.WriteJSONWithContextTimeout(ctx, prewarmPayload, s.openAIWSWriteTimeout()); err != nil {
-		lease.MarkBroken()
-		logOpenAIWSModeInfo(
-			"prewarm_write_fail account_id=%d conn_id=%s cause=%s",
-			account.ID,
-			connID,
-			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
-		)
-		return wrapOpenAIWSFallback("prewarm_write", err)
-	}
-	logOpenAIWSModeInfo("prewarm_write_sent account_id=%d conn_id=%s payload_bytes=%d", account.ID, connID, len(prewarmPayloadJSON))
+	logOpenAIWSModeInfo("prewarm_write_sent account_id=%d conn_id=%s payload_bytes=%d", account.ID, connID, payloadBytes)
 
 	prewarmResponseID := ""
 	prewarmEventCount := 0

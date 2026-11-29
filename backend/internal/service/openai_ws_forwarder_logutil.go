@@ -291,6 +291,13 @@ func estimateOpenAIWSPayloadValueSize(value any, depth int) int {
 		return len(v)
 	case []byte:
 		return len(v)
+	case json.Number:
+		return len(v)
+	case json.RawMessage:
+		if len(v) > openAIWSPayloadSizeEstimateMaxBytes {
+			return -1
+		}
+		return len(v)
 	case bool:
 		return 1
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
@@ -339,14 +346,9 @@ func estimateOpenAIWSPayloadValueSize(value any, depth int) int {
 		}
 		return total
 	default:
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return -1
-		}
-		if len(raw) > openAIWSPayloadSizeEstimateMaxBytes {
-			return -1
-		}
-		return len(raw)
+		// An unknown field (even inside a typed slice) may run a custom
+		// Marshaler over the entire input. Debug logging only needs an estimate.
+		return -1
 	}
 }
 

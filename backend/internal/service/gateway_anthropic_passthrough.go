@@ -762,13 +762,11 @@ func normalizeAnthropicCompatiblePromptUsage(usageNode gjson.Result, usage *Clau
 }
 
 func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
-	usage := &ClaudeUsage{}
-	if len(body) == 0 {
-		return usage
-	}
+	return parseClaudeUsageNode(gjson.GetBytes(body, "usage"))
+}
 
-	parsed := gjson.ParseBytes(body)
-	usageNode := parsed.Get("usage")
+func parseClaudeUsageNode(usageNode gjson.Result) *ClaudeUsage {
+	usage := &ClaudeUsage{}
 	if !usageNode.Exists() {
 		return usage
 	}

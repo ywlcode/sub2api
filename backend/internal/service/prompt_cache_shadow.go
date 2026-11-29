@@ -1,18 +1,19 @@
 package service
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -29,14 +30,19 @@ type promptCacheShadowState struct {
 	once   sync.Once
 	engine *promptcache.Engine
 	// Diagnostic work must not accumulate behind concurrent model requests.
-	workers              chan struct{}
-	log                  *promptcache.ObserverLog
-	closed               atomic.Bool
-	stopState, stateDone chan struct{}
-	stateRestored        bool
-	closeOnce            sync.Once
-	savedStateRevision   uint64
-	stateSaved           bool
+	workers               chan struct{}
+	encode                func(string, string) ([]uint, error)
+	liveJobs, outputSlots chan struct{}
+	stopJobs              chan struct{}
+	jobsMu                sync.Mutex // fences Add against shutdown; never held during computation
+	jobs                  sync.WaitGroup
+	log                   *promptcache.ObserverLog
+	closed                atomic.Bool
+	stopState, stateDone  chan struct{}
+	stateRestored         bool
+	closeOnce             sync.Once
+	savedStateRevision    uint64
+	stateSaved            bool
 	// Emit is replaceable by tests; production uses the independent file worker.
 	emit func([]zap.Field)
 }
@@ -68,11 +74,14 @@ func (s *promptCacheShadowState) init(cfg *config.Config) {
 			return
 		}
 		settings := cfg.Gateway.PromptCacheShadow
-		concurrency := settings.ComputeConcurrency
-		if concurrency <= 0 {
-			concurrency = 8
+		concurrency := shadowComputeSlots(settings.ComputeConcurrency, runtime.GOMAXPROCS(0))
+		if s.encode == nil {
+			s.encode = shadowEncode
 		}
 		s.workers = make(chan struct{}, concurrency)
+		s.liveJobs = make(chan struct{}, 256)
+		s.outputSlots = make(chan struct{}, concurrency)
+		s.stopJobs = make(chan struct{})
 		var err error
 		s.engine, err = promptcache.New(promptcache.Options{
 			TTL:              time.Duration(settings.TTLSeconds) * time.Second,
@@ -117,6 +126,12 @@ func (s *promptCacheShadowState) close() {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		s.once.Do(func() {})
+		s.jobsMu.Lock()
+		if s.stopJobs != nil {
+			close(s.stopJobs)
+		}
+		s.jobsMu.Unlock()
+		s.jobs.Wait() // drain submitted completions before the final snapshot and log close
 		if s.stopState != nil {
 			close(s.stopState)
 			<-s.stateDone
@@ -195,7 +210,13 @@ func (s *promptCacheShadowState) saveState(path string) error {
 
 type promptCacheShadowContextKey struct{}
 type promptCacheShadowAttempt struct {
-	mu                  sync.Mutex
+	mu       sync.Mutex // protects only handoffs; the background worker never takes this lock
+	job      *shadowLookupJob
+	finished bool
+	promptCacheShadowSample
+}
+
+type promptCacheShadowSample struct {
 	state               *promptCacheShadowState
 	engine              *promptcache.Engine
 	scope               promptcache.Scope
@@ -205,7 +226,6 @@ type promptCacheShadowAttempt struct {
 	transport, bodyView string
 	attempt             *promptcache.Attempt
 	captures            int
-	finished            bool
 	nativeCacheKnown    bool
 	nativeCacheTokens   int
 }
@@ -242,7 +262,7 @@ func (s *OpenAIGatewayService) beginPromptCacheShadow(ctx context.Context, c *gi
 }
 
 func newPromptCacheShadowAttempt(state *promptCacheShadowState, e *promptcache.Engine, c *gin.Context, account *Account) *promptCacheShadowAttempt {
-	a := &promptCacheShadowAttempt{state: state, engine: e, apiKeyID: getAPIKeyIDFromContext(c), groupID: getOpenAIGroupIDFromContext(c), platform: account.Platform, model: "unknown", transport: "unknown", bodyView: "unavailable"}
+	a := &promptCacheShadowAttempt{promptCacheShadowSample: promptCacheShadowSample{state: state, engine: e, apiKeyID: getAPIKeyIDFromContext(c), groupID: getOpenAIGroupIDFromContext(c), platform: account.Platform, model: "unknown", transport: "unknown", bodyView: "unavailable"}}
 	a.scope = promptcache.Scope{Tenant: fmt.Sprintf("key:%d/group:%d", a.apiKeyID, a.groupID), Platform: account.Platform, AccountID: account.ID}
 	if c != nil {
 		if key := getAPIKeyFromContext(c); key != nil && key.UserID > 0 {
@@ -263,23 +283,17 @@ func capturePromptCacheShadow(ctx context.Context, body []byte, transport string
 	a.capture(body, transport, "upstream_wire")
 }
 
-func capturePromptCacheShadowValue(ctx context.Context, value any, routingHeaders ...http.Header) {
+// Owned bytes may be read after the network writer returns; borrowed frames must never enter here.
+func capturePromptCacheShadowOwnedWire(ctx context.Context, raw []byte, headers http.Header) {
 	a, _ := ctx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
-	if a == nil {
-		return
-	}
-	var headers http.Header
-	if len(routingHeaders) > 0 {
-		headers = routingHeaders[0]
-	}
-	if raw, ok := value.(openAIWSPreparedJSON); ok {
+	if a != nil {
 		a.captureWire(raw, "ws", "upstream_wire", promptcache.ProtocolResponses, headers)
-		return
 	}
-	a.capturePrepared("ws", "upstream_wire", func() ([]byte, error) {
-		a.setWireScope(promptcache.ProtocolResponses, headers)
-		return json.Marshal(value)
-	})
+}
+
+func promptCacheShadowObserving(ctx context.Context) bool {
+	a, _ := ctx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
+	return a != nil
 }
 
 func (a *promptCacheShadowAttempt) capture(body []byte, transport, view string) {
@@ -287,13 +301,12 @@ func (a *promptCacheShadowAttempt) capture(body []byte, transport, view string) 
 }
 
 func (a *promptCacheShadowAttempt) captureWire(body []byte, transport, view, protocol string, headers http.Header) {
-	a.capturePrepared(transport, view, func() ([]byte, error) { a.setWireScope(protocol, headers); return body, nil })
-}
-
-// Called only from the admitted loader while the attempt mutex is held.
-func (a *promptCacheShadowAttempt) setWireScope(protocol string, headers http.Header) {
-	a.scope.Protocol = protocol
-	a.scope.RoutingFingerprint = a.engine.RoutingFingerprint(headers.Get("session_id"), headers.Get("conversation_id"))
+	wire := shadowWireScope{protocol, headers.Get("session_id"), headers.Get("conversation_id")}
+	if len(body) > a.engine.MaxBodyBytes() {
+		a.capturePrepared(transport, view, wire, shadowOversizeWire)
+		return
+	}
+	a.capturePrepared(transport, view, wire, func() ([]byte, error) { return body, nil })
 }
 
 func promptCacheShadowWireProtocol(path string) string {
@@ -310,107 +323,54 @@ func promptCacheShadowWireProtocol(path string) string {
 	}
 }
 
-// Admission covers body copies and serialization as well as tokenization. A
-// busy observer must not copy hundreds of large concurrent request bodies.
-func (a *promptCacheShadowAttempt) capturePrepared(transport, view string, load func() ([]byte, error)) {
+// Hand off only after the upload. This leaves memory bandwidth for the real
+// network write and overlaps calculation with the model. Non-net/http transports
+// may not invoke WroteRequest; returning from Do is their fallback signal.
+func preparePromptCacheShadowHTTP(request *http.Request) (*http.Request, func()) {
+	if request == nil || request.Method != http.MethodPost || request.GetBody == nil {
+		return request, func() {}
+	}
+	a, _ := request.Context().Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
 	if a == nil {
-		return
+		return request, func() {}
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.finished {
-		return
+	// Snapshot immutable metadata and the replay factory before handing the
+	// request to a transport. Never read the network reader or mutable headers.
+	protocol := ""
+	if request.URL != nil {
+		protocol = promptCacheShadowWireProtocol(request.URL.Path)
 	}
-	a.scope.Model, a.model = "", "unknown"
-	a.scope.Protocol, a.scope.RoutingFingerprint = "", ""
-	a.transport = transport
-	a.bodyView = view
-	a.captures++
-	a.nativeCacheKnown = false
-	a.nativeCacheTokens = 0
-	a.attempt.Release()
-	select {
-	case a.state.workers <- struct{}{}:
-		defer func() { <-a.state.workers }()
-	default:
-		a.attempt = &promptcache.Attempt{Decision: "skipped", SkipReason: "observer_busy"}
-		return
-	}
-	body, err := load()
-	if err != nil {
-		a.attempt = &promptcache.Attempt{Decision: "skipped", SkipReason: "wire_body_read_error"}
-		return
-	}
-	if len(body) > a.engine.MaxBodyBytes() {
-		a.attempt = &promptcache.Attempt{Decision: "skipped", SkipReason: "body_limit"}
-		return
-	}
-	model := gjson.GetBytes(body, "model").String()
-	if model != "" {
-		a.scope.Model, a.model = model, model
-	}
-	a.attempt = a.engine.Begin(a.scope, body, func(text string) ([]uint, error) {
-		codec, err := openAIInputTokensCodecForModel(model)
-		if err != nil {
-			return nil, err
-		}
-		var ids []uint
-		// Fixed UTF-8-safe chunks bound pathological single-token BPE work and
-		// temporary piece arrays. Chunk boundaries are an explicit approximation.
-		for len(text) > 0 {
-			end := min(len(text), 8192)
-			for end < len(text) && !utf8.RuneStart(text[end]) {
-				end--
-			}
-			part, _, err := codec.Encode(text[:end])
+	wire := shadowWireScope{protocol, request.Header.Get("session_id"), request.Header.Get("conversation_id")}
+	replay, size, limit := request.GetBody, request.ContentLength, int64(a.engine.MaxBodyBytes())+1
+	load := shadowOversizeWire
+	if size < limit {
+		load = func() ([]byte, error) {
+			reader, err := replay()
 			if err != nil {
 				return nil, err
 			}
-			ids = append(ids, part...)
-			text = text[end:]
+			defer func() { _ = reader.Close() }()
+			// Keep the hard read limit even if the replay has a different size.
+			if size > 0 {
+				var buf bytes.Buffer
+				buf.Grow(int(size) + bytes.MinRead)
+				_, err = buf.ReadFrom(io.LimitReader(reader, limit))
+				return buf.Bytes(), err
+			}
+			return io.ReadAll(io.LimitReader(reader, limit))
 		}
-		return ids, nil
-	}, time.Now())
+	}
+	sent := time.Now()
+	start := sync.OnceFunc(func() { a.capturePreparedAt("http", "upstream_wire", wire, load, sent) })
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			start()
+		}
+	}}
+	return request.WithContext(httptrace.WithClientTrace(request.Context(), trace)), start
 }
 
-func capturePromptCacheShadowHTTP(request *http.Request) {
-	if request == nil {
-		return
-	}
-	a, _ := request.Context().Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
-	if a == nil || request.Method != http.MethodPost {
-		return
-	}
-	if request.GetBody == nil {
-		return
-	}
-	a.capturePrepared("http", "upstream_wire", func() ([]byte, error) {
-		protocol := ""
-		if request.URL != nil {
-			protocol = promptCacheShadowWireProtocol(request.URL.Path)
-		}
-		a.setWireScope(protocol, request.Header)
-		reader, err := request.GetBody()
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = reader.Close() }()
-		// Reads an independent replay reader, never the body sent upstream.
-		return io.ReadAll(io.LimitReader(reader, int64(a.engine.MaxBodyBytes())+1))
-	})
-}
-
-func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardErr error) {
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.finished {
-		return
-	}
-	a.finished = true
-	defer a.attempt.Release()
+func (a *promptCacheShadowSample) record(u shadowReceipt) {
 	settings := a.engine.Options()
 	accountCapacity, sharedCapacity, warmCapacity := a.engine.CacheCapacities()
 	anchorCapacity, opaqueCapacity := a.engine.AnchorCapacities()
@@ -422,6 +382,8 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 		zap.String("prediction_basis", promptCacheShadowSimulationAlgorithm),
 		zap.String("legacy_prediction_basis", "local_prefix_anchors_v3"),
 		zap.String("mode", "observe_only"),
+		zap.String("lookup_timing", "async_at_submission"),
+		zap.Int("compute_slots", cap(a.state.workers)),
 		zap.String("instance_id", a.engine.InstanceID()),
 		zap.String("state_scope", "process"),
 		zap.Bool("state_persistent", a.state.stopState != nil),
@@ -446,15 +408,12 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 		zap.Int("measured_anchor_capacity", anchorCapacity),
 		zap.Int("opaque_history_capacity", opaqueCapacity),
 	}
-	input, cached, known := 0, 0, false
-	usageAvailable := result != nil && !result.UsageUnavailable
+	input, cached := u.usage.InputTokens, u.usage.CacheReadInputTokens
+	usageAvailable, complete := u.available, u.complete
+	known := usageAvailable && (u.usage.CacheReadKnown || (a.nativeCacheKnown && a.nativeCacheTokens == cached))
 	if usageAvailable {
-		input = result.Usage.InputTokens
-		cached = result.Usage.CacheReadInputTokens
-		known = result.Usage.CacheReadKnown || (a.nativeCacheKnown && a.nativeCacheTokens == cached)
-		fields = append(fields, zap.String("request_id", result.RequestID), zap.String("response_model", result.UpstreamResponseModel))
+		fields = append(fields, zap.String("request_id", u.id), zap.String("response_model", u.model))
 	}
-	complete := forwardErr == nil && result != nil && !result.ClientDisconnect && result.SucceededForScheduling() && (result.UpstreamTerminalEvent == "" || result.UpstreamTerminalEvent == "response.completed" || result.UpstreamTerminalEvent == "response.done")
 	reason := ""
 	switch {
 	case a.attempt == nil:
@@ -518,7 +477,7 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 			zap.Int64("duration_us", p.ComputedIn.Microseconds()),
 		)
 		if complete && usageAvailable && input > 0 && cached >= 0 && cached <= input {
-			committed = p.CommitUsage(input, max(0, result.Usage.OutputTokens), time.Now())
+			committed = p.CommitUsage(input, max(0, u.usage.OutputTokens), time.Now())
 		}
 	}
 	fields = append(fields, zap.String("decision", decision), zap.String("legacy_decision", decision), zap.Bool("committed", committed))
@@ -624,7 +583,7 @@ func (s *OpenAIGatewayService) wrapPromptCacheShadowHooks(c *gin.Context, accoun
 		current := activeTurn
 		mu.Unlock()
 		if a != nil && turn == current {
-			a.captureOutput(string(payload))
+			a.offerShadowOutput(shadowOutput{raw: payload})
 		}
 	}
 	wrapped.ObserveUpstreamRequest = func(turn int, body []byte, routingHeaders ...http.Header) {
@@ -677,17 +636,26 @@ func (s *OpenAIGatewayService) wrapPromptCacheShadowHooks(c *gin.Context, accoun
 // Keep diagnostic presence evidence separate from CacheReadKnown, which also
 // controls existing anti-distillation enforcement. Observing must not enable a
 // new ban/billing/scheduling behavior for native Anthropic compatibility routes.
-func capturePromptCacheShadowAnthropicUsage(ctx context.Context, payload string) {
+const shadowInlineUsageLimit = 16 << 10
+
+func capturePromptCacheShadowNativeEvent(ctx context.Context, kind, payload string) {
+	if len(payload) > shadowInlineUsageLimit {
+		return // prefer unknown telemetry to scanning a large content frame
+	}
 	a, _ := ctx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
 	if a == nil {
 		return
 	}
-	root := gjson.Parse(payload)
-	usage := root.Get("usage")
-	if root.Get("type").String() == "message_start" {
-		usage = root.Get("message.usage")
+	switch kind {
+	case "message_start":
+		a.captureNativeUsage(gjson.Get(payload, "message.usage"))
+	case "message_delta", "message", "":
+		a.captureNativeUsage(gjson.Get(payload, "usage"))
 	}
-	if !usage.IsObject() {
+}
+
+func (a *promptCacheShadowAttempt) captureNativeUsage(usage gjson.Result) {
+	if !usage.IsObject() || len(usage.Raw) > shadowInlineUsageLimit {
 		return
 	}
 	fields := []string{"input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens", "cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "prompt_cache_hit_tokens"}
@@ -711,9 +679,9 @@ func capturePromptCacheShadowAnthropicUsage(ctx context.Context, payload string)
 	}
 }
 
-func capturePromptCacheShadowResponseUsage(resp *http.Response, payload string) {
+func capturePromptCacheShadowResponseUsage(resp *http.Response, kind, payload string) {
 	if resp != nil && resp.Request != nil {
-		capturePromptCacheShadowAnthropicUsage(resp.Request.Context(), payload)
+		capturePromptCacheShadowNativeEvent(resp.Request.Context(), kind, payload)
 	}
 }
 
@@ -728,7 +696,7 @@ func capturePromptCacheShadowOutput(ctx context.Context, payload string) {
 func capturePromptCacheShadowOutputBytes(ctx context.Context, payload []byte) {
 	a, _ := ctx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
 	if a != nil {
-		a.captureOutput(string(payload))
+		a.offerShadowOutput(shadowOutput{raw: payload})
 	}
 }
 
@@ -739,26 +707,5 @@ func capturePromptCacheShadowHTTPOutput(resp *http.Response, payload []byte) {
 }
 
 func (a *promptCacheShadowAttempt) captureOutput(payload string) {
-	if len(payload) > a.engine.MaxBodyBytes() {
-		return
-	}
-	root := gjson.Parse(payload)
-	output := root.Get("output")
-	if root.Get("type").String() == "response.completed" || root.Get("type").String() == "response.done" || root.Get("response.status").String() == "completed" {
-		output = root.Get("response.output")
-	}
-	if !output.IsArray() || len(output.Raw) > a.engine.MaxBodyBytes() {
-		return
-	}
-	select {
-	case a.state.workers <- struct{}{}:
-		defer func() { <-a.state.workers }()
-	default:
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.finished && a.attempt != nil {
-		a.attempt.ObserveOutput([]byte(output.Raw))
-	}
+	a.offerShadowOutput(shadowOutput{text: payload})
 }

@@ -129,13 +129,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	_, hasTools := payload["tools"]
 	debugEnabled := isOpenAIWSModeDebugEnabled()
-	payloadBytes := -1
-	resolvePayloadBytes := func() int {
-		if payloadBytes >= 0 {
-			return payloadBytes
+	// Admission already needs an owned encoding. Keep that one frame for both
+	// admission checks, size enforcement and the write. The encoder's scratch
+	// is returned to its pool; only this request owns the buffer below.
+	var encoded bytes.Buffer
+	encodePayload := func() error {
+		if encoded.Len() != 0 {
+			return nil
 		}
-		payloadBytes = len(payloadAsJSONBytes(payload))
-		return payloadBytes
+		return json.NewEncoder(&encoded).Encode(payload)
 	}
 	streamValue := "-"
 	if raw, ok := payload["stream"]; ok {
@@ -146,13 +148,16 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		payloadEventType = "response.create"
 	}
 	if s.shouldEmitOpenAIWSPayloadSchema(attempt) {
+		if err := encodePayload(); err != nil {
+			return nil, wrapOpenAIWSFallback("write_request", err)
+		}
 		logOpenAIWSModeInfo(
 			"[debug] payload_schema account_id=%d attempt=%d event=%s payload_keys=%s payload_bytes=%d payload_key_sizes=%s input_summary=%s stream=%s payload_strategy=%s removed_keys=%s has_previous_response_id=%v has_prompt_cache_key=%v has_tools=%v",
 			account.ID,
 			attempt,
 			payloadEventType,
 			normalizeOpenAIWSLogValue(strings.Join(sortedKeys(payload), ",")),
-			resolvePayloadBytes(),
+			encoded.Len()-1,
 			normalizeOpenAIWSLogValue(summarizeOpenAIWSPayloadKeySizes(payload, openAIWSPayloadKeySizeTopN)),
 			normalizeOpenAIWSLogValue(summarizeOpenAIWSInput(payload["input"])),
 			streamValue,
@@ -482,8 +487,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 
+	if err := encodePayload(); err != nil {
+		return nil, wrapOpenAIWSFallback("write_request", err)
+	}
+	// json.Encoder includes the wsjson newline. The old map-based admission
+	// and the timezone-bound map writer used json.Marshal without that byte.
+	frame := openAIWSPreparedJSON(encoded.Bytes())
+	body := frame[: len(frame)-1 : len(frame)-1]
 	checkBeforeWrite := func() error {
-		latest, err := s.admitOpenAITurn(ctx, c, account, mappedModel, payloadAsJSONBytes(payload))
+		latest, err := s.admitOpenAITurn(ctx, c, account, mappedModel, body)
 		if err == nil {
 			err = s.checkOpenAIWSBinding(latest, mappedModel, lease.conn.turnBinding)
 		}
@@ -506,27 +518,21 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if err := checkBeforeWrite(); err != nil {
 		return nil, err
 	}
-	// Only the optional cold-prewarm path needs a separate size preflight.
-	// Release its encoder buffer before awaiting the prewarm response. The
-	// usual path still encodes once, directly into the synchronous write.
+	// Cold prewarm must reject an oversized generation before sending either
+	// frame. For other writes the size guard follows the final admission check.
 	preflightBeforePrewarm := accelerateHTTPSSE && s.isOpenAIWSGeneratePrewarmEnabled() &&
 		previousResponseID == "" && !lease.IsPrewarmed() && !NeedsToolContinuation(reqBody)
-	if preflightBeforePrewarm {
-		err = encodeOpenAIWSSSEPayload(payload, s.openAIWSSSEMaxPayloadBytes(), func(encoded []byte) error {
-			payloadBytes = len(encoded)
-			return nil
-		})
-		if err != nil {
-			cleanExit = errors.Is(err, errOpenAIWSSSEPayloadTooLarge)
-			return nil, err
-		}
+	tooLarge := accelerateHTTPSSE && int64(len(frame)) > s.openAIWSSSEMaxPayloadBytes()
+	if preflightBeforePrewarm && tooLarge {
+		cleanExit = true
+		return nil, errOpenAIWSSSEPayloadTooLarge
 	}
 	if !isControlledExperiment(ctx) {
 		if err := s.performOpenAIWSGeneratePrewarm(ctx, lease, decision, payload, previousResponseID, reqBody, account, stateStore, groupID); err != nil {
 			var modelErr *openAIWSModelRejectionError
 			if errors.As(err, &modelErr) {
 				// Prewarm was rejected; the generation payload has not been sent.
-				if wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, payloadAsJSONBytes(payload)) {
+				if wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, body) {
 					return nil, s.newOpenAIWSModelFailoverError(account, modelErr.payload)
 				}
 				c.Data(openAIWSModelFailureStatus(account, modelErr.payload), "application/json", modelErr.payload)
@@ -539,50 +545,41 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if err := checkBeforeWrite(); err != nil {
 		return nil, err
 	}
-	sendRequest := func(value any) error {
-		if err := validateOpenAIWSRegionalPayload(ctx, value); err != nil {
-			return err
-		}
-		if err := regionalMeterBeforeSend(ctx); err != nil {
-			return err
-		}
-		if err := s.acquireOpenAIRPMForSend(ctx, account); err != nil {
-			return err
-		}
-		if err := controlledSubmission(ctx, "native_ws"); err != nil {
-			return err
-		}
-		if err := s.priorityLatencyBeforeSend(ctx, account); err != nil {
-			return err
-		}
-		capturePromptCacheShadowValue(ctx, value, lease.conn.agentRecoveryHeaders)
-		if err := lease.WriteJSONWithContextTimeout(ctx, value, s.openAIWSWriteTimeout()); err != nil {
-			lease.MarkBroken()
-			logOpenAIWSModeInfo(
-				"write_request_fail account_id=%d conn_id=%s cause=%s payload_bytes=%d",
-				account.ID,
-				connID,
-				truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
-				resolvePayloadBytes(),
-			)
-			return wrapOpenAIWSFallback("write_request", err)
-		}
-		return nil
+	if tooLarge {
+		cleanExit = true
+		return nil, errOpenAIWSSSEPayloadTooLarge
 	}
-	if accelerateHTTPSSE && !preflightBeforePrewarm {
-		err = encodeOpenAIWSSSEPayload(payload, s.openAIWSSSEMaxPayloadBytes(), func(encoded []byte) error {
-			payloadBytes = len(encoded)
-			return sendRequest(openAIWSPreparedJSON(encoded))
-		})
-		if errors.Is(err, errOpenAIWSSSEPayloadTooLarge) {
-			// No prewarm, send quota, or frame write occurred. Preserve the healthy lease.
-			cleanExit = true
-		}
-	} else {
-		err = sendRequest(payload)
+	if !accelerateHTTPSSE || preflightBeforePrewarm {
+		frame = lease.conn.mapFrame(frame)
 	}
-	if err != nil {
+	if err := validateOpenAIWSRegionalPayload(ctx, frame); err != nil {
 		return nil, err
+	}
+	if err := regionalMeterBeforeSend(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.acquireOpenAIRPMForSend(ctx, account); err != nil {
+		return nil, err
+	}
+	if err := controlledSubmission(ctx, "native_ws"); err != nil {
+		return nil, err
+	}
+	if err := s.priorityLatencyBeforeSend(ctx, account); err != nil {
+		return nil, err
+	}
+	var value any = frame
+	if promptCacheShadowObserving(ctx) {
+		value = openAIWSObservedRequest{raw: frame, observe: func(raw []byte) {
+			capturePromptCacheShadowOwnedWire(ctx, raw, lease.conn.agentRecoveryHeaders)
+		}}
+	}
+	if err := lease.WriteJSONWithContextTimeout(ctx, value, s.openAIWSWriteTimeout()); err != nil {
+		lease.MarkBroken()
+		logOpenAIWSModeInfo(
+			"write_request_fail account_id=%d conn_id=%s cause=%s payload_bytes=%d",
+			account.ID, connID, truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen), len(frame),
+		)
+		return nil, wrapOpenAIWSFallback("write_request", err)
 	}
 
 	if debugEnabled {
@@ -591,7 +588,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			account.ID,
 			connID,
 			reqStream,
-			resolvePayloadBytes(),
+			len(frame),
 			truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
 		)
 	}
@@ -988,7 +985,7 @@ readLoop:
 			modelUnavailable := s.handleOpenAIWSErrorEventTransientFailure(eventCtx, account, mappedModel, lease.HandshakeHeaders(), message)
 			// Legacy SSE can buffer response.created/tool events before client output.
 			// Their presence must not grant a new model-error replay opportunity.
-			if modelUnavailable && !wroteDownstream && len(bufferedStreamEvents) == 0 && wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, payloadAsJSONBytes(payload)) {
+			if modelUnavailable && !wroteDownstream && len(bufferedStreamEvents) == 0 && wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, body) {
 				lease.MarkBroken()
 				return nil, s.newOpenAIWSModelFailoverError(account, message)
 			}

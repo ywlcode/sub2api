@@ -188,7 +188,7 @@ func TestOpenAIWSConnWebSearchInitialization(t *testing.T) {
 		{"Lite hosted search", `{"type":"response.create","input":[{"type":"additional_tools","tools":[{"type":"web_search"}]}]}`, false},
 		{"function lookalike", `{"type":"response.create","tools":[{"type":"function","name":"web_search"}]}`, true},
 	} {
-		for _, format := range []string{"map", "raw", "bytes"} {
+		for _, format := range []string{"map", "raw", "bytes", "prepared", "observed"} {
 			t.Run(first.name+"/"+format, func(t *testing.T) {
 				conn := newOpenAIWSConn("test", 1, &openAIWSCaptureConn{}, nil)
 				defer conn.close()
@@ -202,6 +202,10 @@ func TestOpenAIWSConnWebSearchInitialization(t *testing.T) {
 					payload = json.RawMessage(first.body)
 				case "bytes":
 					payload = []byte(first.body)
+				case "prepared":
+					payload = openAIWSPreparedJSON(first.body)
+				case "observed":
+					payload = openAIWSObservedRequest{raw: []byte(first.body), observe: func([]byte) {}}
 				}
 				require.NoError(t, lease.WriteJSON(payload, time.Second))
 				// Capability belongs to the socket, even after it is leased again.

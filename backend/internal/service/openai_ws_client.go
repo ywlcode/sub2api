@@ -39,9 +39,8 @@ type OpenAIWSTransportMetricsSnapshot struct {
 	TransportReuseRatio    float64 `json:"transport_reuse_ratio"`
 }
 
-// openAIWSPreparedJSON is borrowed, valid JSON from our encoder. WriteJSON must
-// consume it synchronously and must not retain it. Keep this private rather than
-// treating arbitrary json.RawMessage values as prevalidated JSON.
+// openAIWSPreparedJSON is valid JSON from our encoder. Its backing storage may
+// be borrowed. WriteJSON must consume it synchronously and must not retain it.
 type openAIWSPreparedJSON []byte
 
 // openAIWSClientConn 抽象 WS 客户端连接，便于替换底层实现。
@@ -388,6 +387,10 @@ func (c *coderOpenAIWSClientConn) UpstreamPingCount() int64 {
 var _ openaiwsv2.FrameConn = (*coderOpenAIWSClientConn)(nil)
 
 func (c *coderOpenAIWSClientConn) WriteJSON(ctx context.Context, value any) error {
+	return c.writeJSON(ctx, value, nil)
+}
+
+func (c *coderOpenAIWSClientConn) writeJSON(ctx context.Context, value any, observe func([]byte)) error {
 	if c == nil || c.conn == nil {
 		return errOpenAIWSConnClosed
 	}
@@ -395,14 +398,21 @@ func (c *coderOpenAIWSClientConn) WriteJSON(ctx context.Context, value any) erro
 		ctx = context.Background()
 	}
 	if payload, ok := value.(openAIWSPreparedJSON); ok {
-		return c.WriteFrame(ctx, coderws.MessageText, payload)
+		return c.writeFrame(ctx, coderws.MessageText, payload, observe)
 	}
 	if c.timezoneBinding != nil {
 		payload, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
-		return c.WriteFrame(ctx, coderws.MessageText, payload)
+		return c.writeFrame(ctx, coderws.MessageText, payload, observe)
+	}
+	if observe != nil {
+		// Unbound wsjson writers only change formatting. Retain the owned
+		// ingress document, never the wsjson encoder's temporary buffer.
+		if raw, ok := value.(json.RawMessage); ok {
+			observe(raw)
+		}
 	}
 	return wsjson.Write(ctx, c.conn, value)
 }
@@ -442,6 +452,10 @@ func (c *coderOpenAIWSClientConn) ReadFrame(ctx context.Context) (coderws.Messag
 }
 
 func (c *coderOpenAIWSClientConn) WriteFrame(ctx context.Context, msgType coderws.MessageType, payload []byte) error {
+	return c.writeFrame(ctx, msgType, payload, nil)
+}
+
+func (c *coderOpenAIWSClientConn) writeFrame(ctx context.Context, msgType coderws.MessageType, payload []byte, observe func([]byte)) error {
 	if c == nil || c.conn == nil {
 		return errOpenAIWSConnClosed
 	}
@@ -459,6 +473,9 @@ func (c *coderOpenAIWSClientConn) WriteFrame(ctx context.Context, msgType coderw
 		if name != "" {
 			payload = normalizeOpenAIRequestLocaleTimezone(ctx, c.timezoneBinding.account, payload, "ws", name)
 		}
+	}
+	if observe != nil {
+		observe(payload)
 	}
 	return c.conn.Write(ctx, msgType, payload)
 }

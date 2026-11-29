@@ -1038,6 +1038,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if !ok {
 		return errors.New("openai ws passthrough upstream connection does not support frame relay")
 	}
+	// The first write precedes the relay. Its one client reader then performs
+	// admission and the corresponding write in sequence, including control
+	// frames. Only an admitted generation arms the next observation.
+	observeTurn := 1
+	if hooks != nil && hooks.ObserveUpstreamRequest != nil {
+		upstreamFrameConn = &openAIWSObservedFrameConn{FrameConn: upstreamFrameConn, observe: func(raw []byte) {
+			if observeTurn != 0 {
+				hooks.ObserveUpstreamRequest(observeTurn, raw, headers)
+				observeTurn = 0
+			}
+		}}
+	}
 	if capture := requestcapture.FromContext(ctx); capture != nil {
 		upstreamFrameConn = &captureUpstreamFrameConn{FrameConn: upstreamFrameConn, capture: capture, account: account.ID, route: openAIWSCaptureRoute(ctx, wsURL)}
 	}
@@ -1442,9 +1454,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		cancelFirstWrite()
 		return openAIWSUnsentAgentTurn(err, pendingAgentSource, gjson.GetBytes(firstClientMessage, "model").String(), 1)
 	}
-	if hooks != nil && hooks.ObserveUpstreamRequest != nil {
-		hooks.ObserveUpstreamRequest(1, firstClientMessage, headers)
-	}
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)
 	cancelFirstWrite()
 	if firstWriteErr != nil {
@@ -1511,7 +1520,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return openAIWSUnsentAgentTurn(err, pendingAgentSource, usageMeta.requestModelForFrame(pendingAgentSource), max(2, int(completedTurns.Load())+1))
 				}
 				if hooks != nil && hooks.ObserveUpstreamRequest != nil {
-					hooks.ObserveUpstreamRequest(max(1, int(activeTurn.Load())), payload, headers)
+					observeTurn = max(1, int(activeTurn.Load()))
 				}
 				return nil
 			},

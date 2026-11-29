@@ -21,7 +21,7 @@ func TestPromptCacheShadowCoverageOpaqueAndCrossAccount(t *testing.T) {
 	capturePromptCacheShadow(ctx, body, "http")
 	r := shadowTestResult()
 	r.Usage.InputTokens = 90000
-	a.finish(r, nil)
+	a.finishForTest(t, r, nil)
 	require.Equal(t, true, (*events)[0]["comparable"])
 	require.Equal(t, int64(1), (*events)[0]["opaque_blocks"])
 	other := *account
@@ -30,13 +30,13 @@ func TestPromptCacheShadowCoverageOpaqueAndCrossAccount(t *testing.T) {
 	ctx, a = svc.beginPromptCacheShadow(context.Background(), c, &other)
 	capturePromptCacheShadow(ctx, body, "http")
 	r.Usage.CacheReadInputTokens = 0
-	a.finish(r, nil)
+	a.finishForTest(t, r, nil)
 	require.Equal(t, int64(90000), (*events)[1]["simulated_cache_read_tokens"])
 	require.Zero(t, (*events)[1]["matched_prefix_tokens"])
 	c.Set("api_key", &APIKey{ID: 9, UserID: 89})
 	ctx, a = svc.beginPromptCacheShadow(context.Background(), c, &other)
 	capturePromptCacheShadow(ctx, body, "http")
-	a.finish(r, nil)
+	a.finishForTest(t, r, nil)
 	require.Zero(t, (*events)[2]["simulated_cache_read_tokens"])
 	raw, err := json.Marshal(*events)
 	require.NoError(t, err)
@@ -51,9 +51,10 @@ func TestPromptCacheShadowCoverageOutputAndPersistentRestart(t *testing.T) {
 	ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 	capturePromptCacheShadow(ctx, []byte(`{"model":"gpt-6.2-sol","input":[{"role":"user","content":"hello"}]}`), "http")
 	capturePromptCacheShadowOutput(ctx, `{"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":"world"}]}}`)
-	require.True(t, a.attempt.OutputIndexed)
+
 	r := shadowTestResult()
-	a.finish(r, nil)
+	a.finishForTest(t, r, nil)
+	require.True(t, a.lookupForTest(t).OutputIndexed)
 	svc.promptCacheShadow.close()
 	require.FileExists(t, filepath.Join(dir, "state", "cache.bin"))
 	second, _, _, _ := shadowTestService(t)
@@ -63,9 +64,9 @@ func TestPromptCacheShadowCoverageOutputAndPersistentRestart(t *testing.T) {
 	ctx, next := second.beginPromptCacheShadow(context.Background(), c, account)
 	capturePromptCacheShadow(ctx, []byte(`{"model":"gpt-6.2-sol","input":[{"role":"user","content":"hello"},{"role":"assistant","content":"world"},{"role":"user","content":"next"}]}`), "http")
 	require.True(t, second.promptCacheShadow.stateRestored)
-	got, _ := next.attempt.Compare(2100)
+	got, _ := next.lookupForTest(t).Compare(2100)
 	require.GreaterOrEqual(t, got, 2073)
-	next.finish(r, nil)
+	next.finishForTest(t, r, nil)
 }
 
 func TestPromptCacheShadowCoverageUsesWireHTTPOutput(t *testing.T) {
@@ -76,8 +77,9 @@ func TestPromptCacheShadowCoverageUsesWireHTTPOutput(t *testing.T) {
 	resp := httptest.NewRecorder().Result()
 	resp.Request = c.Request
 	capturePromptCacheShadowHTTPOutput(resp, []byte(`{"type":"response.completed","response":{"output":[{"role":"assistant","content":"answer"}]}}`))
-	require.True(t, a.attempt.OutputIndexed)
-	a.finish(shadowTestResult(), nil)
+
+	a.finishForTest(t, shadowTestResult(), nil)
+	require.True(t, a.lookupForTest(t).OutputIndexed)
 }
 
 func TestPromptCacheShadowOutputWithoutRegionalMeterContext(t *testing.T) {
@@ -97,8 +99,9 @@ func TestPromptCacheShadowOutputWithoutRegionalMeterContext(t *testing.T) {
 		resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)}
 		_, err := svc.handleNonStreamingResponsePassthrough(ctx, resp, c, account, "gpt-6.2-astra", "gpt-6.2-astra")
 		require.NoError(t, err)
-		require.True(t, a.attempt.OutputIndexed, "wire output must not depend on regional metering")
-		a.finish(shadowTestResult(), nil)
+
+		a.finishForTest(t, shadowTestResult(), nil)
+		require.True(t, a.lookupForTest(t).OutputIndexed, "wire output must not depend on regional metering")
 	}
 }
 
@@ -108,7 +111,7 @@ func TestPromptCacheShadowLogsProtectedAnchorAndOpaqueHistory(t *testing.T) {
 	for range 2 {
 		ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 		capturePromptCacheShadow(ctx, body, "http")
-		a.finish(shadowTestResult(), nil)
+		a.finishForTest(t, shadowTestResult(), nil)
 	}
 	require.Len(t, *events, 2)
 	first, second := (*events)[0], (*events)[1]

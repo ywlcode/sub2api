@@ -238,12 +238,12 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		if writeNativeCyberPolicyError(c, APIProtocolResponses, []byte(payload), resp.StatusCode, &cyberUsage) {
 			return nil, errOpenAIErrorPassthroughForwarded
 		}
-		capturePromptCacheShadowResponseUsage(resp, payload)
 		observeAnthropicUpstreamResponseModel(c, []byte(payload))
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
 		}
+		capturePromptCacheShadowResponseUsage(resp, event.Type, payload)
 		if event.Type == "error" {
 			return resultWithUsage(), writeNativeAnthropicSemanticFailure(c, []byte(payload), originalModel)
 		}
@@ -499,12 +499,12 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 		if writeNativeCyberPolicyError(c, APIProtocolResponses, []byte(payload), resp.StatusCode, &cyberUsage) {
 			return nil, errOpenAIErrorPassthroughForwarded
 		}
-		capturePromptCacheShadowResponseUsage(resp, payload)
 		observeAnthropicUpstreamResponseModel(c, []byte(payload))
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
 		}
+		capturePromptCacheShadowResponseUsage(resp, event.Type, payload)
 		if event.Type == "error" {
 			if clientDisconnected {
 				return resultWithUsage(), errors.New("upstream semantic stream failure")

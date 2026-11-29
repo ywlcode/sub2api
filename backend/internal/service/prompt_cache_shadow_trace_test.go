@@ -38,10 +38,10 @@ func TestPromptCacheShadowFullHitTraceFinish(t *testing.T) {
 	finish := func(t *testing.T, wire []byte, r *OpenAIForwardResult) uint64 {
 		t.Helper()
 		attempt := beginShadowTraceHTTP(t, svc, c, account, wire)
-		id := attempt.attempt.ObservationID()
+		id := attempt.lookupForTest(t).ObservationID()
 		require.Positive(t, id)
 		before := *r
-		attempt.finish(r, nil)
+		attempt.finishForTest(t, r, nil)
 		require.Equal(t, before, *r)
 		return id
 	}
@@ -127,7 +127,7 @@ func TestPromptCacheShadowFullHitTraceSiteModes(t *testing.T) {
 			}
 			for range 2 {
 				attempt := beginShadowTraceHTTP(t, svc, c, account, shadowTestBody())
-				attempt.finish(shadowTestResult(), nil)
+				attempt.finishForTest(t, shadowTestResult(), nil)
 			}
 			require.Len(t, *events, 2)
 			hit := (*events)[1]
@@ -154,10 +154,10 @@ func TestPromptCacheShadowUnknownEstimateKeepsLegacyBaseline(t *testing.T) {
 			svc, account, c, events := shadowTestService(t)
 			svc.cfg.Site.Mode = site.Primary
 			source := beginShadowTraceHTTP(t, svc, c, account, []byte(prefix+`]}`))
-			sourceID := source.attempt.ObservationID()
+			sourceID := source.lookupForTest(t).ObservationID()
 			seed := shadowTestResult()
 			seed.Usage.InputTokens = 4096
-			source.finish(seed, nil)
+			source.finishForTest(t, seed, nil)
 
 			// The measured prefix exceeds this request's total, and the new opaque tail has no measured length.
 			request := []byte(prefix + `,{"type":"compaction","encrypted_content":"TRACE_PRIVATE_new"}]}`)
@@ -166,12 +166,12 @@ func TestPromptCacheShadowUnknownEstimateKeepsLegacyBaseline(t *testing.T) {
 			result.Usage.CacheReadKnown, result.Usage.CacheReadInputTokens = tc.known, 0
 			before := *result
 			input := result.Usage.InputTokens
-			legacy, raw := next.attempt.Compare(input)
-			wantRatio := input * raw / next.attempt.EstimatedInputTokens
+			legacy, raw := next.lookupForTest(t).Compare(input)
+			wantRatio := input * raw / next.lookupForTest(t).EstimatedInputTokens
 			require.Equal(t, input, legacy)
 			require.Positive(t, wantRatio)
 			require.Less(t, wantRatio, legacy)
-			next.finish(result, nil)
+			next.finishForTest(t, result, nil)
 			require.Equal(t, before, *result)
 			require.Len(t, *events, 2)
 			row := (*events)[1]
@@ -233,7 +233,7 @@ func TestPromptCacheShadowFullHitTraceObserverFile(t *testing.T) {
 	source.captureOutput(`{"type":"response.completed","response":{"output":[` + output + `]}}`)
 	seed := &OpenAIForwardResult{RequestID: "req_seed", UpstreamResponseModel: "gpt-6.2-sol", UpstreamTerminalEvent: "response.completed", Usage: OpenAIUsage{InputTokens: 8192, OutputTokens: 768}}
 	before := *seed
-	source.finish(seed, nil)
+	source.finishForTest(t, seed, nil)
 	require.Equal(t, before, *seed)
 
 	// Include many new records so the writer sees a populated delta alongside the normal event fields.
@@ -244,11 +244,11 @@ func TestPromptCacheShadowFullHitTraceObserverFile(t *testing.T) {
 	}
 	next := beginShadowTraceHTTP(t, svc, c, account, []byte(request+history+","+output+toolTurns.String()+`]}`))
 	hit := &OpenAIForwardResult{RequestID: "req_hit", UpstreamResponseModel: "gpt-6.2-sol", UpstreamTerminalEvent: "response.completed", Usage: OpenAIUsage{InputTokens: 8704, OutputTokens: 32, CacheReadKnown: true}}
-	legacy, rawLocal := next.attempt.Compare(hit.Usage.InputTokens)
+	legacy, rawLocal := next.lookupForTest(t).Compare(hit.Usage.InputTokens)
 	require.Equal(t, hit.Usage.InputTokens, legacy)
-	wantRatio := hit.Usage.InputTokens * rawLocal / next.attempt.EstimatedInputTokens
+	wantRatio := hit.Usage.InputTokens * rawLocal / next.lookupForTest(t).EstimatedInputTokens
 	before = *hit
-	next.finish(hit, nil)
+	next.finishForTest(t, hit, nil)
 	require.Equal(t, before, *hit)
 	svc.promptCacheShadow.close()
 	stats := svc.promptCacheShadow.log.Snapshot()
@@ -332,7 +332,7 @@ func TestPromptCacheShadowFullHitTraceObserverFile(t *testing.T) {
 	require.Less(t, second.RatioOnly, *second.Simulated)
 	require.Equal(t, "direct_input", second.AnchorKind)
 	require.Positive(t, second.AnchorRecord)
-	require.Equal(t, source.attempt.EstimatedInputTokens, second.AnchorLocal)
+	require.Equal(t, source.lookupForTest(t).EstimatedInputTokens, second.AnchorLocal)
 	require.Contains(t, []string{"account", "shared", "protected"}, second.AnchorStore)
 	require.Greater(t, second.MatchedLocal, second.AnchorLocal)
 	require.True(t, second.TailPlain)

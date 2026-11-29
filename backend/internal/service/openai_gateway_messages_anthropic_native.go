@@ -285,9 +285,10 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	toolUsage := newVolcengineToolUsageObserver(account, APIProtocolAnthropic)
 	toolUsage.observe(body)
 	defer toolUsage.log(ctx, account, resp.Header.Get("x-request-id"))
-	usage := parseClaudeUsageFromResponseBody(body)
-	if ctx.Value(promptCacheShadowContextKey{}) != nil {
-		capturePromptCacheShadowAnthropicUsage(ctx, string(body))
+	usageNode := gjson.GetBytes(body, "usage")
+	usage := parseClaudeUsageNode(usageNode)
+	if shadow, _ := ctx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt); shadow != nil {
+		shadow.captureNativeUsage(usageNode)
 	}
 	cyberUsage := claudeUsageToOpenAIUsage(usage)
 	if writeNativeCyberPolicyError(c, APIProtocolAnthropic, body, resp.StatusCode, &cyberUsage) {
@@ -547,7 +548,6 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				continue
 			}
 			payload := strings.Join(pendingData, "\n")
-			capturePromptCacheShadowAnthropicUsage(ctx, payload)
 			if nativeArk && gjson.Valid(payload) {
 				// Parse complete events: usage snapshots and semantic completion
 				// must not depend on how JSON was split over data lines.
@@ -582,6 +582,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					fmt.Errorf("upstream Anthropic stream returned a cyber policy error")
 			}
 			eventType := gjson.Get(payload, "type").String()
+			capturePromptCacheShadowNativeEvent(ctx, eventType, payload)
 			validTerminal := gjson.Valid(payload) && eventType == "message_stop" && (pendingEventName == "" || pendingEventName == "message_stop")
 			if nativeArk && validTerminal && !volcengineAnthropicStopReasonKnown(stopReason) {
 				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),

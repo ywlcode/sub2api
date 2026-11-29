@@ -3,86 +3,99 @@ package service
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
-const upstreamPromptCacheShadowPolicyTTL = 5 * time.Second
+const (
+	upstreamPromptCacheShadowPolicyTTL      = 5 * time.Second
+	upstreamPromptCacheShadowRefreshTimeout = 250 * time.Millisecond
+)
 
 type upstreamPromptCacheShadowSnapshot struct {
 	loadedAt          time.Time
-	generation        uint64
 	channelsByAccount map[int64]int64
+}
+
+func (v *upstreamPromptCacheShadowSnapshot) fresh() bool {
+	return v != nil && time.Since(v.loadedAt) < upstreamPromptCacheShadowPolicyTTL
 }
 
 // This is independent of model pricing and gateway scheduling. An unavailable
 // policy disables diagnostics only; it must never reject a user's request.
 type upstreamPromptCacheShadowPolicy struct {
-	snapshot   atomic.Pointer[upstreamPromptCacheShadowSnapshot]
-	generation atomic.Uint64
-	load       singleflight.Group
+	snapshot  atomic.Pointer[upstreamPromptCacheShadowSnapshot]
+	refreshMu sync.Mutex
 }
 
 func (p *upstreamPromptCacheShadowPolicy) invalidate() {
-	p.generation.Add(1)
-	p.snapshot.Store(nil)
-	p.load.Forget("policy")
+	// A distinct expired snapshot also fences a refresh that started from nil.
+	p.snapshot.Store(&upstreamPromptCacheShadowSnapshot{})
 }
 
-func (p *upstreamPromptCacheShadowPolicy) fresh() *upstreamPromptCacheShadowSnapshot {
-	v := p.snapshot.Load()
-	if v != nil && v.generation == p.generation.Load() && time.Since(v.loadedAt) < upstreamPromptCacheShadowPolicyTTL {
-		return v
-	}
-	return nil
-}
-
-// PromptCacheShadowChannelForAccount returns zero for disabled or unbound
-// accounts. Hot requests read one immutable snapshot, never one SQL per account.
+// PromptCacheShadowChannelForAccount skips observation for this request unless
+// a fresh snapshot already enables the account.
 func (s *ChannelService) PromptCacheShadowChannelForAccount(ctx context.Context, accountID int64) int64 {
 	if s == nil || accountID < 1 || s.siteReplica.Load() {
 		return 0
 	}
 	p := &s.promptCacheShadowPolicy
-	if v := p.fresh(); v != nil {
+	if v := p.snapshot.Load(); v.fresh() {
 		return v.channelsByAccount[accountID]
+	}
+	if r, ok := s.repo.(UpstreamChannelPromptCacheShadowRepository); ok && p.refreshMu.TryLock() {
+		// Claim the refresh before starting a goroutine so misses never queue.
+		go func() {
+			defer p.refreshMu.Unlock()
+			p.refreshLocked(ctx, r)
+		}()
+	}
+	return 0
+}
+
+// refreshPromptCacheShadowChannels synchronously warms a missing or expired
+// policy for non-request callers. It shares the gate with background refreshes.
+func (s *ChannelService) refreshPromptCacheShadowChannels(ctx context.Context) {
+	if s == nil || s.siteReplica.Load() {
+		return
 	}
 	r, ok := s.repo.(UpstreamChannelPromptCacheShadowRepository)
 	if !ok {
-		return 0
+		return
 	}
-	value, _, _ := p.load.Do("policy", func() (any, error) {
-		if v := p.fresh(); v != nil {
-			return v, nil
-		}
-		generation := p.generation.Load()
-		// Only the cache refresh may wait for SQL. Diagnostic failures are
-		// negatively cached too, so an outage cannot flood the database.
-		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
-		defer cancel()
-		accounts, err := r.ListPromptCacheShadowAccounts(queryCtx)
-		v := &upstreamPromptCacheShadowSnapshot{loadedAt: time.Now(), generation: generation, channelsByAccount: make(map[int64]int64, len(accounts))}
-		if err != nil {
-			slog.Warn("prompt cache channel policy unavailable; observation skipped", "error", err)
-		} else {
-			for _, a := range accounts {
-				if a.AccountID > 0 && a.ChannelID > 0 {
-					v.channelsByAccount[a.AccountID] = a.ChannelID
-				}
+	p := &s.promptCacheShadowPolicy
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	p.refreshLocked(ctx, r)
+}
+
+func (p *upstreamPromptCacheShadowPolicy) refreshLocked(ctx context.Context, r UpstreamChannelPromptCacheShadowRepository) {
+	before := p.snapshot.Load()
+	if before.fresh() {
+		return
+	}
+	deadline := time.Now().Add(upstreamPromptCacheShadowRefreshTimeout)
+	queryCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	accounts, err := r.ListPromptCacheShadowAccounts(queryCtx)
+	next := &upstreamPromptCacheShadowSnapshot{loadedAt: time.Now()}
+	if err == nil && !next.loadedAt.Before(deadline) {
+		err = context.DeadlineExceeded
+	}
+	if err == nil {
+		next.channelsByAccount = make(map[int64]int64, len(accounts))
+		for _, a := range accounts {
+			if a.AccountID > 0 && a.ChannelID > 0 {
+				next.channelsByAccount[a.AccountID] = a.ChannelID
 			}
 		}
-		if generation == p.generation.Load() {
-			p.snapshot.Store(v)
-		}
-		return v, nil
-	})
-	v, ok := value.(*upstreamPromptCacheShadowSnapshot)
-	if !ok || v.generation != p.generation.Load() {
-		return 0
 	}
-	return v.channelsByAccount[accountID]
+	// Cache failures as empty snapshots for the same TTL. Invalidation discards
+	// either result if the policy changed while the query was running.
+	if p.snapshot.CompareAndSwap(before, next) && err != nil {
+		slog.Warn("prompt cache channel policy unavailable; observation skipped", "error", err)
+	}
 }
 
 // Admin writes take effect on this process immediately. Existing Redis channel

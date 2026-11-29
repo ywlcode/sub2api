@@ -87,7 +87,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 			return nil, err
 		}
 		observeAttempt := s.observePriorityAttempt(request, account)
-		capturePromptCacheShadowHTTP(request)
+		var afterShadowWrite func()
+		request, afterShadowWrite = preparePromptCacheShadowHTTP(request)
+		defer afterShadowWrite()
 		resp, err := s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 		observeAttempt(resp, err)
 		if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && s.excelOAuthReauth != nil {

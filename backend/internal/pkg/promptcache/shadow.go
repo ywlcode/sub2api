@@ -133,7 +133,7 @@ func (e *Engine) RoutingFingerprint(session, conversation string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// Attempt contains fingerprints only and freezes the lookup before submission.
+// Attempt retains prompt fingerprints and the lookup result as of submission.
 // Concurrent requests cannot claim their own future cache writes as hits.
 type Attempt struct {
 	traceAttempt
@@ -168,7 +168,18 @@ type Attempt struct {
 	reserved                                                    int
 }
 
+// Begin runs before submission and includes writes completed during encoding.
 func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *Attempt {
+	return e.begin(scope, body, encode, now, false)
+}
+
+// BeginAtSubmission uses sent as the lookup cutoff when observing a request
+// after it was sent. A later refresh or eviction may hide an older entry.
+func (e *Engine) BeginAtSubmission(scope Scope, body []byte, encode Encode, sent time.Time) *Attempt {
+	return e.begin(scope, body, encode, sent, true)
+}
+
+func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, alreadySent bool) *Attempt {
 	start := time.Now()
 	a := &Attempt{engine: e, Decision: "skipped"}
 	defer func() { a.ComputedIn = time.Since(start) }()
@@ -263,9 +274,9 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 	}
 	a.reserved = len(a.points) + len(a.opaqueKeys)
 	e.retainedPoints += a.reserved
-	// Freeze immediately before submission, after tokenization. A concurrent
-	// successful request may have refreshed a prefix while we were encoding.
-	now = now.Add(time.Since(start))
+	if !alreadySent {
+		now = now.Add(time.Since(start))
+	}
 	if a.traceID != 0 {
 		a.traceLookupAt = now
 	}
@@ -369,6 +380,15 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				if item.inputTokens > a.MatchedInputTokens {
 					a.MatchedInputTokens, a.MeasuredAnchorAge = item.inputTokens, now.Sub(item.written)
 					a.rememberMeasuredMatch(p, item, candidate.name)
+				}
+			}
+		}
+		if alreadySent {
+			// Out-of-order commits can leave an eligible entry carrying a
+			// measurement from a completion after submission.
+			for source, m := range boundary {
+				if m != nil && m.at.After(now) {
+					boundary[source] = nil
 				}
 			}
 		}

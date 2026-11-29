@@ -254,7 +254,8 @@ func (e *OpenAIWSClientCloseError) Reason() string {
 // OpenAIWSIngressHooks 定义入站 WS 每个 turn 的生命周期回调。
 type OpenAIWSIngressHooks struct {
 	// ObserveUpstreamRequest is diagnostic only and runs at the final wire send
-	// boundary, including the first turn and retry payload rewrites.
+	// boundary, including the first turn and retry payload rewrites. The frame
+	// is immutable and can be read after the callback, including on a later turn.
 	ObserveUpstreamRequest  func(turn int, payload []byte, routingHeaders ...http.Header)
 	ObserveUpstreamResponse func(turn int, payload []byte)
 	// ClientLifecycleContext is the request context before an ingress lease

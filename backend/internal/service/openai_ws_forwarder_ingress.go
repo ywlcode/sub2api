@@ -571,6 +571,8 @@ func newOpenAIWSDownstreamWriteContext(controlCtx context.Context, hooks *OpenAI
 	return context.WithTimeout(writeParent, timeout)
 }
 
+// ProxyResponsesWebSocketFromClient takes ownership of firstClientMessage.
+// The caller and any observers may retain it read-only after the call.
 func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	ctx context.Context,
 	c *gin.Context,
@@ -1941,10 +1943,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return nil, openAIWSAgentRecoveryClose(err)
 		}
 		latencyGenerationStartedTurn = turn
+		var value any = json.RawMessage(payload)
 		if hooks != nil && hooks.ObserveUpstreamRequest != nil {
-			hooks.ObserveUpstreamRequest(turn, payload, lease.conn.agentRecoveryHeaders)
+			value = openAIWSObservedRequest{raw: payload, ingress: true, observe: func(raw []byte) {
+				hooks.ObserveUpstreamRequest(turn, raw, lease.conn.agentRecoveryHeaders)
+			}}
 		}
-		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(payload), s.openAIWSWriteTimeout()); err != nil {
+		if err := lease.WriteJSONWithContextTimeout(ctx, value, s.openAIWSWriteTimeout()); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
 				fmt.Errorf("write upstream websocket request: %w", err),

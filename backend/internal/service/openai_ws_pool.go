@@ -631,7 +631,7 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	if writeCtx == nil {
 		writeCtx = context.Background()
 	}
-	if err := c.ws.WriteJSON(writeCtx, value); err != nil {
+	if err := writeOpenAIWSRequest(writeCtx, c.ws, value); err != nil {
 		return err
 	}
 	if !c.responseCreateSent {

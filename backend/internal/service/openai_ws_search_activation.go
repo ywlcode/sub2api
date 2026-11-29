@@ -23,6 +23,10 @@ func openAIWSWebSearchDeclared(payload []byte) bool {
 func (c *openAIWSConn) recordInitialWebSearch(value any) {
 	var body []byte
 	switch payload := value.(type) {
+	case openAIWSObservedRequest:
+		body = payload.raw
+	case openAIWSPreparedJSON:
+		body = payload
 	case json.RawMessage:
 		body = payload
 	case []byte:

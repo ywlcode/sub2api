@@ -21,27 +21,39 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/site"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
 func shadowTestService(t *testing.T) (*OpenAIGatewayService, *Account, *gin.Context, *[]map[string]any) {
 	t.Helper()
+	// The fixture exercises simultaneous initial and retry observations.
+	// Keep two diagnostic slots even on a test runner with a small CPU quota.
+	if n := runtime.GOMAXPROCS(0); n < 3 {
+		runtime.GOMAXPROCS(3)
+		t.Cleanup(func() { runtime.GOMAXPROCS(n) })
+	}
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	groupID := int64(2)
 	c.Set("api_key", &APIKey{ID: 7, GroupID: &groupID})
 	var events []map[string]any
+	var emitMu sync.Mutex
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{PromptCacheShadow: config.PromptCacheShadowConfig{Enabled: true, MinPrefixTokens: 32, PrefixTokensStep: 16}}}}
 	svc.channelService = NewChannelService(&shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: 3, ChannelID: 11}, {AccountID: 4, ChannelID: 11}, {AccountID: 702, ChannelID: 12}}}, nil, nil, nil, nil)
+	svc.channelService.refreshPromptCacheShadowChannels(context.Background())
 	svc.promptCacheShadow.emit = func(fields []zap.Field) {
 		enc := zapcore.NewMapObjectEncoder()
 		for _, f := range fields {
 			f.AddTo(enc)
 		}
+		emitMu.Lock()
 		events = append(events, enc.Fields)
+		emitMu.Unlock()
 	}
+	t.Cleanup(svc.promptCacheShadow.close)
 	return svc, &Account{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, c, &events
 }
 
@@ -61,8 +73,8 @@ func TestPromptCacheShadowNoAccountingMutationAndNoContent(t *testing.T) {
 	capturePromptCacheShadow(ctx, body, "http")
 	result := shadowTestResult()
 	original := *result
-	a.finish(result, nil)
-	a.finish(result, nil)
+	a.finishForTest(t, result, nil)
+	a.finishForTest(t, result, nil)
 	require.Equal(t, original, *result, "observer must not mutate billing usage")
 	require.Equal(t, before, body)
 	require.Len(t, *events, 1)
@@ -80,7 +92,7 @@ func TestPromptCacheShadowNoAccountingMutationAndNoContent(t *testing.T) {
 	require.NotContains(t, string(raw), "input\":")
 	ctx, a = svc.beginPromptCacheShadow(context.Background(), c, account)
 	capturePromptCacheShadow(ctx, body, "http")
-	a.finish(result, nil)
+	a.finishForTest(t, result, nil)
 	require.Equal(t, "hit", (*events)[1]["decision"])
 	require.Positive(t, (*events)[1]["simulated_cache_read_tokens"])
 }
@@ -107,7 +119,7 @@ func TestPromptCacheShadowUnknownNotZeroAndFailedDoesNotWarm(t *testing.T) {
 			capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 			r := shadowTestResult()
 			tc.mutate(r)
-			a.finish(r, tc.forwardErr)
+			a.finishForTest(t, r, tc.forwardErr)
 			row := (*events)[0]
 			require.Equal(t, false, row["comparable"])
 			require.Equal(t, false, row["legacy_comparable"])
@@ -129,7 +141,7 @@ func TestPromptCacheShadowUnknownNotZeroAndFailedDoesNotWarm(t *testing.T) {
 			ctx, next := svc.beginPromptCacheShadow(context.Background(), c, account)
 			capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 			if !tc.commit {
-				require.Zero(t, next.attempt.MatchedPrefixTokens)
+				require.Zero(t, next.lookupForTest(t).MatchedPrefixTokens)
 			}
 		})
 	}
@@ -140,7 +152,7 @@ func TestPromptCacheShadowNormalizesPredictionWithoutUsingRealCache(t *testing.T
 	body := shadowTestBody()
 	_, warmup := svc.beginPromptCacheShadow(context.Background(), c, account)
 	warmup.capture(body, "http", "upstream_wire")
-	warmup.finish(shadowTestResult(), nil)
+	warmup.finishForTest(t, shadowTestResult(), nil)
 	var previous int64 = -1
 	for _, cached := range []int{0, 1536, 2048} {
 		_, attempt := svc.beginPromptCacheShadow(context.Background(), c, account)
@@ -148,7 +160,7 @@ func TestPromptCacheShadowNormalizesPredictionWithoutUsingRealCache(t *testing.T
 		result := shadowTestResult()
 		result.Usage.CacheReadInputTokens = cached
 		before := *result
-		attempt.finish(result, nil)
+		attempt.finishForTest(t, result, nil)
 		row := (*events)[len(*events)-1]
 		predicted, ok := row["simulated_cache_read_tokens"].(int64)
 		require.True(t, ok)
@@ -186,7 +198,7 @@ func TestPromptCacheShadowHTTPUsesReplayReader(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, body, actual)
 	require.Equal(t, contentLength, r.ContentLength)
-	a.finish(shadowTestResult(), nil)
+	a.finishForTest(t, shadowTestResult(), nil)
 	require.Equal(t, "upstream_wire", (*events)[0]["body_view"])
 }
 
@@ -240,7 +252,7 @@ func TestPromptCacheShadowIndependentLogLifecycle(t *testing.T) {
 	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 	r := shadowTestResult()
 	before := *r
-	attempt.finish(r, nil)
+	attempt.finishForTest(t, r, nil)
 	svc.CloseOpenAIWSPool()
 	require.Equal(t, before, *r)
 	require.EqualValues(t, 1, svc.promptCacheShadow.log.Snapshot().WrittenEvents)
@@ -325,10 +337,10 @@ func TestPromptCacheShadowMemoryProfile(t *testing.T) {
 						return
 					}
 					capturePromptCacheShadowHTTP(r)
-					if attempt.attempt.SkipReason != "" {
+					if attempt.lookupForTest(t).SkipReason != "" {
 						skipped.Add(1)
 					}
-					attempt.finish(shadowTestResult(), nil)
+					attempt.finishForTest(t, shadowTestResult(), nil)
 				}()
 			}
 			workers.Wait()
@@ -355,11 +367,13 @@ func TestPromptCacheShadowWebSocketTurnsAndRetries(t *testing.T) {
 	r := shadowTestResult()
 	before := *r
 	hooks.AfterTurn(1, r, nil)
+	svc.promptCacheShadow.jobs.Wait()
 	require.Equal(t, before, *r)
 	require.Len(t, *events, 1)
 	require.Equal(t, int64(2), (*events)[0]["captures"])
 	hooks.ObserveUpstreamRequest(2, second)
 	hooks.AfterTurn(2, r, nil)
+	svc.promptCacheShadow.jobs.Wait()
 	require.Len(t, *events, 2)
 	require.Equal(t, "hit", (*events)[1]["decision"])
 	require.Equal(t, 2, originalAfter)
@@ -376,8 +390,8 @@ func TestPromptCacheShadowParallelObservers(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
-			capturePromptCacheShadowValue(ctx, openAIWSPreparedJSON(shadowTestBody()))
-			a.finish(shadowTestResult(), nil)
+			capturePromptCacheShadowOwnedWire(ctx, shadowTestBody(), nil)
+			a.finishForTest(t, shadowTestResult(), nil)
 		}()
 	}
 	wg.Wait()
@@ -391,7 +405,7 @@ func TestPromptCacheShadowBusyDoesNotWaitOrAlterUsage(t *testing.T) {
 	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 	r := shadowTestResult()
 	original := *r
-	a.finish(r, nil)
+	a.finishForTest(t, r, nil)
 	require.Equal(t, original, *r)
 	row := (*events)[0]
 	require.Equal(t, "observer_busy", row["skip_reason"])
@@ -424,6 +438,10 @@ func occupyShadowWorkers(t *testing.T, svc *OpenAIGatewayService) {
 }
 
 func TestPromptCacheShadowEightComputationsAndNinthSkipsBeforeCopy(t *testing.T) {
+	if n := runtime.GOMAXPROCS(0); n < 9 {
+		runtime.GOMAXPROCS(9)
+		t.Cleanup(func() { runtime.GOMAXPROCS(n) })
+	}
 	svc, account, c, _ := shadowTestService(t)
 	entered := make(chan struct{}, 8)
 	release := make(chan struct{})
@@ -438,7 +456,7 @@ func TestPromptCacheShadowEightComputationsAndNinthSkipsBeforeCopy(t *testing.T)
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			a.capturePrepared("http", "upstream_wire", func() ([]byte, error) {
+			a.capturePrepared("http", "upstream_wire", shadowWireScope{}, func() ([]byte, error) {
 				entered <- struct{}{}
 				<-release
 				return body, nil
@@ -454,16 +472,16 @@ func TestPromptCacheShadowEightComputationsAndNinthSkipsBeforeCopy(t *testing.T)
 	}
 	_, ninth := svc.beginPromptCacheShadow(context.Background(), c, account)
 	loaded := false
-	ninth.capturePrepared("http", "upstream_wire", func() ([]byte, error) { loaded = true; return body, nil })
+	ninth.capturePrepared("http", "upstream_wire", shadowWireScope{}, func() ([]byte, error) { loaded = true; return body, nil })
 	require.False(t, loaded)
-	require.Equal(t, "observer_busy", ninth.attempt.SkipReason)
+	require.Equal(t, "observer_busy", ninth.lookupForTest(t).SkipReason)
 	once.Do(func() { close(release) })
 	workers.Wait()
 	for _, a := range attempts {
-		require.Empty(t, a.attempt.SkipReason)
-		a.finish(shadowTestResult(), nil)
+		require.Empty(t, a.lookupForTest(t).SkipReason)
+		a.finishForTest(t, shadowTestResult(), nil)
 	}
-	ninth.finish(shadowTestResult(), nil)
+	ninth.finishForTest(t, shadowTestResult(), nil)
 }
 
 type shadowCountingMarshaler struct{ calls *atomic.Int64 }
@@ -500,12 +518,12 @@ func TestPromptCacheShadowBusy200RequestsDoNotCopyOrSerialize(t *testing.T) {
 						}
 						capturePromptCacheShadowHTTP(r)
 					} else {
-						capturePromptCacheShadowValue(ctx, shadowCountingMarshaler{&copies})
+						a.capturePrepared("ws", "upstream_wire", shadowWireScope{}, func() ([]byte, error) { return json.Marshal(shadowCountingMarshaler{&copies}) })
 					}
-					if a.attempt.SkipReason != "observer_busy" {
-						t.Errorf("unexpected decision %s", a.attempt.SkipReason)
+					if a.lookupForTest(t).SkipReason != "observer_busy" {
+						t.Errorf("unexpected decision %s", a.lookupForTest(t).SkipReason)
 					}
-					a.finish(shadowTestResult(), nil)
+					a.finishForTest(t, shadowTestResult(), nil)
 				}()
 			}
 			workers.Wait()
@@ -519,13 +537,13 @@ func TestPromptCacheShadowUnknownInputAndOversizedLateModel(t *testing.T) {
 	svc, account, c, events := shadowTestService(t)
 	ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 	a.capture(make([]byte, (8<<20)+1), "http", "upstream_wire")
-	a.finish(nil, errors.New("failed"))
+	a.finishForTest(t, nil, errors.New("failed"))
 	require.Equal(t, "unknown", (*events)[0]["model"])
 	require.Nil(t, (*events)[0]["input_tokens"])
 	require.Equal(t, "body_limit", (*events)[0]["skip_reason"])
 	_, a = svc.beginPromptCacheShadow(ctx, c, account)
 	require.NotNil(t, a, "a later attempt must replace the completed context")
-	a.finish(nil, context.Canceled)
+	a.finishForTest(t, nil, context.Canceled)
 }
 
 func TestPromptCacheShadowNativeAnthropicPresenceIsDiagnosticOnly(t *testing.T) {
@@ -533,11 +551,11 @@ func TestPromptCacheShadowNativeAnthropicPresenceIsDiagnosticOnly(t *testing.T) 
 		svc, account, c, events := shadowTestService(t)
 		ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 		capturePromptCacheShadow(ctx, shadowTestBody(), "http")
-		capturePromptCacheShadowAnthropicUsage(ctx, raw)
+		capturePromptCacheShadowNativeEvent(ctx, gjson.Get(raw, "type").String(), raw)
 		r := shadowTestResult()
 		r.Usage.CacheReadKnown = false
 		before := *r
-		a.finish(r, nil)
+		a.finishForTest(t, r, nil)
 		require.Equal(t, before, *r, "diagnostic evidence must not change protection/billing fields")
 		require.Equal(t, true, (*events)[0]["upstream_cache_known"])
 		require.Equal(t, true, (*events)[0]["comparable"])
@@ -550,6 +568,7 @@ func TestPromptCacheShadowWebSocketCleanupReleasesPending(t *testing.T) {
 	hooks.ObserveUpstreamRequest(1, shadowTestBody())
 	cleanup()
 	cleanup()
+	svc.promptCacheShadow.jobs.Wait()
 	require.Len(t, *events, 1)
 	require.Nil(t, (*events)[0]["input_tokens"])
 	require.Equal(t, false, (*events)[0]["committed"])

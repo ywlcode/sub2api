@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ func TestPromptCacheShadowForwardHTTPAndSSE(t *testing.T) {
 					upstream := &httpUpstreamRecorder{}
 					svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
 					svc.channelService = NewChannelService(&shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: account.ID, ChannelID: 11}}}, nil, nil, nil, nil)
+					svc.channelService.refreshPromptCacheShadowChannels(context.Background())
 					var events []map[string]any
 					svc.promptCacheShadow.emit = func(fields []zap.Field) {
 						enc := zapcore.NewMapObjectEncoder()
@@ -99,6 +101,7 @@ func TestPromptCacheShadowForwardHTTPAndSSE(t *testing.T) {
 							}
 							require.JSONEq(t, string(baselineWire), string(upstream.lastBody))
 							require.Equal(t, baselineUsage, r.Usage)
+							svc.promptCacheShadow.jobs.Wait()
 							require.Len(t, events, turn+1)
 							row := events[turn]
 							require.Equal(t, true, row["comparable"])
@@ -124,6 +127,11 @@ func TestPromptCacheShadowNativeWebSocketWire(t *testing.T) {
 			gin.SetMode(gin.TestMode)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			// No client frame may wait for the tokenizer, even if the upstream
+			// has sent both its first delta and its final usage before it finishes.
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ws, err := coderws.Accept(w, r, nil)
 				if err != nil {
@@ -133,6 +141,16 @@ func TestPromptCacheShadowNativeWebSocketWire(t *testing.T) {
 				for turn := 0; turn < 2; turn++ {
 					if _, _, err = ws.Read(ctx); err != nil {
 						return
+					}
+					if turn == 0 {
+						select {
+						case <-entered:
+						case <-ctx.Done():
+							return
+						}
+						if ws.Write(ctx, coderws.MessageText, []byte(`{"type":"response.output_text.delta","delta":"FIRST_VISIBLE"}`)) != nil {
+							return
+						}
 					}
 					event := fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_shadow_%d","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}],"usage":{"input_tokens":2048,"output_tokens":1,"input_tokens_details":{"cached_tokens":1920}}}}`, turn)
 					if ws.Write(ctx, coderws.MessageText, []byte(event)) != nil {
@@ -150,9 +168,18 @@ func TestPromptCacheShadowNativeWebSocketWire(t *testing.T) {
 			account.Credentials["base_url"] = upstream.URL + "/v1"
 			svc := &OpenAIGatewayService{cfg: cfg, cache: &stubGatewayCache{}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector()}
 			svc.channelService = NewChannelService(&shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: account.ID, ChannelID: 11}}}, nil, nil, nil, nil)
+			svc.channelService.refreshPromptCacheShadowChannels(context.Background())
 			pool := newOpenAIWSConnPool(cfg)
 			defer pool.Close()
 			svc.openaiWSPool = pool
+			firstEncode := sync.OnceFunc(func() {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			})
+			svc.promptCacheShadow.encode = func(model, text string) ([]uint, error) { firstEncode(); return shadowEncode(model, text) }
 			rows := make(chan map[string]any, 2)
 			svc.promptCacheShadow.emit = func(fields []zap.Field) {
 				enc := zapcore.NewMapObjectEncoder()
@@ -172,7 +199,13 @@ func TestPromptCacheShadowNativeWebSocketWire(t *testing.T) {
 				}
 				_, wire, err := client.Read(ctx)
 				require.NoError(t, err)
+				if turn == 0 {
+					require.Contains(t, string(wire), "FIRST_VISIBLE")
+					_, wire, err = client.Read(ctx)
+					require.NoError(t, err)
+				}
 				require.Contains(t, string(wire), "response.completed")
+				unblock()
 				select {
 				case row := <-rows:
 					require.Equal(t, true, row["comparable"])

@@ -25,7 +25,7 @@ func TestPromptCacheShadowSnapshotSkipsUnchangedStateAndRetriesFailures(t *testi
 	require.True(t, os.SameFile(first, unchanged), "idle save must not replace the file")
 	ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
-	a.finish(shadowTestResult(), nil)
+	a.finishForTest(t, shadowTestResult(), nil)
 	require.Error(t, s.saveState(filepath.Join(t.TempDir(), "missing", "cache.bin")))
 	require.NoError(t, s.saveState(path))
 	updated, err := os.Stat(path)
@@ -33,7 +33,7 @@ func TestPromptCacheShadowSnapshotSkipsUnchangedStateAndRetriesFailures(t *testi
 	require.False(t, os.SameFile(first, updated), "a successful commit must be persisted")
 	ctx, a = svc.beginPromptCacheShadow(context.Background(), c, account)
 	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
-	a.finish(nil, context.Canceled)
+	a.finishForTest(t, nil, context.Canceled)
 	require.NoError(t, s.saveState(path))
 	again, err := os.Stat(path)
 	require.NoError(t, err)
@@ -45,11 +45,11 @@ func TestPromptCacheShadowNativeUsageDoesNotCaptureResponsesOutput(t *testing.T)
 	ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 	resp := &http.Response{Request: c.Request.WithContext(ctx)}
-	capturePromptCacheShadowResponseUsage(resp, `{"type":"message_delta","output":[{"role":"assistant","content":"not a Responses completion"}],"usage":{"cache_read_input_tokens":1536}}`)
-	require.False(t, a.attempt.OutputIndexed, "native usage frames must not parse Responses output")
+	capturePromptCacheShadowResponseUsage(resp, "message_delta", `{"type":"message_delta","output":[{"role":"assistant","content":"not a Responses completion"}],"usage":{"cache_read_input_tokens":1536}}`)
+	require.False(t, a.lookupForTest(t).OutputIndexed, "native usage frames must not parse Responses output")
 	require.True(t, a.nativeCacheKnown)
 	require.Equal(t, 1536, a.nativeCacheTokens)
-	a.finish(shadowTestResult(), nil)
+	a.finishForTest(t, shadowTestResult(), nil)
 }
 
 func TestPromptCacheShadowWebSocketObservesOnlyTerminalOutput(t *testing.T) {

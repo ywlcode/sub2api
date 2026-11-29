@@ -47,8 +47,11 @@ func WriteCapturedWSClient(ctx context.Context, conn *coderws.Conn, t coderws.Me
 }
 func captureWSLeaseWrite(ctx context.Context, account int64, headers http.Header, value any, write func() error) error {
 	capture := requestcapture.FromContext(ctx)
-	if payload, ok := value.(openAIWSPreparedJSON); ok {
+	switch payload := value.(type) {
+	case openAIWSPreparedJSON:
 		value = json.RawMessage(payload)
+	case openAIWSObservedRequest:
+		value = json.RawMessage(payload.raw)
 	}
 	route := openAIWSCaptureRoute(ctx, "")
 	finish := requesttiming.StartRoute(ctx, account, "websocket_write", route)

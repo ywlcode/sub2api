@@ -16,6 +16,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 func TestPromptCacheShadowReviewFailoverReplacesFinishedContext(t *testing.T) {
@@ -24,20 +26,20 @@ func TestPromptCacheShadowReviewFailoverReplacesFinishedContext(t *testing.T) {
 	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 	// Regional metering and encrypted-history recovery retain this context.
 	c.Request = c.Request.WithContext(ctx)
-	first.finish(nil, errors.New("first account failed"))
+	first.finishForTest(t, nil, errors.New("first account failed"))
 	other := *account
 	other.ID++
 	nextCtx, second := svc.beginPromptCacheShadow(c.Request.Context(), c, &other)
 	require.NotNil(t, second, "a completed account attempt must not suppress failover")
 	capturePromptCacheShadow(nextCtx, shadowTestBody(), "http")
-	second.finish(shadowTestResult(), nil)
+	second.finishForTest(t, shadowTestResult(), nil)
 	require.Len(t, *events, 2)
 	require.Equal(t, other.ID, (*events)[1]["account_id"])
 	require.Equal(t, true, (*events)[1]["committed"])
 	thirdCtx, third := svc.beginPromptCacheShadow(nextCtx, c, &other)
 	require.NotNil(t, third, "same-account retry also replaces a completed attempt")
 	capturePromptCacheShadow(thirdCtx, shadowTestBody(), "http")
-	third.finish(shadowTestResult(), nil)
+	third.finishForTest(t, shadowTestResult(), nil)
 	require.Equal(t, "hit", (*events)[2]["decision"])
 }
 
@@ -50,8 +52,8 @@ func TestPromptCacheShadowReviewActiveContextIsAccountScoped(t *testing.T) {
 	other.ID++
 	_, separate := svc.beginPromptCacheShadow(ctx, c, &other)
 	require.NotNil(t, separate, "a different account needs its own attempt")
-	first.finish(nil, context.Canceled)
-	separate.finish(nil, context.Canceled)
+	first.finishForTest(t, nil, context.Canceled)
+	separate.finishForTest(t, nil, context.Canceled)
 }
 
 func TestPromptCacheShadowReviewNativeCacheSnapshots(t *testing.T) {
@@ -69,12 +71,12 @@ func TestPromptCacheShadowReviewNativeCacheSnapshots(t *testing.T) {
 			ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 			capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 			for _, payload := range tt.payloads {
-				capturePromptCacheShadowAnthropicUsage(ctx, payload)
+				capturePromptCacheShadowNativeEvent(ctx, gjson.Get(payload, "type").String(), payload)
 			}
 			r := shadowTestResult()
 			r.Usage.CacheReadKnown = false
 			before := *r
-			a.finish(r, nil)
+			a.finishForTest(t, r, nil)
 			require.Equal(t, before, *r, "diagnostics must not alter billing or protection evidence")
 			require.Equal(t, true, (*events)[0]["upstream_cache_known"])
 			require.Equal(t, true, (*events)[0]["comparable"])
@@ -109,7 +111,7 @@ func TestPromptCacheShadowReviewCCNativeAnthropicCacheBothModes(t *testing.T) {
 				result, err = svc.handleCCBufferedFromNativeAnthropic(resp, c, "k3", "k3", "k3", nil, time.Now(), account)
 			}
 			require.NoError(t, err)
-			attempt.finish(result, err)
+			attempt.finishForTest(t, result, err)
 			require.Equal(t, 1536, result.Usage.CacheReadInputTokens)
 			require.False(t, result.Usage.CacheReadKnown, "must not change existing protection behavior")
 			require.Len(t, *events, 1)
@@ -134,6 +136,7 @@ func TestPromptCacheShadowReviewCompatibilityPanicFinishes(t *testing.T) {
 			svc.cfg, svc.httpUpstream = cfg, &shadowPanickingUpstream{}
 			account := forceChatResponsesFallbackAccount()
 			svc.channelService = NewChannelService(&shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: account.ID, ChannelID: 11}}}, nil, nil, nil, nil)
+			svc.channelService.refreshPromptCacheShadowChannels(context.Background())
 			account.GroupIDs = []int64{2}
 			body := []byte(`{"model":"gpt-6.2-sol","max_tokens":32,"messages":[{"role":"user","content":"` + strings.Repeat("context ", 200) + `"}]}`)
 			panicked := false
@@ -145,6 +148,7 @@ func TestPromptCacheShadowReviewCompatibilityPanicFinishes(t *testing.T) {
 					_, _ = svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
 				}
 			}()
+			svc.promptCacheShadow.jobs.Wait()
 			require.True(t, panicked, "fixture must reach the actual send boundary")
 			require.Len(t, *events, 1, "panic unwinding must finish and release the observer")
 			require.Equal(t, false, (*events)[0]["committed"])
@@ -154,15 +158,20 @@ func TestPromptCacheShadowReviewCompatibilityPanicFinishes(t *testing.T) {
 
 func TestPromptCacheShadowReviewWebSocketAbandonedTurnFinishes(t *testing.T) {
 	svc, account, c, events := shadowTestService(t)
+	emitted := make(chan struct{}, 2)
+	emit := svc.promptCacheShadow.emit
+	svc.promptCacheShadow.emit = func(fields []zap.Field) { emit(fields); emitted <- struct{}{} }
 	hooks, cleanup := svc.wrapPromptCacheShadowHooks(c, account, nil)
 	defer cleanup()
 	hooks.ObserveUpstreamRequest(1, shadowTestBody())
 	hooks.ObserveUpstreamRequest(2, shadowTestBody())
+	awaitShadowSignal(t, emitted)
 	require.Len(t, *events, 1, "replacing a turn must finish the abandoned attempt")
 	require.Equal(t, false, (*events)[0]["committed"])
 	hooks.AfterTurn(1, shadowTestResult(), nil)
 	require.Len(t, *events, 1, "late previous-turn completion must not finish the new turn")
 	hooks.AfterTurn(2, shadowTestResult(), nil)
+	awaitShadowSignal(t, emitted)
 	require.Len(t, *events, 2)
 	require.Equal(t, true, (*events)[1]["committed"])
 }
@@ -177,7 +186,7 @@ func TestPromptCacheShadowReviewUnobservedFailoverMasksContext(t *testing.T) {
 	require.Nil(t, skipped)
 	capturePromptCacheShadow(masked, shadowTestBody(), "http")
 	require.Equal(t, 1, a.captures, "an unobserved account cannot capture into a prior OpenAI attempt")
-	a.finish(nil, context.Canceled)
+	a.finishForTest(t, nil, context.Canceled)
 	require.Len(t, *events, 1)
 }
 
@@ -195,9 +204,9 @@ func TestPromptCacheShadowReviewActualOutboundHeaders(t *testing.T) {
 					r.Header = headers
 					capturePromptCacheShadowHTTP(r)
 				} else {
-					capturePromptCacheShadowValue(ctx, openAIWSPreparedJSON(shadowTestBody()), headers)
+					capturePromptCacheShadowOwnedWire(ctx, shadowTestBody(), headers)
 				}
-				a.finish(shadowTestResult(), nil)
+				a.finishForTest(t, shadowTestResult(), nil)
 			}
 			require.Len(t, *events, 2)
 			require.Equal(t, "hit", (*events)[1]["decision"])
@@ -219,7 +228,7 @@ func TestPromptCacheShadowReviewMessagesWithoutSystemUsesWireProtocol(t *testing
 		r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://upstream.invalid/v1/messages", bytes.NewReader(body))
 		require.NoError(t, err)
 		capturePromptCacheShadowHTTP(r)
-		a.finish(shadowTestResult(), nil)
+		a.finishForTest(t, shadowTestResult(), nil)
 	}
 	for _, event := range *events {
 		require.Equal(t, "messages", event["protocol"])
@@ -238,6 +247,7 @@ func TestPromptCacheShadowReviewBoundTicketCapturesRewrittenSession(t *testing.T
 	svc.promptCacheShadow.emit = observer.promptCacheShadow.emit
 	account := ticketTestAccount(41)
 	svc.channelService = NewChannelService(&shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: account.ID, ChannelID: 11}}}, nil, nil, nil, nil)
+	svc.channelService.refreshPromptCacheShadowChannels(context.Background())
 	state := fakeCodexTicketState(292)
 	svc.storeOpenAICodexTicket(context.Background(), account, &openAICodexTicket{
 		Model: "gpt-6-astra", State: state, Length: 292, HarvestSessionID: "PRIVATE-ticket-session",
@@ -252,7 +262,7 @@ func TestPromptCacheShadowReviewBoundTicketCapturesRewrittenSession(t *testing.T
 	resp, err := svc.doOpenAIUpstream(req, "", account)
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
-	attempt.finish(shadowTestResult(), nil)
+	attempt.finishForTest(t, shadowTestResult(), nil)
 	require.Equal(t, "PRIVATE-ticket-session", upstream.lastReq.Header.Get("session_id"))
 	require.Len(t, *events, 1)
 	require.EqualValues(t, 1, (*events)[0]["captures"], "observe only after ticket identity rewrites")
