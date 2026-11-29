@@ -180,11 +180,22 @@ BEGIN
 
     FOR changed_hour IN EXECUTE changed_sql LOOP
         PERFORM usage_report_invalidate_hour(changed_hour.bucket_start);
-        changed_ranges := changed_ranges || jsonb_build_array(jsonb_build_object(
-            'bucket_start', changed_hour.bucket_start,
-            'min_at', changed_hour.min_at,
-            'max_at', changed_hour.max_at
-        ));
+        -- Most traffic arrives after every report's fixed cutoff. Probe the
+        -- affected hour using the partial shard index before scheduling work.
+        -- The shared hour fence above is held until commit: a pending or new
+        -- shard cannot start a source read between this check and our commit.
+        IF EXISTS (
+            SELECT 1 FROM admin_usage_report_job_shards s
+            WHERE s.bucket_start = changed_hour.bucket_start
+              AND s.status IN ('running', 'ready')
+              AND s.range_start <= changed_hour.max_at AND s.range_end > changed_hour.min_at
+        ) THEN
+            changed_ranges := changed_ranges || jsonb_build_array(jsonb_build_object(
+                'bucket_start', changed_hour.bucket_start,
+                'min_at', changed_hour.min_at,
+                'max_at', changed_hour.max_at
+            ));
+        END IF;
     END LOOP;
 
     IF jsonb_array_length(changed_ranges) = 0 THEN
@@ -196,23 +207,25 @@ BEGIN
         FROM jsonb_to_recordset(changed_ranges)
             AS c(bucket_start TIMESTAMPTZ, min_at TIMESTAMPTZ, max_at TIMESTAMPTZ)
     ), affected AS MATERIALIZED (
-        SELECT s.id, s.job_id, s.shard_index, s.status
-        FROM admin_usage_report_job_shards s
-        JOIN admin_usage_report_jobs j ON j.id = s.job_id
-        JOIN changed c ON c.bucket_start = s.bucket_start
-        WHERE s.status IN ('running', 'ready')
-          AND j.expires_at > clock_timestamp()
-          AND c.min_at < j.end_at
-          AND c.min_at < s.range_end
-          AND c.max_at >= s.range_start
-        FOR UPDATE OF s
+        SELECT part.* FROM changed c CROSS JOIN LATERAL (
+            SELECT s.id, s.job_id, s.shard_index, s.status
+            FROM admin_usage_report_job_shards s
+            JOIN admin_usage_report_jobs j ON j.id = s.job_id
+            WHERE s.bucket_start = c.bucket_start AND s.status IN ('running', 'ready')
+              AND s.range_start <= c.max_at AND s.range_end > c.min_at
+              AND j.end_at > c.min_at AND j.expires_at > clock_timestamp()
+            ORDER BY s.job_id, s.id
+            FOR UPDATE OF s
+            OFFSET 0
+        ) part
     ), reset AS (
         UPDATE admin_usage_report_job_shards s
         SET status = 'pending', attempts = 0, result = NULL, error_message = NULL,
             lease_token = NULL, lease_until = NULL,
             next_attempt_at = clock_timestamp(), updated_at = clock_timestamp()
-        FROM affected a
-        WHERE s.id = a.id
+        -- The generic join plan may scan every shard to update a few keys.
+        -- These rows are already locked. Look up their primary keys directly.
+        WHERE s.id = ANY (ARRAY(SELECT a.id FROM affected a))
         RETURNING s.job_id
     ), affected_jobs AS (
         SELECT a.job_id,

@@ -122,6 +122,18 @@ func (e *Engine) claim(ctx context.Context, conn *sql.Conn) (*shardWork, *aggreg
 		return nil, nil, false, err
 	}
 	if shard != nil {
+		// Like a first-time registration, a retry must see source writes
+		// that started while the shard was pending. We already hold its row
+		// lock, so never wait for a writer that could need that same row.
+		// A miss rolls back the claim (including its attempt increment).
+		var fenced bool
+		if err := tx.QueryRowContext(claimCtx, `SELECT pg_try_advisory_xact_lock(19077013,
+			hashint8((extract(epoch FROM $1::timestamptz)/3600)::bigint))`, shard.start.UTC().Truncate(time.Hour)).Scan(&fenced); err != nil {
+			return nil, nil, false, err
+		}
+		if !fenced {
+			return nil, nil, false, nil
+		}
 		if err := setJobRunning(claimCtx, tx, shard.jobID, fingerprint); err != nil {
 			return nil, nil, false, err
 		}
