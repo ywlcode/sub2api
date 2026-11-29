@@ -297,14 +297,15 @@ func (a *Attempt) ObserveOutput(raw []byte) bool {
 	if a.OutputIndexed {
 		return true
 	}
-	if a.reserved+len(hashes) > maxAttemptPoints || a.engine.retainedPoints+len(hashes) > maxRetainedPoints {
-		return false
+	if len(hashes) > 0 {
+		// Release closes the input reservation. Late output cannot reopen it.
+		if a.reserved == 0 || a.reservePointsLocked(len(hashes)) != "" {
+			return false
+		}
+		for _, digest := range hashes {
+			a.outputOpaqueKeys = append(a.outputOpaqueKeys, a.engine.opaqueKey(a.sharedNamespace, digest))
+		}
 	}
-	for _, digest := range hashes {
-		a.outputOpaqueKeys = append(a.outputOpaqueKeys, a.engine.opaqueKey(a.sharedNamespace, digest))
-	}
-	a.reserved += len(hashes)
-	a.engine.retainedPoints += len(hashes)
 	a.outputHash, a.OutputIndexed = hash, true
 	if trace != nil && a.traceSlot {
 		a.traceOutput = trace.shape

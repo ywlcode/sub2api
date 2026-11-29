@@ -118,7 +118,10 @@ func TestShadowProtectedAnchorExpiryAndPersistence(t *testing.T) {
 	e := anchorEngine(t)
 	now := time.Now()
 	body := []byte(`{"input":[{"type":"compaction","encrypted_content":"private-persistent-cipher"}]}`)
-	e.Begin(testScope(), body, byteEncoder, now).CommitUsage(90000, 0, now)
+	seed := e.Begin(testScope(), body, byteEncoder, now)
+	opts := e.Options()
+	opts.MaxRetainedPoints = seed.reserved // Allow one such lookup at a time after restart.
+	seed.CommitUsage(90000, 0, now)
 	p := filepath.Join(t.TempDir(), "cache.bin")
 	if err := e.Save(p, now); err != nil {
 		t.Fatal(err)
@@ -130,16 +133,22 @@ func TestShadowProtectedAnchorExpiryAndPersistence(t *testing.T) {
 	if bytes.Contains(data, []byte("private-persistent-cipher")) {
 		t.Fatal("ciphertext persisted")
 	}
-	second := anchorEngine(t)
+	second, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := second.Load(p, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	a := second.Begin(testScope(), body, byteEncoder, now.Add(time.Second))
-	defer a.Release()
 	if a.OpaqueKnownBlocks != 1 || a.AnchorStatus != "hit" {
 		t.Fatal("protected history not restored")
 	}
-	b := e.Begin(testScope(), body, byteEncoder, now.Add(2*time.Minute))
+	if again := second.Begin(testScope(), body, byteEncoder, now.Add(time.Second)); again.SkipReason != "observer_budget" {
+		t.Fatal("restored engine did not enforce its new budget")
+	}
+	a.Release()
+	b := second.Begin(testScope(), body, byteEncoder, now.Add(2*time.Minute))
 	defer b.Release()
 	if b.MatchedInputTokens != 0 || b.AnchorStatus != "expired" || b.OpaqueKnownBlocks != 0 {
 		t.Fatal("expired protected state reused")
@@ -176,7 +185,12 @@ func TestShadowProtectedAnchorsUpgradeLegacySnapshot(t *testing.T) {
 	if err := os.WriteFile(p, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	next := anchorEngine(t)
+	opts := e.Options()
+	opts.MaxRetainedPoints = 1 << 20
+	next, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := next.Load(p, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}

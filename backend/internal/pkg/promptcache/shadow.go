@@ -16,10 +16,14 @@ import (
 	"time"
 )
 
+// DefaultMaxRetainedPoints bounds the fingerprints held by all active attempts on one engine.
+const DefaultMaxRetainedPoints = 65536
+
 type Options struct {
 	TraceFullHits                                               bool // Primary-only, bounded diagnostics; never consulted by Compare.
 	TTL                                                         time.Duration
 	MinPrefixTokens, PrefixTokensStep, MaxEntries, MaxBodyBytes int
+	MaxRetainedPoints                                           int // In-flight input and output fingerprints.
 }
 
 func (o Options) Defaults() Options {
@@ -37,6 +41,9 @@ func (o Options) Defaults() Options {
 	}
 	if o.MaxBodyBytes <= 0 {
 		o.MaxBodyBytes = 8 << 20
+	}
+	if o.MaxRetainedPoints <= 0 {
+		o.MaxRetainedPoints = DefaultMaxRetainedPoints
 	}
 	return o
 }
@@ -97,7 +104,6 @@ func newPrefixCache(limit int) prefixCache {
 }
 
 const maxAttemptPoints = 16384
-const maxRetainedPoints = 65536
 
 func New(options Options) (*Engine, error) {
 	opts := options.Defaults()
@@ -168,6 +174,20 @@ type Attempt struct {
 	reserved                                                    int
 }
 
+// reservePointsLocked charges both the attempt and its engine, or returns the skip reason.
+func (a *Attempt) reservePointsLocked(n int) string {
+	if n > maxAttemptPoints-a.reserved {
+		return "fingerprint_limit"
+	}
+	e := a.engine
+	if n > e.options.MaxRetainedPoints-e.retainedPoints {
+		return "observer_budget"
+	}
+	a.reserved += n
+	e.retainedPoints += n
+	return ""
+}
+
 // Begin runs before submission and includes writes completed during encoding.
 func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *Attempt {
 	return e.begin(scope, body, encode, now, false)
@@ -190,6 +210,7 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 	shape := a.beginTrace()
 	defer func() {
 		if a.SkipReason != "" {
+			a.points, a.opaqueKeys = nil, nil
 			a.releaseTraceSlot()
 		}
 	}()
@@ -222,7 +243,6 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 		ids, err := encode(part)
 		if err != nil {
 			a.SkipReason = "tokenizer_error"
-			a.points = nil
 			return a
 		}
 		for _, id := range ids {
@@ -232,7 +252,6 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 			n := a.EstimatedInputTokens
 			if n >= e.options.MinPrefixTokens && (n-e.options.MinPrefixTokens)%e.options.PrefixTokensStep == 0 {
 				if len(a.points) >= maxAttemptPoints {
-					a.points = nil
 					a.SkipReason = "fingerprint_limit"
 					return a
 				}
@@ -244,7 +263,6 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 		a.recordHash = e.recordDigest(a.recordHash, []byte(part))
 		if a.EstimatedInputTokens > 0 {
 			if len(a.points) >= maxAttemptPoints {
-				a.points = nil
 				a.SkipReason = "fingerprint_limit"
 				return a
 			}
@@ -261,19 +279,10 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 	a.PrefixFingerprint = hex.EncodeToString(full[:8])
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if len(a.points)+len(a.opaqueKeys) > maxAttemptPoints {
-		a.points, a.opaqueKeys = nil, nil
-		a.SkipReason = "fingerprint_limit"
+	if reason := a.reservePointsLocked(len(a.points) + len(a.opaqueKeys)); reason != "" {
+		a.SkipReason = reason
 		return a
 	}
-	if e.retainedPoints+len(a.points)+len(a.opaqueKeys) > maxRetainedPoints {
-		a.points = nil
-		a.opaqueKeys = nil
-		a.SkipReason = "observer_budget"
-		return a
-	}
-	a.reserved = len(a.points) + len(a.opaqueKeys)
-	e.retainedPoints += a.reserved
 	if !alreadySent {
 		now = now.Add(time.Since(start))
 	}

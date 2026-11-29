@@ -89,17 +89,18 @@ func (s *promptCacheShadowState) initForPolicy(cfg *config.Config, maxBilling bo
 			s.encode = shadowEncode
 		}
 		s.workers = make(chan struct{}, concurrency)
-		s.liveJobs = make(chan struct{}, 256)
+		s.liveJobs = make(chan struct{}, settings.EffectiveMaxInflightRequests())
 		s.outputSlots = make(chan struct{}, concurrency)
 		s.stopJobs = make(chan struct{})
 		var err error
 		s.engine, err = promptcache.New(promptcache.Options{
-			TTL:              time.Duration(settings.TTLSeconds) * time.Second,
-			MinPrefixTokens:  settings.MinPrefixTokens,
-			PrefixTokensStep: settings.PrefixTokensStep,
-			MaxEntries:       settings.MaxEntries,
-			MaxBodyBytes:     settings.MaxBodyBytes,
-			TraceFullHits:    cfg.Site.EffectiveMode() == site.Primary,
+			TTL:               time.Duration(settings.TTLSeconds) * time.Second,
+			MinPrefixTokens:   settings.MinPrefixTokens,
+			PrefixTokensStep:  settings.PrefixTokensStep,
+			MaxRetainedPoints: settings.MaxRetainedPoints,
+			MaxEntries:        settings.MaxEntries,
+			MaxBodyBytes:      settings.MaxBodyBytes,
+			TraceFullHits:     cfg.Site.EffectiveMode() == site.Primary,
 		})
 		if err != nil {
 			logger.L().Warn("prompt_cache.shadow_disabled", zap.String("reason", "random_source_unavailable"))

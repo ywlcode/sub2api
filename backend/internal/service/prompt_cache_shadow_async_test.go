@@ -81,8 +81,7 @@ func TestPromptCacheShadowAsyncEarlyReceiptAndRetryIsolation(t *testing.T) {
 func TestPromptCacheShadowAsyncCapAndShutdown(t *testing.T) {
 	svc, account, c, _ := shadowTestService(t)
 	s := &svc.promptCacheShadow
-	s.get(svc.cfg, account)
-	s.liveJobs = make(chan struct{}, 2)
+	svc.cfg.Gateway.PromptCacheShadow.MaxInflightRequests = 2
 	ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
 	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
 	_ = a.lookupForTest(t) // waiting for upstream must release the compute slot
@@ -110,6 +109,16 @@ func TestPromptCacheShadowAsyncReplayPanicDoesNotBreakForward(t *testing.T) {
 	a.finishForTest(t, shadowTestResult(), nil)
 	require.Equal(t, "observer_compute_error", (*events)[0]["skip_reason"])
 	require.Equal(t, false, (*events)[0]["committed"])
+}
+
+func TestPromptCacheShadowConfiguredPointBudget(t *testing.T) {
+	svc, account, c, _ := shadowTestService(t)
+	svc.cfg.Gateway.PromptCacheShadow.MaxRetainedPoints = 1
+	ctx, a := svc.beginPromptCacheShadow(context.Background(), c, account)
+	capturePromptCacheShadow(ctx, shadowTestBody(), "http")
+	require.Equal(t, "observer_budget", a.lookupForTest(t).SkipReason)
+	a.finishForTest(t, shadowTestResult(), nil)
+	require.Empty(t, svc.promptCacheShadow.liveJobs)
 }
 
 func TestPromptCacheShadowAsyncSkipsOversizeReplayAndRecoversFromEncoderPanic(t *testing.T) {

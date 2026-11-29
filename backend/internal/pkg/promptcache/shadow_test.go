@@ -280,6 +280,9 @@ func TestShadowFingerprintReservationBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := e.Options().MaxRetainedPoints; got != 65536 {
+		t.Fatalf("default retained point limit = %d, want 65536", got)
+	}
 	body := testBody(strings.Repeat("x", 12000))
 	var attempts []*Attempt
 	for i := 0; i < 6; i++ {
@@ -295,14 +298,98 @@ func TestShadowFingerprintReservationBounds(t *testing.T) {
 	if e.retainedPoints != 0 {
 		t.Fatal("reservations leaked")
 	}
-	a := e.Begin(testScope(), testBody(strings.Repeat("x", 20000)), byteEncoder, time.Now())
+	oversized := []byte(`{"input":[{"type":"compaction","encrypted_content":"in"},"` + strings.Repeat("x", 20000) + `"]}`)
+	a := e.Begin(testScope(), oversized, byteEncoder, time.Now())
 	if a.SkipReason != "fingerprint_limit" {
 		t.Fatal("per-attempt bound not enforced")
+	}
+	if len(a.points) != 0 || len(a.opaqueKeys) != 0 || e.retainedPoints != 0 {
+		t.Fatal("oversized input retained unreserved fingerprints")
 	}
 	b := e.Begin(testScope(), body, byteEncoder, time.Now())
 	b.Commit(time.Now())
 	if e.retainedPoints != 0 || len(b.points) != 0 {
 		t.Fatal("successful commit retained fingerprint budget")
+	}
+}
+
+func TestShadowRaisedRetainedPoints(t *testing.T) {
+	const budget = 1 << 20
+	e, err := New(Options{MinPrefixTokens: 1, PrefixTokensStep: 1, MaxRetainedPoints: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.Options().MaxRetainedPoints; got != budget {
+		t.Fatalf("retained point limit = %d, want %d", got, budget)
+	}
+
+	body := testBody(strings.Repeat("x", 16000))
+	var a *Attempt
+	for range 5 {
+		a = e.Begin(testScope(), body, byteEncoder, time.Now())
+		defer a.Release()
+		if a.SkipReason != "" {
+			t.Fatal(a.SkipReason)
+		}
+	}
+	if e.retainedPoints <= DefaultMaxRetainedPoints {
+		t.Fatal("expected active requests to exceed the default budget")
+	}
+	const item = `{"type":"reasoning","encrypted_content":"output"}`
+	tooMany := []byte("[" + strings.Repeat(item+",", maxAttemptPoints-a.reserved) + item + "]")
+	if a.ObserveOutput(tooMany) {
+		t.Fatal("output exceeded the per-attempt limit")
+	}
+	if !a.ObserveOutput([]byte("[" + item + "]")) {
+		t.Fatal("output within the raised budget was rejected")
+	}
+}
+
+func TestShadowInputAndOutputShareRetainedPoints(t *testing.T) {
+	e, err := New(Options{MaxRetainedPoints: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	scope := testScope()
+	// Below the first token checkpoint, each input has three record anchors.
+	body := []byte(`{"input":"hello"}`)
+	opaqueBody := []byte(`{"input":[{"type":"compaction","encrypted_content":"input"}]}`)
+	one := []byte(`[{"type":"reasoning","encrypted_content":"one"}]`)
+	two := []byte(`[{"type":"reasoning","encrypted_content":"one"},{"type":"reasoning","encrypted_content":"two"}]`)
+	a := e.Begin(scope, body, byteEncoder, now)
+	b := e.BeginAtSubmission(scope, body, byteEncoder, now)
+	if !a.ObserveOutput(one) || e.retainedPoints != 7 {
+		t.Fatalf("one opaque output with two active inputs retained %d points, want 7", e.retainedPoints)
+	}
+	other := testEngine(t).Begin(scope, opaqueBody, byteEncoder, now)
+	defer other.Release()
+	if other.SkipReason != "" {
+		t.Fatalf("independent engine skipped input: %s", other.SkipReason)
+	}
+	if b.ObserveOutput(two) || b.OutputIndexed || len(b.outputOpaqueKeys) != 0 || e.retainedPoints != 7 {
+		t.Fatal("over-budget output partially installed or charged")
+	}
+	a.Release()
+	if !b.ObserveOutput(two) || !b.ObserveOutput(two) || e.retainedPoints != 5 {
+		t.Fatal("output retry failed to reuse released points or duplicate output was charged")
+	}
+	skipped := e.Begin(scope, opaqueBody, byteEncoder, now)
+	if skipped.SkipReason != "observer_budget" {
+		t.Fatalf("opaque input skip reason = %q, want observer_budget", skipped.SkipReason)
+	}
+	skipped.Release()
+	c := e.Begin(scope, body, byteEncoder, now)
+	if c.SkipReason != "" || e.retainedPoints != 8 {
+		t.Fatal("input did not fit exactly into the remaining budget")
+	}
+	if !b.CommitUsage(2000, 500, now) || e.retainedPoints != 3 {
+		t.Fatal("commit did not return all of its input and output points")
+	}
+	b.Release()
+	c.Release()
+	if c.ObserveOutput(one) || e.retainedPoints != 0 {
+		t.Fatal("released attempt acquired a new output reservation")
 	}
 }
 

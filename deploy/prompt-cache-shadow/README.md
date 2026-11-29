@@ -44,7 +44,7 @@ schema 4 的 `simulation_algorithm` 和 `prediction_basis` 均为 `anchor_latest
 
 ## 配置与边界
 
-管理员在 `/admin/upstream-channels` 的渠道编辑中设置“模拟缓存观测”。开关按账号当前明确绑定的上游渠道生效，与模型定价渠道不同；未绑定或关闭渠道的账号不计算、不记录模拟观测。迁移时已有渠道保留开启，新建渠道默认关闭。旧客户端更新名称或备注且未提供开关字段时，保留原值；编辑仍使用渠道版本和确认机制，避免覆盖他人的修改。
+管理员在 `/admin/upstream-channels` 的渠道编辑中设置“模拟缓存观测”。开关按账号当前明确绑定的上游渠道生效，控制该渠道的观测日志。迁移时已有渠道保留开启，新建渠道默认关闭。旧客户端更新名称或备注且未提供开关字段时，保留原值；编辑仍使用渠道版本和确认机制，避免覆盖他人的修改。
 
 渠道开关是节点总开关和 `account_ids` 筛选之后的额外条件，仅观测 OpenAI，不改请求、上游用量、用户扣费或额度。节点总开关关闭时，页面开启渠道也不会启动观测；当前仅 boscserver 启用总开关。关闭后已开始的请求可以完成观测，后续 HTTP 请求和现有 WebSocket 的新一轮请求重新检查。启用不清空未过期的历史指纹。
 
@@ -56,6 +56,8 @@ gateway:
     enabled: false
     account_ids: []
     compute_concurrency: 8
+    max_inflight_requests: 256
+    max_retained_points: 65536
     ttl_seconds: 3600
     min_prefix_tokens: 1024
     prefix_tokens_step: 128
@@ -67,7 +69,11 @@ gateway:
     log_queue_size: 1024
 ```
 
-配置是节点专用启动配置，不随主从同步；从站即使误开也不初始化。参数可用 `GATEWAY_PROMPT_CACHE_SHADOW_*` 环境变量覆盖，修改需要重启。保留期默认 1 小时，正文最多 8 MiB。模拟计算与上游请求并行；实际并发为配置上限（默认 8，可设 1～64）与 `GOMAXPROCS - 1` 的较小值。只有一个 Go 执行位时记录 `observer_no_cpu_headroom`，不计算；算力槽已满记 `observer_busy`。每进程最多 256 笔在途观测，额满记 `observer_inflight_limit`；等待上游时不占算力槽。每笔在途指纹（含密文身份）最多 16384 个，进程在途最多 65536 个，预算超限记录 `fingerprint_limit` 或 `observer_budget`。
+配置是节点专用启动配置，不随主从同步；从站即使误开也不初始化。参数可用 `GATEWAY_PROMPT_CACHE_SHADOW_*` 环境变量覆盖，修改需要重启。保留期默认 1 小时，正文最多 8 MiB。模拟计算与上游请求并行。实际计算槽数取 `compute_concurrency`（默认 8，可设 1～64）与 `GOMAXPROCS - 1` 的较小值。只有一个 Go 执行位记 `observer_no_cpu_headroom`，计算槽已满记 `observer_busy`。
+
+等待上游的预测释放计算槽，继续占用在途请求和指纹预算。`max_inflight_requests` 默认 256，可设至 512，额满记 `observer_inflight_limit`。`max_retained_points` 控制进程内同时留存的在途指纹（含密文身份），默认 65,536，可设至 1,048,576，额满记 `observer_budget`。这两项设为 0 时使用各自默认值。单笔仍最多 16,384 个指纹，超过记 `fingerprint_limit`。`max_entries` 单独控制历史索引容量。
+
+boscserver 的 400 并发配置为容器环境 `GOMAXPROCS=8`，以及上述 YAML 中的 `compute_concurrency: 6`、`max_inflight_requests: 512`、`max_retained_points: 1048576`。这组值供观测和渠道 Max 计费共用，渠道计费策略由管理员另行选择。
 
 日志 `lookup_timing=async_at_submission` 表示匹配只取发出前已经写入的记录；后台开始匹配前若旧记录被刷新或淘汰，允许少算。请求发送、首个内容和结束帧都不等待观测，快速完成的请求仍能在后台补记。HTTP 在上传结束后开始计算，不提供写出通知的传输在收到响应头时启动。Anthropic 兼容流只检查不超过 16 KiB 的用量事件，不为观测扫描正文片段。终态原文只在进程内短暂引用，最多与计算并发相同的份数；满时跳过输出锚点，不影响直接输入锚点。
 

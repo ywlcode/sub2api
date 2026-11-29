@@ -6,19 +6,30 @@ import (
 	"strings"
 )
 
+const defaultPromptCacheShadowMaxInflightRequests = 256
+
 type PromptCacheShadowConfig struct {
-	Enabled            bool    `mapstructure:"enabled"`
-	AccountIDs         []int64 `mapstructure:"account_ids"`
-	ComputeConcurrency int     `mapstructure:"compute_concurrency"`
-	TTLSeconds         int     `mapstructure:"ttl_seconds"`
-	MinPrefixTokens    int     `mapstructure:"min_prefix_tokens"`
-	PrefixTokensStep   int     `mapstructure:"prefix_tokens_step"`
-	MaxEntries         int     `mapstructure:"max_entries"`
-	MaxBodyBytes       int     `mapstructure:"max_body_bytes"`
-	LogDir             string  `mapstructure:"log_dir"`
-	LogRetentionDays   int     `mapstructure:"log_retention_days"`
-	LogMaxTotalMB      int     `mapstructure:"log_max_total_mb"`
-	LogQueueSize       int     `mapstructure:"log_queue_size"`
+	Enabled             bool    `mapstructure:"enabled"`
+	AccountIDs          []int64 `mapstructure:"account_ids"`
+	ComputeConcurrency  int     `mapstructure:"compute_concurrency"`
+	MaxInflightRequests int     `mapstructure:"max_inflight_requests"`
+	MaxRetainedPoints   int     `mapstructure:"max_retained_points"`
+	TTLSeconds          int     `mapstructure:"ttl_seconds"`
+	MinPrefixTokens     int     `mapstructure:"min_prefix_tokens"`
+	PrefixTokensStep    int     `mapstructure:"prefix_tokens_step"`
+	MaxEntries          int     `mapstructure:"max_entries"`
+	MaxBodyBytes        int     `mapstructure:"max_body_bytes"`
+	LogDir              string  `mapstructure:"log_dir"`
+	LogRetentionDays    int     `mapstructure:"log_retention_days"`
+	LogMaxTotalMB       int     `mapstructure:"log_max_total_mb"`
+	LogQueueSize        int     `mapstructure:"log_queue_size"`
+}
+
+func (c PromptCacheShadowConfig) EffectiveMaxInflightRequests() int {
+	if c.MaxInflightRequests > 0 {
+		return c.MaxInflightRequests
+	}
+	return defaultPromptCacheShadowMaxInflightRequests
 }
 
 func (c PromptCacheShadowConfig) Validate() error {
@@ -30,6 +41,7 @@ func (c PromptCacheShadowConfig) Validate() error {
 		{"prefix_tokens_step", c.PrefixTokensStep, 65536}, {"max_entries", c.MaxEntries, 1000000},
 		{"max_body_bytes", c.MaxBodyBytes, 8 << 20},
 		{"compute_concurrency", c.ComputeConcurrency, 64},
+		{"max_inflight_requests", c.MaxInflightRequests, 512}, {"max_retained_points", c.MaxRetainedPoints, 1 << 20},
 		{"log_retention_days", c.LogRetentionDays, 90}, {"log_max_total_mb", c.LogMaxTotalMB, 102400},
 		{"log_queue_size", c.LogQueueSize, 16384},
 	} {

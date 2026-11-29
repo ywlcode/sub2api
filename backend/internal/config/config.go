@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/promptcache"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/sysutil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamroute"
 	"github.com/Wei-Shaw/sub2api/internal/site"
@@ -1174,8 +1175,8 @@ func (c CodexWSAnchorConfig) Validate() error {
 }
 
 type GatewayConfig struct {
-	// PromptCacheShadow is node-local diagnostics; it never changes billing or
-	// the synchronized primary/secondary request policy.
+	// PromptCacheShadow controls node-local observation and predictor capacity.
+	// Each upstream channel selects its billing policy independently.
 	PromptCacheShadow PromptCacheShadowConfig `mapstructure:"prompt_cache_shadow"`
 	// DisableEncryptedAgentOwnerBinding permits completed opaque agent history
 	// on another normally eligible native Responses account. Delivery fences,
@@ -2351,6 +2352,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.prompt_cache_shadow.enabled", false)
 	viper.SetDefault("gateway.prompt_cache_shadow.account_ids", []int64{})
 	viper.SetDefault("gateway.prompt_cache_shadow.compute_concurrency", 8)
+	viper.SetDefault("gateway.prompt_cache_shadow.max_inflight_requests", defaultPromptCacheShadowMaxInflightRequests)
+	viper.SetDefault("gateway.prompt_cache_shadow.max_retained_points", promptcache.DefaultMaxRetainedPoints)
 	viper.SetDefault("gateway.prompt_cache_shadow.ttl_seconds", 3600)
 	viper.SetDefault("gateway.prompt_cache_shadow.min_prefix_tokens", 1024)
 	viper.SetDefault("gateway.prompt_cache_shadow.prefix_tokens_step", 128)
