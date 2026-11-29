@@ -81,7 +81,7 @@ class GoTestRunnerTests(unittest.TestCase):
         # authcache integration tests spawn an isolated process; a Redis service
         # container alone cannot satisfy their exec.LookPath("redis-server").
         workflow = yaml.safe_load((runner.ROOT / '.github/workflows/backend-ci.yml').read_text())
-        for job in ('unit-test', 'integration-test'):
+        for job in ('unit-test', 'integration-shard'):
             commands = [step.get('run', '') for step in workflow['jobs'][job]['steps']]
             install = next(i for i, command in enumerate(commands) if 'redis-server --version' in command)
             execute = next(i for i, command in enumerate(commands) if 'python3 .github/ci/go_tests.py' in command)

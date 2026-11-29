@@ -43,7 +43,9 @@
       "deploy/tests/docker-compose-trusted-proxies-env-test.sh",
       "deploy/docker-compose*",
       ".github/ci/go_tests.py",
-      ".github/ci/go-test-weights.json"
+      ".github/ci/go-test-weights.json",
+      ".github/ci/integration_shards.py",
+      ".github/ci/go-integration-weights.json"
     ]
   },
   "security-scan.yml": {

@@ -59,10 +59,14 @@ def run_command(command, output, name):
 
 
 def markdown(report):
-    rows = [f"### Go tests: {report['suite']} shard {report['shard'] + 1}/{report['total']}", '',
+    title = (f"Go tests: {report['suite']} (3 parallel shards)" if 'shard_attempts' in report else
+             f"Go tests: {report['suite']} shard {report['shard'] + 1}/{report['total']}")
+    rows = [f"### {title}", '',
             '| Command | Wall seconds | Exit code |', '| --- | ---: | ---: |']
     for result in report['runs']:
-        rows.append(f"| `{result['command'][0]} {result['command'][-1]}` | {result['wall_seconds']} | {result['exit_code']} |")
+        label = (f"shard {result.get('shard', report['shard'])} / {result['part']}" if 'part' in result
+                 else f"{result['command'][0]} {result['command'][-1]}")
+        rows.append(f"| `{label}` | {result['wall_seconds']} | {result['exit_code']} |")
     events = [e for r in report['runs'] for e in r['events']]
     rows += ['', f"Test outcomes (includes subtests): {dict(Counter(e['Action'] for e in events if 'Test' in e))}", '',
              'Go-reported elapsed time excludes compilation/setup; cached results may replay old timings.',
@@ -77,6 +81,17 @@ def markdown(report):
     return '\n'.join(rows) + '\n'
 
 
+def save_report(report, output):
+    (output / 'timings.json').write_text(json.dumps(report, indent=2) + '\n')
+    summary = markdown(report)
+    if 'coverage' in report:
+        summary += '\nIntegration coverage: ' + report['coverage'] + '\n'
+    (output / 'summary.md').write_text(summary)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as target:
+            target.write(summary)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('suite', choices=['unit', 'integration'])
@@ -84,8 +99,8 @@ def main():
     parser.add_argument('--total', type=int, default=1)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    if not 0 <= args.shard < args.total or (args.suite == 'integration' and args.total != 1):
-        parser.error('invalid shard; integration runs as one complete suite')
+    if not 0 <= args.shard < args.total or (args.suite == 'integration' and args.total not in (1, 3)):
+        parser.error('invalid shard; integration supports one or three runners')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     report = {'suite': args.suite, 'shard': args.shard, 'total': args.total, 'runs': []}
@@ -105,16 +120,14 @@ def main():
             if shards[args.shard]:
                 report['runs'].append(run_command(['make', 'test-unit-packages', 'TEST_FLAGS=-json',
                                                   'TEST_PACKAGES=' + ' '.join(shards[args.shard])], output, 'unit'))
+        elif args.total == 3:
+            from integration_shards import run_shard
+            run_shard(report, output, BACKEND, run_command)
         else:
             report['runs'].append(run_command(['make', 'test-integration', 'TEST_FLAGS=-json -count=1'], output, 'integration'))
         status = int(any(r['exit_code'] != 0 for r in report['runs']))
     finally:
-        (output / 'timings.json').write_text(json.dumps(report, indent=2) + '\n')
-        summary = markdown(report)
-        (output / 'summary.md').write_text(summary)
-        if os.environ.get('GITHUB_STEP_SUMMARY'):
-            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as target:
-                target.write(summary)
+        save_report(report, output)
     return status
 
 

@@ -52,26 +52,40 @@ def workflow_at(sha, filename):
     return yaml.safe_load(git('show', sha + ':.github/workflows/' + filename))
 
 
+def verification_jobs(workflow, job):
+    """Include workers behind a suite's public check, but not the changes selector."""
+    jobs = workflow['jobs']
+    selected, pending = {}, [job]
+    while pending:
+        name = pending.pop()
+        if name not in selected:
+            selected[name] = jobs[name]
+            needs = jobs[name].get('needs', [])
+            pending.extend(n for n in ([needs] if isinstance(needs, str) else needs) if n != 'changes')
+    return selected
+
+
 def definition(sha, filename, job):
     workflow = workflow_at(sha, filename)
     # The selection gate does not change the commands being verified.
-    spec = {k: v for k, v in workflow['jobs'][job].items() if k not in ('needs', 'if')}
-    return {'job': spec, 'env': workflow.get('env'), 'defaults': workflow.get('defaults'),
+    jobs = verification_jobs(workflow, job)
+    spec = {k: v for k, v in jobs.pop(job).items() if k not in ('needs', 'if')}
+    return {'job': spec, 'workers': jobs, 'env': workflow.get('env'), 'defaults': workflow.get('defaults'),
             'permissions': workflow.get('permissions')}
 
 
 def checks_candidate(sha, filename, job):
     # Default checkout on pull_request tests the synthetic merge tree, whose
     # base can change independently. Only reuse explicitly pinned head checks.
-    steps = workflow_at(sha, filename)['jobs'][job].get('steps', [])
-    checkouts = [step for step in steps if step.get('uses', '').startswith('actions/checkout@')]
     expected = '${{ github.event.pull_request.head.sha || github.sha }}'
-    return bool(checkouts) and all(step.get('with', {}).get('ref') == expected for step in checkouts)
+    for spec in verification_jobs(workflow_at(sha, filename), job).values():
+        checkouts = [s for s in spec.get('steps', []) if s.get('uses', '').startswith('actions/checkout@')]
+        if not checkouts or any(s.get('with', {}).get('ref') != expected for s in checkouts):
+            return False
+    return True
 
 
-def successful_job_names(sha, filename, job):
-    """Matrix jobs are reusable only when every expected shard succeeded."""
-    spec = workflow_at(sha, filename)['jobs'][job]
+def job_names(job, spec):
     matrix = spec.get('strategy', {}).get('matrix')
     if matrix is None:
         return {spec.get('name', job)}
@@ -79,6 +93,12 @@ def successful_job_names(sha, filename, job):
     if set(matrix) != {'shard'} or 'name' in spec or not isinstance(matrix['shard'], list) or not matrix['shard']:
         raise ValueError('unsupported evidence matrix')
     return {f'{job} ({shard})' for shard in matrix['shard']}
+
+
+def successful_job_names(sha, filename, job):
+    """A passing gate alone cannot stand in for a skipped or missing worker."""
+    return set().union(*(job_names(name, spec) for name, spec in
+                         verification_jobs(workflow_at(sha, filename), job).items()))
 
 
 def fingerprint(sha, filename, job, patterns):

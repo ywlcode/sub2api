@@ -126,6 +126,32 @@ class SelectionTests(unittest.TestCase):
                 raise TimeoutError('fixture')
         self.assertTrue(self.select(self.save(), Broken())['backend'][0])
 
+    def test_suite_gate_reuse_requires_workers_pinned_passing_and_unchanged(self):
+        path = self.root / '.github/workflows/main.yml'
+        workflow = yaml.safe_load(path.read_text())
+        workflow['jobs']['workers'] = dict(workflow['jobs']['backend'],
+                                           strategy={'matrix': {'shard': [0, 1, 2]}})
+        workflow['jobs']['backend']['needs'] = ['changes', 'workers']
+        path.write_text(yaml.safe_dump(workflow))
+        old = self.save()
+        self.write('docs/note.md', 'unchanged tests')
+        head = self.save()
+        names = {'backend', 'workers (0)', 'workers (1)', 'workers (2)'}
+        class Evidence:
+            def candidates(self, *args):
+                return [{'id': 1, 'head_sha': old}]
+            def successful_jobs(self, unused):
+                return names
+        self.assertFalse(self.select(head, Evidence())['backend'][0])
+        for missing in names:
+            with patch.object(Evidence, 'successful_jobs', return_value=names - {missing}):
+                self.assertTrue(self.select(head, Evidence())['backend'][0])
+        workflow['jobs']['workers']['steps'] = [{'uses': 'actions/checkout@v6'}, {'run': 'go test -race ./...'}]
+        path.write_text(yaml.safe_dump(workflow))
+        changed = self.save()
+        self.assertFalse(ci.checks_candidate(changed, 'main.yml', 'backend'))
+        self.assertTrue(ci.affected(old, changed, 'main.yml', 'backend', self.scopes['backend']))
+
     def test_manual_schedule_and_tags_force_full_checks(self):
         for event_name in ['workflow_dispatch', 'schedule']:
             result = ci.select('main.yml', self.scopes, event_name, {}, self.base)
@@ -195,6 +221,17 @@ class WiringTests(unittest.TestCase):
             workflow = yaml.safe_load((REPO / '.github/workflows' / filename).read_text())
             self.assertEqual(set(workflow['jobs']['changes']['outputs']), set(scopes), filename)
             for job in scopes:
+                if (filename, job) == ('backend-ci.yml', 'integration-test'):
+                    gate = workflow['jobs'][job]
+                    self.assertEqual(gate['needs'], ['changes', 'integration-shard'])
+                    self.assertEqual(gate['if'], "${{ !cancelled() && needs.changes.outputs['integration-test'] == 'true' }}")
+                    worker = workflow['jobs']['integration-shard']
+                    self.assertEqual(worker['needs'], 'changes')
+                    self.assertEqual(worker['if'], "needs.changes.outputs['integration-test'] == 'true'")
+                    self.assertEqual(worker['strategy'], {'fail-fast': False, 'matrix': {'shard': [0, 1, 2]}})
+                    for helper in ('go_tests.py', 'integration_shards.py', 'go-integration-weights.json'):
+                        self.assertTrue(ci.matches('.github/ci/' + helper, scopes[job]))
+                    continue
                 self.assertEqual(workflow['jobs'][job]['needs'], 'changes')
                 self.assertEqual(workflow['jobs'][job]['if'], f"needs.changes.outputs['{job}'] == 'true'")
         for p in (REPO / '.github/workflows').glob('*.yml'):

@@ -4,11 +4,13 @@ on:
     paths:
       - '.github/ci/**'
       - '.github/workflows/**'
+      - 'backend/Makefile'
   push:
     branches: [production, dev-ywlcode]
     paths:
       - '.github/ci/**'
       - '.github/workflows/**'
+      - 'backend/Makefile'
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,5 +25,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache: false
       - run: python3 -m pip install PyYAML==6.0.3
       - run: python3 -m unittest discover -s .github/ci -p 'test_*.py' -v

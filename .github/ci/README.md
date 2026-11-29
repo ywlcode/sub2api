@@ -19,23 +19,27 @@ python3 -m pip install PyYAML==6.0.3
 python3 -m unittest discover -s .github/ci -p 'test_*.py' -v
 ```
 
-它使用临时 Git 仓库和模拟 GitHub 返回值，覆盖删除、重命名、依赖变更、检查命令变更、旧成功复用、失败/API 异常回退及手动全量，不运行 Go/前端应用测试。
+验证使用临时 Git 仓库和模拟 GitHub 返回值；集成分片回归还会用本机 Go 在临时小模块内实际执行三个分片，不需要 Docker 或产品数据库。
 
 ## Go 测试并行与耗时报告
 
-后端选择器分别决定 `unit-test` 和 `integration-test`。单元测试在四个 GitHub 托管 runner 上按 package 分片，集成测试在独立 runner 同时执行；`test` 保留为汇总检查，任何应运行的分片失败、取消或跳过都会失败。复用单元测试证据要求四个分片全部成功，且源码、辅助脚本、分片权重和 job 定义一致；手动/tag 仍强制全量。整个旧 workflow 被新 head 取消时，汇总 job 也取消，避免 always() 任务在队列中阻塞后续运行；取消状态不算通过。
+后端选择器分别决定 `unit-test` 和 `integration-test`。单元测试用四个 runner，集成测试用三个 `integration-shard` runner；原名 `integration-test` 的 job 只合并并验证三片结果，`test` 仍是后端总检查。复用集成证据要求三个 worker 和汇总 job 全部成功，且源码、helper、权重、worker 和汇总定义一致。手动/tag 与发布分支 push 仍全量；已取消的 workflow 不再排队汇总。
 
 `.github/ci/go_tests.py` 从 `go list -tags=unit ./...` 动态发现全部包，再按 `go-test-weights.json` 的历史耗时从重到轻分配。新包按 1 秒估算并自动纳入；无测试包也保留。权重仅影响分配，不筛选测试。初始权重来自 [2026-11-17 的成功运行](https://github.com/ranxi2001/sub2api/actions/runs/44150112506)，其中 handler 581.520 秒、service 363.216 秒。包内用例尚未进一步拆分，因此单个重包仍可能决定单元测试关键路径。
 
-运行仍经过 backend Makefile：`test-unit-packages` 接收包列表，嵌套收款模块的 `test-collection` 在第 0 片执行一次；默认 `make test-unit` 仍包含两者。单元测试保留 Go 测试结果缓存。集成测试保留 PostgreSQL/Redis、Docker testcontainers 和 `GOFLAGS=-p=1`，增加 `-count=1` 确保外部服务检查实际执行。原先单独运行的 `TestUsageTrendAggregateTimezone` 已包含在完整集成套件内，不再重复启动仓库集成环境。每个单元分片和集成 runner 都安装并检查 redis-server，分别满足快照适配器和认证缓存跨进程 Pub/Sub 用例；服务容器不能替代这些用例自行启动的独立 Redis 进程。
+单元分片仍经过 backend Makefile：`test-unit-packages` 接收包列表，嵌套收款模块的 `test-collection` 在第 0 片执行一次，保留 Go 测试结果缓存。每个集成分片都有自己的 PostgreSQL、Redis、Docker testcontainers 和本机 redis-server；`GOFLAGS=-p=1` 保持片内串行。集成使用与 `make test-integration` 相同的 `-tags=integration -timeout=30m` 及 CI 的 `-json -count=1`；helper 测试对照 Makefile 验证这些参数。本地不指定分片仍运行原 Make 目标。两项 Compose 环境检查在第 0 片各执行一次。
+
+集成包来自当前提交的 `go list -tags=integration ./...`。除了 `internal/repository`，全部包原样执行；新包默认按 1 秒估算，耗时为零的包也分散编译。[基准 run 46273896732](https://github.com/ywlcode/sub2api/actions/runs/46273896732) 的 160 个包中，repository 单包 718.339 秒。按顶层时间由大至小取能放入一半预算的用例，36 个占 355.58 秒，其余 1,552 个占 355.59 秒。`go-integration-weights.json` 保存包耗时、这 36 个名字及工件摘要。两组使用同一个顶层精确表达式，分别用 `-run` 和 `-skip`；子测试跟随父测试，新增和改名用例自动进入补集。两组各计一次包启动成本，与其他整包按耗时分配后约为 503/503/503 秒，不含 runner 排队、编译或独立枚举的启动时间。
+
+一次 `go test -list` 独立枚举当前 repository 的可运行测试、fuzz 和 example。汇总检查每个整包的完成事件、repository 两组各自的用例归属，并比对顶层结果与枚举清单，漏测、重复、命令失败或分片缺失都会失败。只重跑失败 job 时，汇总取**同一 run 和 SHA** 内每片的最近一次工件，并记录实际 attempt；新失败不会回退到旧成功。
 
 缓存按 OS、架构、go.mod/go.sum、suite/分片与源码 SHA 分隔，按同一依赖和分片前缀恢复最近的编译缓存；各分片不竞争同一写入 key。相同 key 的成功重跑可直接命中。分片缓存未命中时，使用与 setup-go 相同的绝对路径和键格式，按当前 Go 版本/runner 镜像回退读取 production 已有的共享缓存（先匹配 go.sum，再匹配版本前缀），只向分片 key 写入；避免新 PR 因无法读取其他 PR 的专属缓存而完全冷启动。独立 runner 会增加总资源和冷启动开销；这里不变更 Runner 账户配额，也不使用生产服务器编译。
 
-每个 job 输出 summary 和保留 14 天的 `go-unit-<shard>-<attempt>` / `go-integration-<attempt>` artifact：
+集成的缓存先恢复本分片，再尝试原单片集成缓存，最后用上述 setup-go 回退路径。只有新的分片 key 会被写入。耗时工件保留 14 天：单元沿用 `go-unit-<shard>-<attempt>`；集成新增 `go-integration-shard-<shard>-<attempt>`，并保留原名 `go-integration-<attempt>` 的汇总工件：
 
 - `*.jsonl`：原始 `go test -json` 事件流，可直接使用 jq；make 命令回显等非 JSON 文本保留在 `.log` 中。
 - `*.log`：还原的测试输出；编译器 stderr 另见 Actions 日志。
 - `timings.json`、`summary.md`：命令墙钟时间、退出码、package / case 最慢 30 项、pass/fail/skip 计数。
-- `shards.json`：四片完整包列表，便于核对漏测或重新平衡。
+- `shards.json`：单元四片包列表；集成包含当前完整包清单及三片分配。汇总工件保留原 `integration.jsonl`、`integration.log`、`timings.json` 和 `summary.md`。原始流按片拼接，repository 有两条包完成事件；每次命令墙钟时间独立记录，不将并行命令耗时相加当作 CI 墙钟。
 
-[Go JSON 事件](https://pkg.go.dev/cmd/test2json)中的 Elapsed 不包含编译和 Runner 排队；命中测试缓存时可能回放之前的耗时，嵌套/并行用例也不能直接累加。评估加速应同时比较 Actions 的排队时间、job/step 墙钟时间及新报告，不能把四分片等同于四倍加速。首阶段保留完整回归，不引入基于依赖图的用例裁剪；慢测试时钟改造、进一步集成分片、Runner 扩容与发布缓存按采集结果另行评估。
+[Go JSON 事件](https://pkg.go.dev/cmd/test2json)中的 Elapsed 不包含编译和 runner 排队；命中测试缓存时可能回放之前的耗时，嵌套/并行用例也不能直接累加。对比 Actions 的排队时间、三片最慢的 job/step 墙钟、汇总时间及缓存命中情况，再评估实际加速。

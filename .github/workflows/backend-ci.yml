@@ -126,11 +126,15 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-  integration-test:
+  integration-shard:
     needs: changes
     if: needs.changes.outputs['integration-test'] == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     services:
       postgres:
         image: postgres:16-alpine
@@ -155,8 +159,10 @@ jobs:
       - name: Assert exact candidate head
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD_SHA"
       - name: Check Docker Compose simple mode environment
+        if: matrix.shard == 0
         run: /bin/sh deploy/tests/docker-compose-simple-mode-env-test.sh
       - name: Check Docker Compose trusted proxy environment
+        if: matrix.shard == 0
         run: /bin/sh deploy/tests/docker-compose-trusted-proxies-env-test.sh
       - uses: actions/setup-go@v6
         with:
@@ -179,8 +185,9 @@ jobs:
           path: |
             ${{ steps.go-cache.outputs.modules }}
             ${{ steps.go-cache.outputs.build }}
-          key: go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ env.EXPECTED_HEAD_SHA }}
+          key: go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-${{ matrix.shard }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ env.EXPECTED_HEAD_SHA }}
           restore-keys: |
+            go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-${{ matrix.shard }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
             go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
             ${{ steps.go-cache.outputs.bootstrap }}${{ hashFiles('backend/go.sum') }}
             ${{ steps.go-cache.outputs.bootstrap }}
@@ -199,15 +206,49 @@ jobs:
           # Keep real network timing fixtures isolated from other package/DB workloads.
           # Every integration package and its existing assertions still run.
           GOFLAGS: '-p=1'
-        run: python3 .github/ci/go_tests.py integration --output "$RUNNER_TEMP/go-test-results"
-      - name: Upload integration test timings
+        run: python3 .github/ci/go_tests.py integration --shard ${{ matrix.shard }} --total ${{ strategy.job-total }} --output "$RUNNER_TEMP/go-test-results"
+      - name: Upload integration shard results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: go-integration-${{ github.run_attempt }}
+          name: go-integration-shard-${{ matrix.shard }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/go-test-results
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
+
+  # Keep the public job and artifact names used by release verification.
+  integration-test:
+    needs: [changes, integration-shard]
+    if: ${{ !cancelled() && needs.changes.outputs['integration-test'] == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Assert exact candidate head
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: go-integration-shard-*-*
+          path: ${{ runner.temp }}/integration-input
+      - name: Verify coverage and merge timings
+        run: python3 .github/ci/integration_shards.py --input "$RUNNER_TEMP/integration-input" --output "$RUNNER_TEMP/integration-merged"
+      - name: Upload integration test timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-integration-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/integration-merged
+          retention-days: 14
+          if-no-files-found: error
+      - name: Require every integration worker
+        if: ${{ !cancelled() }}
+        env:
+          SHARD_RESULT: ${{ needs.integration-shard.result }}
+        run: test "$SHARD_RESULT" = success
 
   # Preserve the existing check name and reject unsuccessful selected suites.
   # An obsolete cancelled workflow must not queue this gate and block its successor.
