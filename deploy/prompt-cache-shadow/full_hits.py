@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report exact simulated full hits from one process's dedicated shadow disk segments."""
+"""Diagnose exact full hits of the legacy local_prefix_anchors_v3 predictor in schema 3/4 disk logs."""
 
 import argparse
 from collections import Counter
@@ -17,7 +17,7 @@ import sys
 import tempfile
 import zlib
 
-from analyze import COMPONENT, DECISIONS, EVENT_NAME, MAX_TOKEN_COUNT, STATS_NAME, bounded_int
+from analyze import COMPONENT, DECISIONS, EVENT_NAME, MAX_TOKEN_COUNT, PREDICTION_BASES, STATS_NAME, bounded_int
 
 
 NS = 10**9
@@ -61,6 +61,34 @@ def choice(obj, key, allowed):
     value = obj.get(key)
     require(isinstance(value, str) and value in allowed, "invalid or missing " + key)
     return value
+
+
+def observation_schema(obj):
+    version = integer(obj, "schema_version")
+    require(version in (3, 4) and obj.get("mode") == "observe_only"
+            and obj.get("prediction_basis") == PREDICTION_BASES[version],
+            "unsupported observation schema, basis, or mode")
+    if version == 4:
+        require(obj.get("legacy_prediction_basis") == PREDICTION_BASES[3], "unsupported legacy prediction basis")
+    return version
+
+
+def legacy_comparison(obj):
+    """Project a schema 4 observation onto exactly the fields used by the v3 diagnostic."""
+    shared = ("shadow_observation_id", "input_tokens", "upstream_cache_known", "upstream_cache_read_tokens",
+              "estimated_input_tokens", "committed", "skip_reason")
+    row = {key: obj[key] for key in shared if key in obj}
+    for key in ("comparable", "decision", "simulated_cache_read_tokens", "raw_simulated_cache_read_tokens",
+                "full_hit_trace", "measured_prefix_input_tokens", "measured_anchor_age_ms"):
+        if "legacy_" + key in obj:
+            row[key] = obj["legacy_" + key]
+    if flag(row, "comparable"):
+        require(flag(obj, "request_complete"), "declared legacy comparable without a completed request")
+        if row.get("skip_reason") == "simulation_unknown":
+            require(not flag(obj, "comparable") and not flag(obj, "simulation_known"),
+                    "primary simulation_unknown disagrees with primary comparison flags")
+            row["skip_reason"] = ""  # Only the primary prediction was skipped.
+    return row
 
 
 def instant(value, utc_only=False):
@@ -549,8 +577,7 @@ class Reader:
         if not self.window.start <= time < self.window.end:
             return
         require(not self.coverage.last, "in-window completion after balanced closing snapshot")
-        require(integer(obj, "schema_version") == 3 and obj.get("prediction_basis") == "local_prefix_anchors_v3"
-                and obj.get("mode") == "observe_only", "unsupported observation schema, basis, or mode")
+        version = observation_schema(obj)
         require(isinstance(obj.get("platform"), str) and obj["platform"], "missing platform")
         if obj["platform"] != "openai":
             self.foreign_platform += 1
@@ -562,6 +589,8 @@ class Reader:
         cohorts = (self.overall, self.channels[channel])
         for cohort in cohorts:
             cohort.observations += 1
+        if version == 4:
+            obj = legacy_comparison(obj)
         comparable = flag(obj, "comparable")
         known = flag(obj, "upstream_cache_known")
         committed = flag(obj, "committed")
@@ -589,6 +618,7 @@ class Reader:
             cohort.add_hit(total, real, evidence)
         if self.details is not None:
             row = {"time": utc(time), "upstream_channel_id": channel, "input_tokens": total,
+                   "observation_schema_version": version, "prediction_basis": PREDICTION_BASES[3],
                    "simulated_cache_read_tokens": predicted, "upstream_cache_read_tokens": real, **evidence}
             line = json.dumps(row, separators=(",", ":"), allow_nan=False)
             self.detail_bytes += len(line) + 1
@@ -597,6 +627,7 @@ class Reader:
 
     def report(self):
         return {"report_version": 1, "population": "logged_comparable_completed_openai_observations",
+                "diagnostic": "legacy_full_hit_source", "prediction_basis": PREDICTION_BASES[3],
                 "instance_id": self.window.instance,
                 "start_inclusive": utc(self.window.start), "end_exclusive": utc(self.window.end),
                 "coverage": self.coverage.report(), "other_platform_observations": self.foreign_platform,
@@ -663,8 +694,7 @@ def first_observation_snapshot(instance, segments, limit):
         else:
             rows += 1
             if obj.get("platform") == "openai" and "shadow_observation_id" in obj:
-                require(integer(obj, "schema_version") == 3 and obj.get("prediction_basis") == "local_prefix_anchors_v3"
-                        and obj.get("mode") == "observe_only", "unsupported observation before audit start")
+                observation_schema(obj)
                 integer(obj, "shadow_observation_id", 1, UINT64)
                 first_observation = time if first_observation is None else min(time, first_observation)
         return False

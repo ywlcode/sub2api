@@ -4,11 +4,21 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 )
 
 // Each canonical record is tokenized independently. Appending a new turn cannot
 // move an earlier record's BPE boundary or invalidate its measured usage anchor.
 func (e *Engine) promptPartsTrace(body []byte, hint string, shape *traceShape) (parts []string, protocol, layout, identity string, opaque int, opaqueHashes [][32]byte, reason string) {
+	parts, _, protocol, layout, identity, opaque, opaqueHashes, reason = e.promptPartsWithOpaqueCounts(body, hint, shape)
+	return
+}
+
+// On success, cumulative[i] counts opaque occurrences through the end of parts[i].
+// A nil slice means every part has count zero. Counts describe record boundaries
+// only. They give no position for an opaque occurrence within its record.
+func (e *Engine) promptPartsWithOpaqueCounts(body []byte, hint string, shape *traceShape) (parts []string, cumulative []uint16, protocol, layout, identity string, opaque int, opaqueHashes [][32]byte, reason string) {
 	var trace *shapeCapture
 	if shape != nil {
 		*shape = traceShape{}
@@ -62,25 +72,39 @@ func (e *Engine) promptPartsTrace(body []byte, hint string, shape *traceShape) (
 			return true
 		}
 		parts = append(parts, `"`+field+`"`+"\n")
+		if cumulative != nil {
+			cumulative = append(cumulative, uint16(opaque))
+		}
 		var value any
 		if decodeExactJSON(root[field], &value) != nil {
 			reason = "invalid_prompt"
 			return false
 		}
+		items, depth := promptItemsAtDepth(value, split)
 		start := 0
 		if trace != nil {
-			start = trace.before(field, promptItems(value, split), sanitize)
+			start = trace.before(field, items, sanitize)
 		}
-		if sanitize {
-			var err error
-			value, err = e.normalizeContent(value, &opaque, 0, &opaqueHashes)
-			if err != nil {
-				reason = err.Error()
-				return false
+		oversized := split && len(items) > maxAttemptPoints
+		ends := cumulative
+		for i, item := range items {
+			if sanitize {
+				var err error
+				items[i], err = e.normalizeContent(item, &opaque, depth, &opaqueHashes)
+				if err != nil {
+					reason = err.Error()
+					return false
+				}
+			}
+			if opaque > 0 && !oversized {
+				if ends == nil {
+					// All preceding parts, including controls and headers, were clear.
+					ends = make([]uint16, len(parts)+i, len(parts)+len(items))
+				}
+				ends = append(ends, uint16(opaque)) // bounded by maxAttemptPoints
 			}
 		}
-		items := promptItems(value, split)
-		if split && len(items) > maxAttemptPoints {
+		if oversized {
 			reason = "fingerprint_limit"
 			return false
 		}
@@ -94,6 +118,9 @@ func (e *Engine) promptPartsTrace(body []byte, hint string, shape *traceShape) (
 				trace.after(start+i, field, data, sanitize)
 			}
 			parts = append(parts, string(data)+"\n")
+			if ends != nil {
+				cumulative = ends[:len(parts)]
+			}
 		}
 		return true
 	}
@@ -137,10 +164,16 @@ func (e *Engine) promptPartsTrace(body []byte, hint string, shape *traceShape) (
 }
 
 func promptItems(value any, split bool) []any {
+	items, _ := promptItemsAtDepth(value, split)
+	return items
+}
+
+// Split history items start one level below the decoded field's array.
+func promptItemsAtDepth(value any, split bool) ([]any, int) {
 	if items, ok := value.([]any); split && ok {
-		return items
+		return items, 1
 	}
-	return []any{value}
+	return []any{value}, 0
 }
 
 func (e *Engine) normalizeContent(value any, opaque *int, depth int, hashes *[][32]byte) (any, error) {
@@ -177,7 +210,9 @@ func (e *Engine) normalizeContent(value any, opaque *int, depth int, hashes *[][
 			delete(node, "annotations")
 			delete(node, "logprobs")
 		}
-		for key, child := range node {
+		// Match canonicalJSON's object key order for opaque identities within a record.
+		for _, key := range slices.Sorted(maps.Keys(node)) {
+			child := node[key]
 			if key == "encrypted_content" || key == "signature" && (kind == "thinking" || kind == "redacted_thinking") || key == "data" && kind == "redacted_thinking" {
 				if child == nil || child == "" {
 					continue

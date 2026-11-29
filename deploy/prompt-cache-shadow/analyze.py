@@ -25,6 +25,8 @@ WRAPPER_FIELDS = ("log", "logs", "payload", "jsonPayload", "message", "msg")
 MAX_WRAPPER_DEPTH = 4
 MAX_WRAPPER_OBJECTS = 32
 DECISIONS = ("cold", "hit", "miss", "skipped")
+PREDICTION_BASES = {1: "estimated_tokens_v1", 2: "upstream_input_ratio_v2",
+                    3: "local_prefix_anchors_v3", 4: "anchor_latest_v1"}
 
 
 class LimitError(Exception):
@@ -155,13 +157,18 @@ class Event:
         input_tokens = token_value(obj, "input_tokens")
         real = token_value(obj, "upstream_cache_read_tokens")
         simulated = token_value(obj, "simulated_cache_read_tokens")
-        prediction_basis = "estimated_tokens_v1"
-        if obj.get("schema_version") in (2, 3):
-            prediction_basis = obj.get("prediction_basis")
-            if prediction_basis != {2: "upstream_input_ratio_v2", 3: "local_prefix_anchors_v3"}[obj["schema_version"]]:
+        version = obj["schema_version"]
+        prediction_basis = PREDICTION_BASES[version]
+        if version >= 2:
+            if obj.get("prediction_basis") != prediction_basis:
                 raise ValueError("unsupported normalized prediction basis")
             if simulated is not None and (input_tokens is None or simulated > input_tokens):
                 raise ValueError("normalized prediction exceeds or lacks upstream input")
+        if version == 4:
+            if obj.get("simulation_algorithm", prediction_basis) != prediction_basis:
+                raise ValueError("simulation algorithm disagrees with prediction basis")
+            if "simulation_known" in obj and obj["simulation_known"] is not (simulated is not None):
+                raise ValueError("simulation_known disagrees with primary prediction")
         warm_scope = obj.get("warm_scope", "legacy_request_namespace")
         if (not isinstance(warm_scope, str) or not warm_scope.strip()
                 or len(warm_scope) > MAX_LABEL_CHARS):
@@ -451,7 +458,7 @@ class Analyzer:
                     self.counts["invalid_writer_stats_events"] += 1
                 continue
             self.counts["shadow_events"] += 1
-            if type(obj.get("schema_version")) is not int or obj["schema_version"] not in (1, 2, 3):
+            if type(obj.get("schema_version")) is not int or obj["schema_version"] not in PREDICTION_BASES:
                 self.counts["unsupported_schema_lines"] += 1
                 continue
             try:
@@ -546,8 +553,8 @@ class Analyzer:
         ]
         return {
             "report_schema_version": 1,
-            "event_schema_version": 3,
-            "supported_event_schema_versions": [1, 2, 3],
+            "event_schema_version": max(PREDICTION_BASES),
+            "supported_event_schema_versions": sorted(PREDICTION_BASES),
             "state_scope": "process",
             "filters": {"account_ids": sorted(self.account_ids),
                         "min_real_hit_rate": str(min_real_hit_rate)
@@ -633,7 +640,8 @@ def iter_text(report):
             f"relative_quantiles_approximate={stats['relative_quantiles']['approximate']}"
         )
 
-    yield "Offline prompt-cache shadow analysis (schema=1/2/3, process state; no calibration)"
+    versions = "/".join(map(str, report["supported_event_schema_versions"]))
+    yield f"Offline prompt-cache shadow analysis (schema={versions}, process state; no calibration)"
     yield "counts=" + json.dumps(report["counts"], sort_keys=True)
     logging = report["logging"]
     yield (f"logging: known={logging['known']} lost_events={number(logging['lost_events'])} "

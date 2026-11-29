@@ -23,6 +23,8 @@ import (
 	"go.uber.org/zap"
 )
 
+const promptCacheShadowSimulationAlgorithm = "anchor_latest_v1"
+
 type promptCacheShadowState struct {
 	once   sync.Once
 	engine *promptcache.Engine
@@ -415,8 +417,10 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 	fields := []zap.Field{
 		zap.String("component", "service.prompt_cache_shadow"),
 		zap.Bool(logger.OpsSystemLogSkipField, true),
-		zap.Int("schema_version", 3),
-		zap.String("prediction_basis", "local_prefix_anchors_v3"),
+		zap.Int("schema_version", 4),
+		zap.String("simulation_algorithm", promptCacheShadowSimulationAlgorithm),
+		zap.String("prediction_basis", promptCacheShadowSimulationAlgorithm),
+		zap.String("legacy_prediction_basis", "local_prefix_anchors_v3"),
 		zap.String("mode", "observe_only"),
 		zap.String("instance_id", a.engine.InstanceID()),
 		zap.String("state_scope", "process"),
@@ -442,61 +446,42 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 		zap.Int("measured_anchor_capacity", anchorCapacity),
 		zap.Int("opaque_history_capacity", opaqueCapacity),
 	}
-	reason := ""
-	comparable := true
-	if a.attempt == nil {
-		reason = "wire_body_unavailable"
-		comparable = false
-	}
-	if a.attempt != nil && a.attempt.SkipReason != "" {
-		reason = a.attempt.SkipReason
-		comparable = false
-	}
 	input, cached, known := 0, 0, false
-	if result == nil || result.UsageUnavailable {
-		if reason == "" {
-			reason = "upstream_usage_unavailable"
-		}
-		comparable = false
-	} else {
+	usageAvailable := result != nil && !result.UsageUnavailable
+	if usageAvailable {
 		input = result.Usage.InputTokens
 		cached = result.Usage.CacheReadInputTokens
 		known = result.Usage.CacheReadKnown || (a.nativeCacheKnown && a.nativeCacheTokens == cached)
 		fields = append(fields, zap.String("request_id", result.RequestID), zap.String("response_model", result.UpstreamResponseModel))
-		if input <= 0 || cached < 0 || cached > input {
-			if reason == "" {
-				reason = "invalid_upstream_usage"
-			}
-			comparable = false
-		}
-		if !known {
-			if reason == "" {
-				reason = "upstream_cache_unknown"
-			}
-			comparable = false
-		}
 	}
 	complete := forwardErr == nil && result != nil && !result.ClientDisconnect && result.SucceededForScheduling() && (result.UpstreamTerminalEvent == "" || result.UpstreamTerminalEvent == "response.completed" || result.UpstreamTerminalEvent == "response.done")
-	if !complete {
-		if reason == "" {
-			reason = "incomplete_request"
-		}
-		comparable = false
+	reason := ""
+	switch {
+	case a.attempt == nil:
+		reason = "wire_body_unavailable"
+	case a.attempt.SkipReason != "":
+		reason = a.attempt.SkipReason
+	case !usageAvailable:
+		reason = "upstream_usage_unavailable"
+	case input <= 0 || cached < 0 || cached > input:
+		reason = "invalid_upstream_usage"
+	case !known:
+		reason = "upstream_cache_unknown"
+	case !complete:
+		reason = "incomplete_request"
 	}
-	fields = append(fields, zap.Bool("upstream_cache_known", known), zap.Bool("comparable", comparable), zap.String("skip_reason", reason))
-	if result != nil && !result.UsageUnavailable {
-		fields = append(fields, zap.Int("input_tokens", input))
-	} else {
-		fields = append(fields, zap.Any("input_tokens", nil))
-	}
-	if known {
-		fields = append(fields, zap.Int("upstream_cache_read_tokens", cached))
-	} else {
-		fields = append(fields, zap.Any("upstream_cache_read_tokens", nil))
-	}
+	fields = append(fields,
+		zap.Bool("request_complete", complete),
+		zap.Bool("upstream_cache_known", known),
+		shadowFieldOrNull(zap.Int("input_tokens", input), usageAvailable),
+		shadowFieldOrNull(zap.Int("upstream_cache_read_tokens", cached), known),
+	)
+	fields = appendPromptCacheShadowComparison(fields, a.attempt, input, cached, known, reason)
 	committed := false
+	decision := "skipped"
 	if a.attempt != nil {
 		p := a.attempt
+		decision = p.Decision
 		// A later trace can reference this instance's observation even if its upstream cache count is unknown.
 		if id := p.ObservationID(); id > 0 {
 			fields = append(fields, zap.Uint64("shadow_observation_id", id))
@@ -507,17 +492,16 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 			zap.Int("opaque_known_blocks", p.OpaqueKnownBlocks),
 			zap.Int("opaque_output_known_blocks", p.OpaqueOutputKnownBlocks),
 			zap.Int("opaque_unseen_blocks", p.OpaqueBlocks-p.OpaqueKnownBlocks),
-			zap.String("measured_anchor_status", p.AnchorStatus),
-			zap.Int64("measured_anchor_age_ms", p.MeasuredAnchorAge.Milliseconds()),
+			zap.String("legacy_measured_anchor_status", p.AnchorStatus),
+			zap.Int64("legacy_measured_anchor_age_ms", p.MeasuredAnchorAge.Milliseconds()),
 			zap.Uint64("opaque_history_evictions", p.OpaqueHistoryEvictions),
 			zap.Uint64("measured_anchor_evictions", p.AnchorEvictions),
 			zap.Uint64("measured_anchor_live_evictions", p.AnchorLiveEvictions),
 			zap.Uint64("measured_anchor_expired_reclaims", p.AnchorExpiredReclaims),
-			zap.Int("measured_prefix_input_tokens", p.MatchedInputTokens),
+			zap.Int("legacy_measured_prefix_input_tokens", p.MatchedInputTokens),
 			zap.String("logical_scope", "user_platform_model_protocol"),
 			zap.Uint64("account_live_evictions", p.AccountLiveEvictions),
 			zap.Uint64("account_expired_reclaims", p.AccountExpiredReclaims),
-			zap.String("decision", p.Decision),
 			zap.String("prompt_layout", p.Layout),
 			zap.String("protocol", p.Protocol),
 			zap.Int("estimated_input_tokens", p.EstimatedInputTokens),
@@ -533,38 +517,88 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, forwardEr
 			zap.Bool("expired", p.Expired),
 			zap.Int64("duration_us", p.ComputedIn.Microseconds()),
 		)
-		if p.SkipReason == "" && input > 0 {
-			predicted, raw := p.Compare(input)
-			fields = append(fields,
-				zap.Int("simulated_cache_read_tokens", predicted),
-				zap.Int("raw_simulated_cache_read_tokens", raw),
-				// Retain the old normalized-diagnostic field as an explicit alias.
-				zap.Int("scaled_simulated_cache_read_tokens", predicted),
-			)
-			if known {
-				fields = append(fields, zap.Int("cache_read_error_tokens", predicted-cached), zap.Float64("upstream_cache_hit_rate", float64(cached)/float64(input)), zap.Float64("simulated_cache_hit_rate", float64(predicted)/float64(input)))
-			}
-			if comparable && predicted == input {
-				// Freeze the trace for the async writer before CommitUsage releases the attempt.
-				if trace := p.FullHitTrace(input); trace != nil {
-					fields = append(fields, zap.Any("full_hit_trace", trace))
-				}
-			}
-		} else {
-			fields = append(fields, zap.Any("simulated_cache_read_tokens", nil))
-		}
-		if complete && !result.UsageUnavailable && input > 0 && cached >= 0 && cached <= input {
+		if complete && usageAvailable && input > 0 && cached >= 0 && cached <= input {
 			committed = p.CommitUsage(input, max(0, result.Usage.OutputTokens), time.Now())
 		}
-	} else {
-		fields = append(fields, zap.String("decision", "skipped"), zap.Any("simulated_cache_read_tokens", nil))
 	}
-	fields = append(fields, zap.Bool("committed", committed))
+	fields = append(fields, zap.String("decision", decision), zap.String("legacy_decision", decision), zap.Bool("committed", committed))
 	if a.state.emit != nil {
 		a.state.emit(fields)
 	} else if a.state.log != nil {
 		a.state.log.Emit(fields)
 	}
+}
+
+func shadowFieldOrNull(field zap.Field, known bool) zap.Field {
+	if !known {
+		return zap.Any(field.Key, nil)
+	}
+	return field
+}
+
+func appendPromptCacheShadowComparison(fields []zap.Field, p *promptcache.Attempt, input, cached int, upstreamKnown bool, skipReason string) []zap.Field {
+	evaluated := p != nil && p.SkipReason == "" && input > 0
+	observed := promptcache.ObservedEstimate{Status: "invalid_input"}
+	var legacy, legacyRaw int
+	if evaluated {
+		observed = p.CompareObserved(input)
+		legacy, legacyRaw = p.Compare(input)
+	}
+	// Keep baseline pairs and their trace even when the primary estimate is unknown.
+	legacyComparable := skipReason == ""
+	if legacyComparable && !observed.Known {
+		skipReason = "simulation_unknown"
+	}
+	fields = append(fields,
+		zap.Bool("comparable", skipReason == ""),
+		zap.Bool("legacy_comparable", legacyComparable),
+		zap.String("skip_reason", skipReason),
+		zap.String("simulation_status", observed.Status),
+		zap.Bool("simulation_known", observed.Known),
+		shadowFieldOrNull(zap.Int("simulated_cache_read_tokens", observed.Tokens), observed.Known),
+		shadowFieldOrNull(zap.Int("legacy_simulated_cache_read_tokens", legacy), evaluated),
+		shadowFieldOrNull(zap.Int("ratio_only_simulated_cache_read_tokens", observed.RatioOnlyTokens), evaluated),
+		shadowFieldOrNull(zap.Bool("full_record_matched", observed.FullRecordMatched), evaluated),
+		shadowFieldOrNull(zap.Int("simulation_candidate_count", observed.CandidateCount), evaluated),
+		shadowFieldOrNull(zap.Bool("simulation_candidate_truncated", observed.CandidateTruncated), evaluated),
+		shadowFieldOrNull(zap.Bool("simulation_tail_plain", observed.TailPlain), evaluated),
+		shadowFieldOrNull(zap.Int("simulation_matched_local_tokens", observed.MatchedLocalTokens), evaluated),
+	)
+	if !evaluated {
+		return fields
+	}
+	fields = append(fields,
+		zap.Int("legacy_raw_simulated_cache_read_tokens", legacyRaw),
+		zap.Int("legacy_scaled_simulated_cache_read_tokens", legacy),
+	)
+	if observed.AnchorKind != "" {
+		fields = append(fields,
+			zap.String("simulation_anchor_kind", observed.AnchorKind),
+			zap.Int("simulation_anchor_record", observed.AnchorRecord),
+			zap.Int("simulation_anchor_local_tokens", observed.AnchorLocalTokens),
+			zap.String("simulation_anchor_store", observed.AnchorStore),
+		)
+	}
+	if upstreamKnown {
+		fields = append(fields,
+			zap.Int("legacy_cache_read_error_tokens", legacy-cached),
+			zap.Float64("legacy_simulated_cache_hit_rate", float64(legacy)/float64(input)),
+			zap.Float64("upstream_cache_hit_rate", float64(cached)/float64(input)),
+		)
+		if observed.Known {
+			fields = append(fields,
+				zap.Int("cache_read_error_tokens", observed.Tokens-cached),
+				zap.Float64("simulated_cache_hit_rate", float64(observed.Tokens)/float64(input)),
+			)
+		}
+	}
+	if legacyComparable && legacy == input {
+		// Freeze the trace for the async writer before CommitUsage releases the attempt.
+		if trace := p.FullHitTrace(input); trace != nil {
+			fields = append(fields, zap.Any("legacy_full_hit_trace", trace))
+		}
+	}
+	return fields
 }
 
 func (s *OpenAIGatewayService) wrapPromptCacheShadowHooks(c *gin.Context, account *Account, hooks *OpenAIWSIngressHooks) (*OpenAIWSIngressHooks, func()) {

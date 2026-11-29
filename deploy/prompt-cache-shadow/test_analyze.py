@@ -128,6 +128,36 @@ class WriterLogTests(unittest.TestCase):
 
 
 class PredictionUnitsTests(unittest.TestCase):
+    def test_v4_primary_pairs_and_unknowns_are_separate_from_legacy(self):
+        v4 = event(schema_version=4, simulation_algorithm="anchor_latest_v1", prediction_basis="anchor_latest_v1",
+                   simulation_known=True, legacy_prediction_basis="local_prefix_anchors_v3", legacy_comparable=True,
+                   legacy_simulated_cache_read_tokens=1000, ratio_only_simulated_cache_read_tokens=400)
+        old = event(schema_version=3, prediction_basis="local_prefix_anchors_v3", simulated_cache_read_tokens=1000)
+        report = aggregate([old, v4, v4 | {"simulated_cache_read_tokens": 0, "upstream_cache_read_tokens": 0},
+                            v4 | {"simulation_known": False, "comparable": False, "skip_reason": "simulation_unknown",
+                                  "simulated_cache_read_tokens": None}])
+        self.assertEqual(report["supported_event_schema_versions"], [1, 2, 3, 4])
+        self.assertEqual(report["event_schema_version"], 4)
+        self.assertEqual(report["counts"]["analyzed_events"], 4)
+        groups = {g["prediction_basis"]: g for g in report["groups"]}
+        self.assertEqual(groups["local_prefix_anchors_v3"]["comparable"]["simulated_cache_read_tokens"], 1000)
+        main = groups["anchor_latest_v1"]
+        self.assertEqual(main["actual_known"]["samples"], 3)
+        self.assertEqual(main["incomparable_samples"], 1)
+        self.assertEqual(main["comparable"]["samples"], 2)
+        self.assertEqual(main["comparable"]["simulated_cache_read_tokens"], 600)
+        self.assertEqual(main["comparable"]["real_cache_read_tokens"], 800)
+        self.assertIn('prediction_basis="anchor_latest_v1"', analyze.render_text(report))
+
+    def test_v4_rejects_conflicting_basis_known_flag_and_token_units(self):
+        base = event(schema_version=4, prediction_basis="anchor_latest_v1", simulation_known=True)
+        bad = [{"prediction_basis": "local_prefix_anchors_v3"}, {"simulation_algorithm": "local_prefix_anchors_v3"},
+               {"simulated_cache_read_tokens": 1001}, {"simulated_cache_read_tokens": None},
+               {"simulation_known": False}, {"simulation_known": 1}]
+        report = aggregate([base | change for change in bad])
+        self.assertEqual(report["counts"]["invalid_event_lines"], len(bad))
+        self.assertEqual(report["selected_events"], 0)
+
     def test_local_anchors_keep_their_own_group_and_directional_errors(self):
         records = [event(schema_version=3, prediction_basis="local_prefix_anchors_v3",
                          warm_scope="user_model", simulated_cache_read_tokens=value,
@@ -379,7 +409,7 @@ class ParsingAndBoundsTests(unittest.TestCase):
             {"message": json.dumps(event())}, {"msg": json.dumps(event())},
             {"msg": "unrelated", "component": analyze.COMPONENT},
             event(component="other"), [event()], None,
-            event(schema_version=4), event(state_scope="shared"),
+            event(schema_version=5), event(state_scope="shared"),
         ]
         analyzer = analyze.Analyzer()
         analyzer.consume(io.BytesIO(jsonl(records) + b'\nnot-json\n{"log":"{broken"}\n\xff\n'))

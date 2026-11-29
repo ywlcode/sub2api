@@ -2,7 +2,7 @@
 
 仅观测 OpenAI 平台，不修改用户计费、额度、调度或响应。boscserver 是当前观测节点，ecosserver、xs199 不启用。离线工具只读本地 JSONL/gzip，使用 Python 3.9+ 标准库，不保存提示词或请求标识。
 
-主站出现模拟命中数恰好等于输入数时，可用[100% 命中的来源与分块对照](full-hit-diagnostics.md)核对实际被选中的历史请求、是否包含旧输出，以及两轮从哪一块开始不同。
+`analyze.py` 按事件的主预测统计误差和命中率。若要追查旧算法为什么报出 100% 命中，可用 `full_hits.py` 核对它选中的历史请求、旧输出及分块差异。见[旧算法满命中来源诊断](full-hit-diagnostics.md)。
 
 ```bash
 python3 -B deploy/prompt-cache-shadow/analyze.py --account-id 130 --json shadow.jsonl.gz
@@ -11,7 +11,19 @@ python3 -B -m unittest discover -s deploy/prompt-cache-shadow -p 'test_*.py' -v
 
 不传路径时读 stdin；`-` 最多一次。账号 ID 属于各站本地数据库，mmc 对照应使用明确的账号清单，不能把按本次命中率挑出的账号当作固定参考。
 
-## v3 本地逻辑缓存
+## schema 4 主预测与历史对照
+
+schema 4 的 `simulation_algorithm` 和 `prediction_basis` 均为 `anchor_latest_v1`。主值 `simulated_cache_read_tokens` 只在 `simulation_known=true` 时为整数。完整记录匹配看 `full_record_matched`。选中实测锚点时，`simulation_anchor_kind` 区分历史输入（`direct_input`）和历史输入加输出（`input_plus_output`），同组的 `simulation_anchor_record`、`simulation_anchor_local_tokens`、`simulation_anchor_store` 给出记录位置、本地 token 数和索引来源。
+
+| 要比较的数值 | 与上游配对的条件 | 解释 |
+| --- | --- | --- |
+| `simulated_cache_read_tokens` | `comparable` | 主算法。完整记录命中为 `exact_full`，部分命中可取兼容的实测锚点（`anchor_hit`）或明文尾部比例（`plain_ratio`）。 |
+| `legacy_simulated_cache_read_tokens` | `legacy_comparable` | 原 `local_prefix_anchors_v3` 预测。只有该值等于总输入时才可能有 `legacy_full_hit_trace`。 |
+| `ratio_only_simulated_cache_read_tokens` | `legacy_comparable` | 旧预测报满且本地前缀只是部分匹配时，改取总输入乘以本地前缀占比，向下取整。其余采用旧预测值。 |
+
+例如，新增未匹配密文可能使 `simulation_status=unmatched_tail_opaque`、主值为 `null`。若请求成功、上游明确返回缓存读取 0，且旧预测已知，则该笔计入 `actual_known` 和旧版可比样本，主预测误差统计排除该笔。此时 `comparable=false`、`legacy_comparable=true`、`skip_reason=simulation_unknown` 可以同时成立。上游用量未知则由 `upstream_cache_known=false` 和 `upstream_cache_read_tokens=null` 表示。
+
+## v3 本地逻辑缓存与 schema 4 的 legacy 基线
 
 本地逻辑前缀按用户／平台／实际模型／实际协议隔离；测试或缺少 UserID 时回退到 Key／分组。不同用户不共享。上游账号、`prompt_cache_key`、`session_id`、`conversation_id` 的变化保留为账号内诊断，不切断用户已有的逻辑缓存。主预测取账号与逻辑前缀候选中的较大值。
 
@@ -59,7 +71,7 @@ gateway:
 
 索引默认从 10 万扩到 100 万条，配置上限仍为 100 万。其中 25 万为账号诊断、65 万为用户逻辑前缀、10 万为实测锚点，独立 LRU；锚点只保存达到配置最小前缀阈值的成功请求完整输入和完整输出边界，不再被密集的普通断点挤掉。独立用户／模型预热与密文身份历史分别最多 10000 条。容量上限仍可能使条目早于 TTL 淘汰，不承诺所有流量下留满一小时。
 
-密文历史仅记录同一用户／平台／模型／协议下成功见过的 HMAC 身份，并标记是否来自已完成的响应输出，不能把身份相同当成 token 长度相同。日志 `opaque_known_blocks`、`opaque_output_known_blocks`、`opaque_unseen_blocks` 区分当前保留历史中的关联情况；unseen 可能是首次出现、密文变化或历史被回收，不等于已证明首次出现。`measured_anchor_status=hit/not_found/expired` 与锚点有效淘汰／过期回收累计计数一起使用，不能仅凭一次 not_found 断言原因。没有锚点的密文仍保持原来的保守预测，不按本次上游真实缓存计数拟合。
+密文历史仅记录同一用户／平台／模型／协议下成功见过的 HMAC 身份，并标记是否来自已完成的响应输出，不能把身份相同当成 token 长度相同。日志 `opaque_known_blocks`、`opaque_output_known_blocks`、`opaque_unseen_blocks` 区分当前保留历史中的关联情况；unseen 可能是首次出现、密文变化或历史被回收，不等于已证明首次出现。旧锚点状态在 schema 3 为 `measured_anchor_status`，在 schema 4 为 `legacy_measured_anchor_status`。结合锚点有效淘汰／过期回收累计计数解读 `hit/not_found/expired`。schema 4 主算法的估算结果见 `simulation_status`。
 
 词表复用仓库现有分词器，各记录按 UTF-8 安全的 8192 字节块分词，仍是近似模板。扩大正文上限不会无界扩容，但会增加大请求的临时解析和分词内存；不能继续用旧版 2 MiB 的内存实验代替新版 8 MiB 的峰值。
 
@@ -67,13 +79,13 @@ gateway:
 
 启用节点在日志目录下创建私有 `state/`，每分钟及优雅退出时检查状态；有新的成功提交才原子写入 `cache.bin`。只含 HMAC 指纹、历史计量、时间及本地 HMAC 密钥；目录 0700、文件 0600，不属于日志，不应上传到普通日志采集器。总条目和文件大小有上限，校验完整文件后才恢复；允许一分钟以内的墙钟回拨，略超前的条目时间收紧到恢复时间，不延长 TTL；忽略过期条目，并按当前 TTL 和容量收紧。每次进程有新 instance_id，`state_persistent/state_restored` 表达是否持久化、是否恢复，不能只凭 instance_id 改变判断全部冷启动。
 
-新版私有快照格式为 V4，包含独立锚点与密文身份历史；可以读取旧 V3 并提取仍保留的实测逻辑锚点，旧文件没有的密文身份不补造。日志事件仍用 schema 3 / `local_prefix_anchors_v3`，计算公式未变。回退到仅支持 V3 快照的旧二进制时会告警并冷启动观测器，不影响正式计费；需要保留旧观测状态时，在停旧进程后独立备份其 V3 文件再升级。
+私有快照 V4 引入了独立锚点与密文身份历史，可以读取旧 V3 并提取仍保留的实测逻辑锚点，旧文件没有的密文身份不补造。快照格式与日志事件 schema 分别版本化。回退到仅支持 V3 快照的旧二进制时会告警并冷启动观测器，不影响正式计费；需要保留旧观测状态时，在停旧进程后独立备份其 V3 文件再升级。
 
 损坏、权限不安全或不可读的状态文件会告警并冷启动，不影响业务；保存失败保留旧快照并告警。异常退出可能丢失最后一次快照之后约一分钟的观测。旧版没有状态文件，因此第一次升级不能恢复旧进程的内存。持久化依赖现有数据卷，不写 PostgreSQL、Redis 或用户账单。
 
 ## 日志与离线统计
 
-接受 `msg/message=prompt_cache.shadow`、`component=service.prompt_cache_shadow` 的合法事件。schema 1 保留 `estimated_tokens_v1`；schema 2 要求 `upstream_input_ratio_v2`；schema 3 要求 `local_prefix_anchors_v3`。分析器按 `(account_id, model, transport, warm_scope, prediction_basis)` 分组，三版不混算、不改写旧预测。v3 `warm_scope=user_model`，仅代表该用户用过模型，不表示每个会话都已有完整历史。
+接受 `msg/message=prompt_cache.shadow`、`component=service.prompt_cache_shadow` 的合法事件。schema 1–4 的主预测依次为 `estimated_tokens_v1`、`upstream_input_ratio_v2`、`local_prefix_anchors_v3`、`anchor_latest_v1`。分析器按 `(account_id, model, transport, warm_scope, prediction_basis)` 分组，每笔只进入其主预测所在组。`warm_scope=user_model` 表示该用户用过模型。
 
 `input_tokens` 始终是包含缓存读取的总输入。`actual_known` 包含所有真实用量已知的事件；`comparable` 只包含主预测和实际均已知、成功且未跳过的事件；`warm_only` 进一步排除 cold。命中率是缓存 token 总和／同组总输入，不是逐笔比例平均。主预测、原始估算前缀、账号匹配、共享逻辑匹配、历史锚点、密文块数、输出是否索引、过期与累计淘汰均分开记录。
 

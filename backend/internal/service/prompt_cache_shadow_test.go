@@ -69,6 +69,9 @@ func TestPromptCacheShadowNoAccountingMutationAndNoContent(t *testing.T) {
 	row := (*events)[0]
 	require.Equal(t, int64(1536), row["upstream_cache_read_tokens"])
 	require.Equal(t, int64(0), row["simulated_cache_read_tokens"])
+	require.Equal(t, true, row["simulation_known"])
+	require.Equal(t, "cold_or_miss", row["simulation_status"])
+	require.Equal(t, false, row["full_record_matched"])
 	require.Equal(t, "cold", row["decision"])
 	require.Equal(t, true, row["committed"])
 	raw, err := json.Marshal(row)
@@ -107,10 +110,21 @@ func TestPromptCacheShadowUnknownNotZeroAndFailedDoesNotWarm(t *testing.T) {
 			a.finish(r, tc.forwardErr)
 			row := (*events)[0]
 			require.Equal(t, false, row["comparable"])
+			require.Equal(t, false, row["legacy_comparable"])
 			require.Equal(t, tc.reason, row["skip_reason"])
 			require.Equal(t, tc.commit, row["committed"])
-			if !r.Usage.CacheReadKnown {
+			if !r.Usage.CacheReadKnown || r.UsageUnavailable {
+				require.Equal(t, false, row["upstream_cache_known"])
 				require.Nil(t, row["upstream_cache_read_tokens"])
+				require.NotContains(t, row, "upstream_cache_hit_rate")
+				require.NotContains(t, row, "cache_read_error_tokens")
+				require.NotContains(t, row, "legacy_cache_read_error_tokens")
+			}
+			if r.UsageUnavailable {
+				require.Equal(t, "invalid_input", row["simulation_status"])
+				require.Nil(t, row["simulated_cache_read_tokens"])
+				require.Nil(t, row["legacy_simulated_cache_read_tokens"])
+				require.Nil(t, row["ratio_only_simulated_cache_read_tokens"])
 			}
 			ctx, next := svc.beginPromptCacheShadow(context.Background(), c, account)
 			capturePromptCacheShadow(ctx, shadowTestBody(), "http")
@@ -140,10 +154,17 @@ func TestPromptCacheShadowNormalizesPredictionWithoutUsingRealCache(t *testing.T
 		require.True(t, ok)
 		require.LessOrEqual(t, predicted, int64(result.Usage.InputTokens))
 		require.Positive(t, predicted)
-		require.Equal(t, "local_prefix_anchors_v3", row["prediction_basis"])
-		require.Equal(t, int64(3), row["schema_version"])
-		require.Equal(t, row["matched_prefix_tokens"], row["raw_simulated_cache_read_tokens"])
-		require.Equal(t, predicted, row["scaled_simulated_cache_read_tokens"])
+		require.Equal(t, int64(4), row["schema_version"])
+		require.Equal(t, "anchor_latest_v1", row["simulation_algorithm"])
+		require.Equal(t, row["simulation_algorithm"], row["prediction_basis"])
+		require.Equal(t, "local_prefix_anchors_v3", row["legacy_prediction_basis"])
+		require.Equal(t, "exact_full", row["simulation_status"])
+		require.Equal(t, true, row["full_record_matched"])
+		require.Equal(t, int64(result.Usage.InputTokens), predicted)
+		require.Equal(t, predicted, row["ratio_only_simulated_cache_read_tokens"])
+		require.Equal(t, row["matched_prefix_tokens"], row["legacy_raw_simulated_cache_read_tokens"])
+		require.Equal(t, predicted, row["legacy_simulated_cache_read_tokens"])
+		require.Equal(t, row["legacy_simulated_cache_read_tokens"], row["legacy_scaled_simulated_cache_read_tokens"])
 		require.Equal(t, predicted-int64(cached), row["cache_read_error_tokens"])
 		if previous >= 0 {
 			require.Equal(t, previous, predicted, "actual upstream cached tokens must not influence prediction")
@@ -372,9 +393,21 @@ func TestPromptCacheShadowBusyDoesNotWaitOrAlterUsage(t *testing.T) {
 	original := *r
 	a.finish(r, nil)
 	require.Equal(t, original, *r)
-	require.Equal(t, "observer_busy", (*events)[0]["skip_reason"])
-	require.Equal(t, false, (*events)[0]["comparable"])
-	require.Equal(t, int64(1536), (*events)[0]["upstream_cache_read_tokens"])
+	row := (*events)[0]
+	require.Equal(t, "observer_busy", row["skip_reason"])
+	require.Equal(t, "skipped", row["legacy_decision"])
+	require.Equal(t, false, row["comparable"])
+	require.Equal(t, false, row["legacy_comparable"])
+	require.Equal(t, false, row["committed"])
+	require.Equal(t, true, row["request_complete"])
+	require.Equal(t, true, row["upstream_cache_known"])
+	require.Equal(t, int64(1536), row["upstream_cache_read_tokens"])
+	require.Equal(t, false, row["simulation_known"])
+	require.Equal(t, "invalid_input", row["simulation_status"])
+	for _, key := range []string{"simulated_cache_read_tokens", "legacy_simulated_cache_read_tokens", "ratio_only_simulated_cache_read_tokens", "full_record_matched", "simulation_candidate_count", "simulation_candidate_truncated", "simulation_tail_plain", "simulation_matched_local_tokens"} {
+		require.Contains(t, row, key)
+		require.Nil(t, row[key], key)
+	}
 }
 
 func occupyShadowWorkers(t *testing.T, svc *OpenAIGatewayService) {

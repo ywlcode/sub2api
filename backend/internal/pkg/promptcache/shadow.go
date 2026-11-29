@@ -11,7 +11,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"math/bits"
 	"strings"
 	"sync"
 	"time"
@@ -58,16 +57,18 @@ const (
 type Encode func(string) ([]uint, error)
 
 type point struct {
-	hash   [32]byte
-	tokens int
-	anchor bool
-	record uint16 // 1-based canonical part, shared by its token checkpoints.
+	hash      [32]byte
+	tokens    int
+	anchor    bool
+	tailPlain bool   // True only if no uncountable block can follow this exact checkpoint.
+	record    uint16 // 1-based canonical part, shared by its token checkpoints.
 }
 type entry struct {
 	key              [32]byte
 	expires, written time.Time
 	inputTokens      int
-	origin           traceOrigin // Process-local; old/restored entries deliberately have no origin.
+	origin           traceOrigin       // Process-local; old/restored entries deliberately have no origin.
+	latest           *datedMeasurement // Not restored from legacy peaks in S2PCV4.
 }
 
 type Engine struct {
@@ -136,6 +137,7 @@ func (e *Engine) RoutingFingerprint(session, conversation string) string {
 // Concurrent requests cannot claim their own future cache writes as hits.
 type Attempt struct {
 	traceAttempt
+	observedMatch
 	engine                                                      *Engine
 	points                                                      []point
 	accountNamespace, sharedNamespace, warmNamespace            [32]byte
@@ -180,7 +182,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 			a.releaseTraceSlot()
 		}
 	}()
-	parts, protocol, layout, identity, opaque, opaqueHashes, reason := e.promptPartsTrace(body, scope.Protocol, shape)
+	parts, opaqueThrough, protocol, layout, identity, opaque, opaqueHashes, reason := e.promptPartsWithOpaqueCounts(body, scope.Protocol, shape)
 	a.Protocol, a.Layout = protocol, layout
 	a.OpaqueBlocks = opaque
 	if reason != "" {
@@ -202,6 +204,10 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 	h := hmac.New(sha256.New, e.secret[:])
 	var token [8]byte
 	for index, part := range parts {
+		// Inside a record, only the preceding *completed* records can prove
+		// all opaque blocks are behind a token checkpoint.
+		plainStep := opaque == 0 || index > 0 && int(opaqueThrough[index-1]) == opaque
+		plainEnd := opaque == 0 || int(opaqueThrough[index]) == opaque
 		ids, err := encode(part)
 		if err != nil {
 			a.SkipReason = "tokenizer_error"
@@ -221,7 +227,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				}
 				var hash [32]byte
 				copy(hash[:], h.Sum(nil))
-				a.points = append(a.points, point{hash: hash, tokens: n, record: uint16(index + 1)})
+				a.points = append(a.points, point{hash: hash, tokens: n, record: uint16(index + 1), tailPlain: plainStep})
 			}
 		}
 		a.recordHash = e.recordDigest(a.recordHash, []byte(part))
@@ -231,7 +237,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				a.SkipReason = "fingerprint_limit"
 				return a
 			}
-			a.points = append(a.points, point{hash: a.recordHash, tokens: a.EstimatedInputTokens, anchor: true, record: uint16(index + 1)})
+			a.points = append(a.points, point{hash: a.recordHash, tokens: a.EstimatedInputTokens, anchor: true, record: uint16(index + 1), tailPlain: plainEnd})
 		}
 	}
 	a.CacheableInputTokens = a.EstimatedInputTokens
@@ -288,6 +294,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				continue
 			}
 			a.MatchedPrefixTokens = a.points[i].tokens
+			a.rememberObservedRaw(a.points[i])
 			a.rememberLocalMatch(a.points[i], item, "account")
 			a.CacheAge = now.Sub(item.written)
 			a.Decision = "hit"
@@ -306,6 +313,7 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 				continue
 			}
 			a.SharedPrefixTokens = a.points[i].tokens
+			a.rememberObservedRaw(a.points[i])
 			if a.SharedPrefixTokens > a.MatchedPrefixTokens {
 				a.rememberLocalMatch(a.points[i], item, "shared")
 			}
@@ -319,7 +327,16 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 			continue
 		}
 		key := e.key(a.sharedNamespace, p.hash)
-		if item, ok := e.anchors.lookup(key, now); ok && item.inputTokens >= e.options.MinPrefixTokens {
+		var boundary boundarySources
+		item, protected := e.anchors.lookup(key, now)
+		if protected {
+			boundary.add(item.latest, sourceProtected, e.options.MinPrefixTokens)
+			a.rememberObservedRaw(p)
+			if p.hash == a.recordHash {
+				a.fullRecord = true
+			}
+		}
+		if protected && item.inputTokens >= e.options.MinPrefixTokens {
 			if item.inputTokens > a.MatchedInputTokens {
 				a.MatchedInputTokens, a.MeasuredAnchorAge = item.inputTokens, now.Sub(item.written)
 				a.rememberMeasuredMatch(p, item, "protected")
@@ -335,13 +352,27 @@ func (e *Engine) Begin(scope Scope, body []byte, encode Encode, now time.Time) *
 			ns    [32]byte
 			name  string
 		}{{&e.prefixCache, a.accountNamespace, "account"}, {&e.shared, a.sharedNamespace, "shared"}} {
-			if item, ok := candidate.cache.lookup(e.key(candidate.ns, p.hash), now); ok && item.inputTokens >= e.options.MinPrefixTokens {
+			if item, ok := candidate.cache.lookup(e.key(candidate.ns, p.hash), now); ok {
+				// Presence of the complete record chain is independent of its
+				// historical peak or whether any measurement has been restored.
+				if p.hash == a.recordHash {
+					a.fullRecord = true
+				}
+				source := sourceShared
+				if candidate.cache == &e.prefixCache {
+					source = sourceAccount
+				}
+				boundary.add(item.latest, source, e.options.MinPrefixTokens)
+				if item.inputTokens < e.options.MinPrefixTokens {
+					continue
+				}
 				if item.inputTokens > a.MatchedInputTokens {
 					a.MatchedInputTokens, a.MeasuredAnchorAge = item.inputTokens, now.Sub(item.written)
 					a.rememberMeasuredMatch(p, item, candidate.name)
 				}
 			}
 		}
+		a.addObservedBoundary(p, boundary)
 	}
 	if a.MatchedInputTokens > 0 {
 		a.AnchorStatus = "hit"
@@ -380,13 +411,19 @@ func (a *Attempt) CommitUsage(inputTokens, outputTokens int, now time.Time) (com
 		e.stateRevision++
 		a.saveTraceSource(inputTokens, outputTokens, now)
 		inputOrigin := a.inputOrigin()
+		var direct *datedMeasurement
+		if inputTokens > 0 {
+			direct = &datedMeasurement{value: anchorMeasurement(inputTokens), at: now}
+		}
 		// Warmth describes the user's logical model cache, independent of an
 		// upstream account, routing key or evictable prefix.
 		e.warm.put(a.warmNamespace, now, 0)
 		for _, p := range a.points {
 			measured := 0
+			var observation *datedMeasurement
 			if p.anchor && p.hash == a.recordHash {
 				measured = max(0, inputTokens)
+				observation = direct
 			}
 			if p.anchor {
 				key := e.key(a.sharedNamespace, p.hash)
@@ -399,21 +436,22 @@ func (a *Attempt) CommitUsage(inputTokens, outputTokens int, now time.Time) (com
 				// Successful continued use renews the measured prefix, matching
 				// the ordinary index TTL. Failed requests cannot renew it.
 				if anchorMeasured >= e.options.MinPrefixTokens {
-					e.anchors.putOrigin(key, now, e.options.TTL, anchorMeasured, origin)
+					e.anchors.putObservation(key, now, e.options.TTL, anchorMeasured, origin, observation)
 				}
 			}
-			e.putOrigin(e.key(a.accountNamespace, p.hash), now, e.options.TTL, measured, inputOrigin)
-			e.shared.putOrigin(e.key(a.sharedNamespace, p.hash), now, e.options.TTL, measured, inputOrigin)
+			e.putObservation(e.key(a.accountNamespace, p.hash), now, e.options.TTL, measured, inputOrigin, observation)
+			e.shared.putObservation(e.key(a.sharedNamespace, p.hash), now, e.options.TTL, measured, inputOrigin, observation)
 		}
 		if a.OutputIndexed && inputTokens > 0 && outputTokens >= 0 && outputTokens <= int(^uint(0)>>1)-inputTokens {
+			output := &datedMeasurement{value: -anchorMeasurement(inputTokens + outputTokens), at: now}
 			for _, candidate := range []struct {
 				cache *prefixCache
 				ns    [32]byte
 			}{{&e.prefixCache, a.accountNamespace}, {&e.shared, a.sharedNamespace}} {
-				candidate.cache.putOrigin(e.key(candidate.ns, a.outputHash), now, e.options.TTL, inputTokens+outputTokens, inputOrigin.output())
+				candidate.cache.putObservation(e.key(candidate.ns, a.outputHash), now, e.options.TTL, inputTokens+outputTokens, inputOrigin.output(), output)
 			}
 			if inputTokens+outputTokens >= e.options.MinPrefixTokens {
-				e.anchors.putOrigin(e.key(a.sharedNamespace, a.outputHash), now, e.options.TTL, inputTokens+outputTokens, inputOrigin.output())
+				e.anchors.putObservation(e.key(a.sharedNamespace, a.outputHash), now, e.options.TTL, inputTokens+outputTokens, inputOrigin.output(), output)
 			}
 		}
 		for _, key := range a.opaqueKeys {
@@ -490,10 +528,14 @@ func (e *prefixCache) putMeasured(key [32]byte, now time.Time, ttl time.Duration
 }
 
 func (e *prefixCache) putOrigin(key [32]byte, now time.Time, ttl time.Duration, measured int, origin traceOrigin) {
+	e.putObservation(key, now, ttl, measured, origin, nil)
+}
+
+func (e *prefixCache) putObservation(key [32]byte, now time.Time, ttl time.Duration, measured int, origin traceOrigin, current *datedMeasurement) {
 	if e.limit <= 0 {
 		return
 	}
-	item := entry{key: key, written: now, inputTokens: measured, origin: origin}
+	item := entry{key: key, written: now, inputTokens: measured, origin: origin, latest: current}
 	if ttl > 0 {
 		item.expires = now.Add(ttl)
 	}
@@ -504,6 +546,9 @@ func (e *prefixCache) putOrigin(key [32]byte, now time.Time, ttl time.Duration, 
 			if prior.inputTokens > 0 && prior.inputTokens >= item.inputTokens {
 				item.inputTokens, item.origin = prior.inputTokens, prior.origin
 			}
+		}
+		if prior, ok := elem.Value.(entry); ok && (prior.expires.IsZero() || now.Before(prior.expires)) {
+			item.latest = prior.latest.updated(current)
 		}
 		elem.Value = item
 		e.lru.MoveToFront(elem)
@@ -562,8 +607,6 @@ func (a *Attempt) Compare(inputTokens int) (predicted, raw int) {
 	// Exact floor(input * matched / estimated), without float rounding or int
 	// overflow. Since matched < estimated, the quotient is bounded by input and
 	// Div64's high-word precondition is satisfied for every positive int input.
-	hi, lo := bits.Mul64(uint64(inputTokens), uint64(raw))
-	quotient, _ := bits.Div64(hi, lo, uint64(a.EstimatedInputTokens))
-	predicted = min(inputTokens, max(int(quotient), a.MatchedInputTokens))
+	predicted = min(inputTokens, max(prefixRatio(inputTokens, raw, a.EstimatedInputTokens), a.MatchedInputTokens))
 	return
 }

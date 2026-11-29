@@ -39,6 +39,18 @@ def event(sec=1, **changes):
     return obj
 
 
+def event_v4(sec=1, **changes):
+    obj = event(sec, schema_version=4, request_complete=True, simulation_algorithm="anchor_latest_v1",
+                prediction_basis="anchor_latest_v1", simulation_known=True, simulated_cache_read_tokens=250,
+                legacy_prediction_basis="local_prefix_anchors_v3", legacy_decision="hit", legacy_comparable=True,
+                legacy_simulated_cache_read_tokens=5000, legacy_raw_simulated_cache_read_tokens=30,
+                legacy_measured_prefix_input_tokens=6300, legacy_measured_anchor_age_ms=17)
+    for key in ("raw_simulated_cache_read_tokens", "measured_prefix_input_tokens", "measured_anchor_age_ms"):
+        del obj[key]
+    obj.update(changes)
+    return obj
+
+
 def snapshot(sec, sequence, written, **changes):
     counters = {k: 0 for k in fh.COUNTERS}
     counters.update(written_events=written, retained_bytes=50000, retention_shortened=False, oldest_segment_time="")
@@ -119,6 +131,52 @@ class FullHitTests(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertNotIn(SECRET, err)
         return err
+
+    def test_v4_automatic_window_and_mixed_legacy_full_hit_population(self):
+        unknown = event_v4(1, simulation_known=False, comparable=False, skip_reason="simulation_unknown",
+                           simulated_cache_read_tokens=None, upstream_cache_read_tokens=0, legacy_full_hit_trace=trace())
+        primary_full = event_v4(2, simulated_cache_read_tokens=5000, legacy_simulated_cache_read_tokens=250)
+        missing_trace = event_v4(3, full_hit_trace=trace())  # An unprefixed trace cannot supply v4 legacy evidence.
+        skipped = event_v4(4, request_complete=False, comparable=False, legacy_comparable=False,
+                           committed=False, skip_reason="incomplete_request")
+        old = event(5, simulated_cache_read_tokens=1000)
+        rows = [event_v4(-2), snapshot(0, 1, 1), unknown, primary_full, missing_trace, skipped, old,
+                snapshot(120, 2, 6)]
+        with tempfile.TemporaryDirectory() as directory:
+            p = segment(Path(directory), 1, -60, rows, compressed=True)
+            rc, out, err = cli(["--end", when(120), "--details", str(p)])
+        self.assertEqual((rc, err), (0, ""))
+        result = json.loads(out)
+        summary = result["summary"]
+        self.assertEqual(summary["start_inclusive"], when())
+        self.assertEqual(summary["diagnostic"], "legacy_full_hit_source")
+        self.assertEqual(summary["prediction_basis"], "local_prefix_anchors_v3")
+        for cohort in (summary["overall"], summary["channels"][0]):
+            self.assertEqual(cohort["full_hit_share_of_comparable"], {"numerator": 2, "denominator": 4})
+            self.assertEqual(cohort["comparable_simulated_token_rate"], {"numerator": 11250, "denominator": 20000})
+            self.assertEqual(cohort["incomparable"], 1)
+        hit, missing = result["hits"]
+        self.assertEqual((hit["time"], hit["prediction_basis"], hit["observation_schema_version"]),
+                         (when(1), "local_prefix_anchors_v3", 4))
+        self.assertEqual((hit["simulated_cache_read_tokens"], hit["raw_simulated_cache_read_tokens"],
+                          hit["upstream_cache_read_tokens"], hit["measured_anchor_refresh_age_ms_at_lookup"]),
+                         (5000, 30, 0, 17))
+        self.assertEqual((hit["source_status"], missing["source_status"]), ("available", "trace_missing"))
+        self.assertEqual(missing["time"], when(3))
+
+    def test_v4_rejects_invalid_legacy_evidence_even_with_valid_primary_values(self):
+        traced = event_v4(legacy_full_hit_trace=trace(), simulated_cache_read_tokens=5000,
+                          raw_simulated_cache_read_tokens=30, measured_prefix_input_tokens=6300)
+        bad = [traced | change for change in (
+            {"legacy_prediction_basis": "anchor_latest_v1"}, {"request_complete": False},
+            {"legacy_comparable": False}, {"legacy_simulated_cache_read_tokens": 4999},
+            {"legacy_measured_prefix_input_tokens": 1}, {"skip_reason": "incomplete_request"},
+        )]
+        for missing in ("legacy_comparable", "legacy_simulated_cache_read_tokens", "legacy_raw_simulated_cache_read_tokens"):
+            bad.append({k: v for k, v in traced.items() if k != missing})
+        for index, row in enumerate(bad):
+            with self.subTest(index=index):
+                self.run_records([snapshot(0, 1, 0), row, snapshot(120, 2, 1)], valid=False)
 
     def test_two_hour_automatic_start_mixed_segments_scope_and_exact_counter_math(self):
         big = 2**62
