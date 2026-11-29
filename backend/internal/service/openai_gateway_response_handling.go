@@ -2768,7 +2768,8 @@ func writeOpenAINonStreamingBody(c *gin.Context, status int, contentType string,
 		return err
 	}
 	c.Writer.Header().Set("Content-Type", contentType)
-	c.Writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	// Let net/http frame delivery: a downstream writer can fail or flush
+	// before the handler has finished publishing the continuation state.
 	c.Writer.WriteHeader(status)
 	n, err := c.Writer.Write(body)
 	if err != nil {

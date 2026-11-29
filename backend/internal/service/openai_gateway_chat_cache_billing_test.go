@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	cacheChatUsage     = `{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":20}`
-	cacheChatEffective = `{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,"prompt_tokens_details":{"cached_tokens":12},"prompt_cache_hit_tokens":12,"prompt_cache_miss_tokens":8}`
+	cacheChatUsage     = `{"prompt_tokens":2048,"completion_tokens":3,"total_tokens":2051,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":2048}`
+	cacheChatEffective = `{"prompt_tokens":2048,"completion_tokens":3,"total_tokens":2051,"prompt_tokens_details":{"cached_tokens":1152},"prompt_cache_hit_tokens":1152,"prompt_cache_miss_tokens":896}`
 	cacheChatJSON      = `{"id":"chat_1","object":"chat.completion","model":"provider","service_tier":"default","choices":[{"index":0,"message":{"role":"assistant","content":"usage: cached_tokens=0"},"finish_reason":"stop"}],"usage":` + cacheChatUsage + "}"
 	cacheChatFirst     = `data: {"id":"chat_1","object":"chat.completion.chunk","model":"provider","choices":[{"index":0,"delta":{"content":"usage: cached_tokens=0"}}],"usage":null}` + "\n\n"
 	cacheChatStop      = `data: {"id":"chat_1","model":"provider","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
@@ -56,8 +56,8 @@ func TestNativeChatCacheBillingWire(t *testing.T) {
 		{"sse", true, streamBody, true},
 		{"sse_crlf", true, strings.ReplaceAll(streamBody, "\n", "\r\n"), true},
 		{"unterminated_data_line", true, strings.TrimSuffix(streamBody, "\n\n"), false},
-		{"json_missing_total", false, strings.Replace(cacheChatJSON, `"total_tokens":23,`, "", 1), false},
-		{"json_conflicting_total", false, strings.Replace(cacheChatJSON, `"total_tokens":23`, `"total_tokens":22`, 1), false},
+		{"json_missing_total", false, strings.Replace(cacheChatJSON, `"total_tokens":2051,`, "", 1), false},
+		{"json_conflicting_total", false, strings.Replace(cacheChatJSON, `"total_tokens":2051`, `"total_tokens":2050`, 1), false},
 		{"json_missing_cache", false, strings.Replace(cacheChatJSON, `,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0`, "", 1), false},
 		{"duplicate_usage_keys", false, strings.Replace(cacheChatJSON, `"cached_tokens":0`, `"cached_tokens":0,"cached_tokens":0`, 1), false},
 		{"conflicting_alias", true, strings.Replace(streamBody, `"prompt_cache_hit_tokens":0`, `"prompt_cache_hit_tokens":2`, 1), false},
@@ -72,7 +72,7 @@ func TestNativeChatCacheBillingWire(t *testing.T) {
 		{"multiline_usage_event", true, cacheChatFirst + cacheChatStop + strings.TrimSuffix(cacheChatLast, "\n") + "data: {}\n\n" + cacheChatDone, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, quote := cacheBillingWireTestContext(t, 12)
+			ctx, quote := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 			meter := &regionalMeterAttempt{}
 			rec := httptest.NewRecorder()
 			result, err := deliverCacheChat(ctx, meter, rec, io.NopCloser(strings.NewReader(tc.body)), tc.stream)
@@ -112,7 +112,7 @@ func TestNativeChatCacheBillingWire(t *testing.T) {
 }
 
 func TestNativeChatCacheBillingFirstFlushAndOpenTerminal(t *testing.T) {
-	ctx, quote := cacheBillingWireTestContext(t, 12)
+	ctx, quote := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	writer := newOpenAIResponseFlushRecorder()
 	reader, pipe := io.Pipe()
 	defer reader.Close()

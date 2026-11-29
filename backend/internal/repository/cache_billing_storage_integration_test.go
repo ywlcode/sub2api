@@ -248,10 +248,11 @@ func TestCacheBillingRegionalPrimaryPersistsDecision(t *testing.T) {
 
 	price := ledger.Price{Model: "local-cache", Input: 10_000_000_000, Output: 2_000_000_000, CacheRead: 1_000_000_000, CacheCreation: 5_000_000_000, MaxInput: 100, MaxOutput: 4}
 	require.NoError(t, ledger.InstallPrice(ctx, db, price))
-	maximum, err := price.Maximum(4)
+	maximum, err := price.Maximum(price.MaxOutput)
 	require.NoError(t, err)
 	res := regionalLedgerReservation(regionalLedgerLease("", user.ID, maximum), "local-cache", maximum)
 	res.AccountID, res.APIKeyID, res.Model, res.PricingVersion, res.CachePolicy = account.ID, key.ID, price.Model, price.Version(), &policy
+	res.CacheOutputLimit = price.MaxOutput
 	guard := func(context.Context, *sql.Tx) error { return nil }
 	_, holds, _ := NewRegionalFundsAuthorities(db, guard)
 	_, err = holds.Reserve(ctx, res)
@@ -259,6 +260,7 @@ func TestCacheBillingRegionalPrimaryPersistsDecision(t *testing.T) {
 	require.NoError(t, holds.Start(ctx, res.RequestID))
 	e := regionalLedgerEvent(res, 0)
 	e.Usage.SchemaVersion = ledger.CacheBillingEventVersion
+	e.PricingVersion = ledger.CachePricingVersion(res.PricingVersion)
 	e.InputTokens, e.OutputTokens, e.CacheReadTokens, e.CacheCreationTokens = 70, 4, 20, 10
 	e.CacheBilling = &ledger.CacheBilling{CachePolicy: policy, CacheReadKnown: true, SimulatedCacheReadTokens: 70, EffectiveCacheReadTokens: 70, CacheCreation30mTokens: 3, CacheCreation12hTokens: 7}
 	raw, customer, err := e.CacheCharges(price)

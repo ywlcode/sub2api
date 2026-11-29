@@ -15,6 +15,9 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// The wire fixtures with 2048 input tokens should project a 1152-token read.
+const cacheBillingWirePrediction = 1200
+
 // Exercise the production attempt, its once-only decision and finish handoff.
 // Only the frozen lookup and pricing I/O are replaced in wire tests.
 type cacheBillingWireTestDecision struct {
@@ -25,7 +28,7 @@ type cacheBillingWireTestDecision struct {
 	attempt *promptCacheShadowAttempt
 }
 
-func cacheBillingWireTestContext(t *testing.T, effectiveRead int) (context.Context, *cacheBillingWireTestDecision) {
+func cacheBillingWireTestContext(t *testing.T, predictedRead int) (context.Context, *cacheBillingWireTestDecision) {
 	t.Helper()
 	engine, err := promptcache.New(promptcache.Options{MaxEntries: 32})
 	require.NoError(t, err)
@@ -37,7 +40,7 @@ func cacheBillingWireTestContext(t *testing.T, effectiveRead int) (context.Conte
 		billing:                 &cacheBillingAttempt{revision: 1, service: &OpenAIGatewayService{cfg: &config.Config{}}},
 		job: &shadowLookupJob{state: state, ready: ready, end: make(chan shadowEnd, 1), forBilling: true,
 			predict: func(int) promptcache.ObservedEstimate {
-				return promptcache.ObservedEstimate{Known: true, Tokens: effectiveRead}
+				return promptcache.ObservedEstimate{Known: true, Tokens: predictedRead}
 			}},
 	}
 	rec := &cacheBillingWireTestDecision{attempt: a}
@@ -127,22 +130,39 @@ func TestCacheBillingWireSourceTotals(t *testing.T) {
 	}
 }
 
+func TestCacheBillingWireShortPromptKeepsProviderRead(t *testing.T) {
+	ctx, rec := cacheBillingWireTestContext(t, 12)
+	raw := OpenAIUsage{InputTokens: 20, OutputTokens: 3, CacheReadKnown: true, CacheReadInputTokens: 2}
+	body := []byte(`{"object":"response","status":"completed","usage":{"input_tokens":20,"output_tokens":3,"total_tokens":23,"input_tokens_details":{"cached_tokens":2}}}`)
+	result := &OpenAIForwardResult{Usage: raw, UpstreamTerminalEvent: "json"}
+
+	got := rewriteCacheBillingClientUsage(ctx, body, APIProtocolResponses, raw, result)
+	rec.finish(result)
+	require.Equal(t, body, got)
+	require.Empty(t, rec.Reason)
+	require.NotNil(t, result.CacheBilling.SimulatedCacheReadTokens)
+	require.Zero(t, *result.CacheBilling.SimulatedCacheReadTokens)
+	require.False(t, result.CacheBilling.Applied)
+	require.Equal(t, raw, result.CacheBilling.Effective)
+	require.Zero(t, rec.Calls)
+}
+
 func TestCacheBillingWireUpdatesOnlyRecognizedCounters(t *testing.T) {
-	raw := OpenAIUsage{InputTokens: 20, OutputTokens: 3, CacheReadKnown: true, CacheCreationInputTokens: 4}
+	raw := OpenAIUsage{InputTokens: 2048, OutputTokens: 3, CacheReadKnown: true, CacheCreationInputTokens: 4}
 	const opaque = `"other":{"input_tokens":20,"cache_read_tokens":0,"usage":{"cached_tokens":0}}`
 	for _, tc := range []struct{ protocol, prefix, suffix, rawUsage, effectiveUsage string }{
 		{APIProtocolResponses, `{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"function_call","arguments":"{\"usage\":{\"cached_tokens\":0}}"}],"usage":`, "}}",
-			`{"input_tokens":20,"output_tokens":3,"total_tokens":23,"cache_write_tokens":4,"input_tokens_details":{"cached_tokens":0,"cache_read_tokens":0,"uncached_tokens":16},"cached_tokens":0,"prompt_cache_miss_tokens":20,` + opaque + `}`,
-			`{"input_tokens":20,"output_tokens":3,"total_tokens":23,"cache_write_tokens":4,"input_tokens_details":{"cached_tokens":10,"cache_read_tokens":10,"uncached_tokens":6},"cached_tokens":10,"prompt_cache_miss_tokens":10,` + opaque + `}`},
+			`{"input_tokens":2048,"output_tokens":3,"total_tokens":2051,"cache_write_tokens":4,"input_tokens_details":{"cached_tokens":0,"cache_read_tokens":0,"uncached_tokens":2044},"cached_tokens":0,"prompt_cache_miss_tokens":2048,` + opaque + `}`,
+			`{"input_tokens":2048,"output_tokens":3,"total_tokens":2051,"cache_write_tokens":4,"input_tokens_details":{"cached_tokens":1152,"cache_read_tokens":1152,"uncached_tokens":892},"cached_tokens":1152,"prompt_cache_miss_tokens":896,` + opaque + `}`},
 		{APIProtocolChatCompletions, `{"id":"c","object":"chat.completion","choices":[{"finish_reason":"stop","message":{"content":"usage.cached_tokens = 0"}}],"usage":`, "}",
-			`{"prompt_tokens":20,"completion_tokens":3,"cache_creation_input_tokens":4,"prompt_tokens_details":{"cached_tokens":0,"text_tokens":20},"cache_miss_tokens":16,"prompt_cache_hit_tokens":0,` + opaque + `}`,
-			`{"prompt_tokens":20,"completion_tokens":3,"cache_creation_input_tokens":4,"prompt_tokens_details":{"cached_tokens":10,"text_tokens":20},"cache_miss_tokens":6,"prompt_cache_hit_tokens":10,` + opaque + `}`},
+			`{"prompt_tokens":2048,"completion_tokens":3,"cache_creation_input_tokens":4,"prompt_tokens_details":{"cached_tokens":0,"text_tokens":2048},"cache_miss_tokens":2044,"prompt_cache_hit_tokens":0,` + opaque + `}`,
+			`{"prompt_tokens":2048,"completion_tokens":3,"cache_creation_input_tokens":4,"prompt_tokens_details":{"cached_tokens":1152,"text_tokens":2048},"cache_miss_tokens":892,"prompt_cache_hit_tokens":1152,` + opaque + `}`},
 		{APIProtocolAnthropic, `{"type":"message","stop_reason":"end_turn","content":[{"type":"tool_use","input":{"usage":{"cached_tokens":0}}}],"usage":`, "}",
-			`{"input_tokens":16,"output_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":0,"cache_read_tokens":0,` + opaque + `}`,
-			`{"input_tokens":6,"output_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":10,"cache_read_tokens":10,` + opaque + `}`},
+			`{"input_tokens":2044,"output_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":0,"cache_read_tokens":0,` + opaque + `}`,
+			`{"input_tokens":892,"output_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":1152,"cache_read_tokens":1152,` + opaque + `}`},
 	} {
 		t.Run(tc.protocol, func(t *testing.T) {
-			ctx, rec := cacheBillingWireTestContext(t, 10)
+			ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 			body := []byte(tc.prefix + tc.rawUsage + tc.suffix)
 			result := &OpenAIForwardResult{Usage: raw, UpstreamTerminalEvent: "json"}
 			got := rewriteCacheBillingClientUsage(ctx, body, tc.protocol, raw, result)

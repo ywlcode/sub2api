@@ -19,7 +19,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// All three providers report 20 prompt tokens, 2 cache reads and 3 output
+// All three providers report 2048 prompt tokens, 2 cache reads and 3 output
 // tokens. Messages splits its mutually exclusive input buckets across events.
 func convertedBillingProviderBody(source string, stream bool) string {
 	frames := func(payloads ...string) string {
@@ -30,12 +30,12 @@ func convertedBillingProviderBody(source string, stream bool) string {
 		return frames(
 			`{"type":"response.created","response":{"id":"resp_1","object":"response","model":"provider-model","status":"in_progress","output":[]}}`,
 			`{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_1","delta":"hello"}`,
-			`{"type":"response.completed","response":{"id":"resp_1","object":"response","model":"provider-model","service_tier":"default","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":2},"output_tokens":3,"total_tokens":23}}}`,
+			`{"type":"response.completed","response":{"id":"resp_1","object":"response","model":"provider-model","service_tier":"default","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":2048,"input_tokens_details":{"cached_tokens":2},"output_tokens":3,"total_tokens":2051}}}`,
 			"[DONE]",
 		)
 	case "messages":
 		return frames(
-			`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"provider-model","content":[],"usage":{"input_tokens":18,"cache_read_input_tokens":2,"cache_creation_input_tokens":0,"output_tokens":1,"speed":"standard"}}}`,
+			`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"provider-model","content":[],"usage":{"input_tokens":2046,"cache_read_input_tokens":2,"cache_creation_input_tokens":0,"output_tokens":1,"speed":"standard"}}}`,
 			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`,
 			`{"type":"content_block_stop","index":0}`,
@@ -43,7 +43,7 @@ func convertedBillingProviderBody(source string, stream bool) string {
 			`{"type":"message_stop"}`,
 		)
 	default:
-		const usage = `"usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens":3,"total_tokens":23}`
+		const usage = `"usage":{"prompt_tokens":2048,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens":3,"total_tokens":2051}`
 		if !stream {
 			return `{"id":"chatcmpl-1","object":"chat.completion","model":"provider-model","service_tier":"default","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],` + usage + `}`
 		}
@@ -77,7 +77,7 @@ func (u *convertedBillingUpstream) DoWithTLS(req *http.Request, proxy string, ac
 
 func forwardConvertedBillingTest(t *testing.T, source, client string, stream bool, wire string) (*OpenAIForwardResult, *cacheBillingWireTestDecision, string) {
 	t.Helper()
-	_, decision := cacheBillingWireTestContext(t, 12)
+	_, decision := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	type forwardedContextKey struct{}
 	ctx := context.WithValue(context.Background(), forwardedContextKey{}, t.Name())
 	rec := httptest.NewRecorder()
@@ -191,11 +191,11 @@ func TestConvertedCacheBillingHTTPDelivery(t *testing.T) {
 					require.Contains(t, body, "hello")
 					require.Empty(t, decision.Reason)
 					require.Equal(t, 1, decision.Calls)
-					require.Equal(t, 20, decision.Raw.InputTokens)
+					require.Equal(t, 2048, decision.Raw.InputTokens)
 					require.Equal(t, 3, decision.Raw.OutputTokens)
 					require.Equal(t, 2, decision.Raw.CacheReadInputTokens)
 					require.True(t, decision.Raw.CacheReadKnown)
-					require.Equal(t, 20, result.Usage.InputTokens)
+					require.Equal(t, 2048, result.Usage.InputTokens)
 					require.Equal(t, 3, result.Usage.OutputTokens)
 					require.Equal(t, 2, result.Usage.CacheReadInputTokens)
 					require.Equal(t, source != "messages", result.Usage.CacheReadKnown)
@@ -223,17 +223,17 @@ func TestConvertedCacheBillingHTTPDelivery(t *testing.T) {
 					usage := convertedBillingDeliveredUsage(t, client, stream, body)
 					switch client {
 					case "messages":
-						require.EqualValues(t, 8, usage.Get("input_tokens").Int())
-						require.EqualValues(t, 12, usage.Get("cache_read_input_tokens").Int())
+						require.EqualValues(t, 896, usage.Get("input_tokens").Int())
+						require.EqualValues(t, 1152, usage.Get("cache_read_input_tokens").Int())
 						require.EqualValues(t, 3, usage.Get("output_tokens").Int())
 					case "responses":
-						require.EqualValues(t, 20, usage.Get("input_tokens").Int())
-						require.EqualValues(t, 12, usage.Get("input_tokens_details.cached_tokens").Int())
-						require.EqualValues(t, 23, usage.Get("total_tokens").Int())
+						require.EqualValues(t, 2048, usage.Get("input_tokens").Int())
+						require.EqualValues(t, 1152, usage.Get("input_tokens_details.cached_tokens").Int())
+						require.EqualValues(t, 2051, usage.Get("total_tokens").Int())
 					case "chat/completions":
-						require.EqualValues(t, 20, usage.Get("prompt_tokens").Int())
-						require.EqualValues(t, 12, usage.Get("prompt_tokens_details.cached_tokens").Int())
-						require.EqualValues(t, 23, usage.Get("total_tokens").Int())
+						require.EqualValues(t, 2048, usage.Get("prompt_tokens").Int())
+						require.EqualValues(t, 1152, usage.Get("prompt_tokens_details.cached_tokens").Int())
+						require.EqualValues(t, 2051, usage.Get("total_tokens").Int())
 					}
 				})
 			}
@@ -247,7 +247,7 @@ func TestConvertedCacheBillingRejectsIncompleteEvidence(t *testing.T) {
 		stream                                 bool
 	}{
 		{"responses_conflicting_model", "responses", "messages", `"model":"provider-model","status":"in_progress"`, `"model":"another-model","status":"in_progress"`, "ineligible_result", false},
-		{"chat_missing_total", "chat/completions", "messages", `,"total_tokens":23`, "", "invalid_upstream_usage", false},
+		{"chat_missing_total", "chat/completions", "messages", `,"total_tokens":2051`, "", "invalid_upstream_usage", false},
 		{"responses_missing_output", "responses", "chat/completions", `,"output_tokens":3`, "", "invalid_upstream_usage", true},
 		{"messages_missing_final_output", "messages", "responses", `"usage":{"output_tokens":3}`, `"usage":{}`, "missing_terminal_usage", true},
 		{"messages_conflicting_cache", "messages", "chat/completions", `"usage":{"output_tokens":3}`, `"usage":{"output_tokens":3,"cached_tokens":7}`, "invalid_upstream_usage", false},
@@ -262,8 +262,8 @@ func TestConvertedCacheBillingRejectsIncompleteEvidence(t *testing.T) {
 			require.Contains(t, body, "hello")
 			require.Zero(t, decision.Calls)
 			require.Equal(t, tc.reason, decision.Reason)
-			require.NotContains(t, body, `"cached_tokens":12`)
-			require.NotContains(t, body, `"cache_read_input_tokens":12`)
+			require.NotContains(t, body, `"cached_tokens":1152`)
+			require.NotContains(t, body, `"cache_read_input_tokens":1152`)
 		})
 	}
 }
@@ -283,10 +283,10 @@ func TestConvertedCacheBillingRepeatedChatUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wire := convertedBillingProviderBody("chat/completions", true)
 			wire = strings.Replace(wire, `{"cached_tokens":2}`, tc.first, 1)
-			secondFrame := fmt.Sprintf(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"provider-model","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,"prompt_tokens_details":%s}}`, tc.second)
+			secondFrame := fmt.Sprintf(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"provider-model","choices":[],"usage":{"prompt_tokens":2048,"completion_tokens":3,"total_tokens":2051,"prompt_tokens_details":%s}}`, tc.second)
 			wire = strings.Replace(wire, "data: [DONE]", secondFrame+"\n\ndata: [DONE]", 1)
 			result, decision, body := forwardConvertedBillingTest(t, "chat/completions", "messages", true, wire)
-			require.Equal(t, 20, result.Usage.InputTokens)
+			require.Equal(t, 2048, result.Usage.InputTokens)
 			require.Equal(t, 3, result.Usage.OutputTokens)
 			require.Zero(t, result.Usage.CacheReadInputTokens)
 			if tc.second == longWrite {
@@ -303,7 +303,7 @@ func TestConvertedCacheBillingRepeatedChatUsage(t *testing.T) {
 			} else {
 				require.Empty(t, decision.Reason)
 				require.Equal(t, 1, decision.Calls)
-				require.EqualValues(t, 12, delivered.Int())
+				require.EqualValues(t, 1152, delivered.Int())
 			}
 		})
 	}
@@ -316,9 +316,9 @@ func TestConvertedCacheBillingDoesNotMintChatUsage(t *testing.T) {
 			reason := "invalid_upstream_usage"
 			switch source {
 			case "responses":
-				wire = strings.Replace(wire, `,"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":2},"output_tokens":3,"total_tokens":23}`, "", 1)
+				wire = strings.Replace(wire, `,"usage":{"input_tokens":2048,"input_tokens_details":{"cached_tokens":2},"output_tokens":3,"total_tokens":2051}`, "", 1)
 			case "messages":
-				wire = strings.Replace(wire, `,"usage":{"input_tokens":18,"cache_read_input_tokens":2,"cache_creation_input_tokens":0,"output_tokens":1,"speed":"standard"}`, "", 1)
+				wire = strings.Replace(wire, `,"usage":{"input_tokens":2046,"cache_read_input_tokens":2,"cache_creation_input_tokens":0,"output_tokens":1,"speed":"standard"}`, "", 1)
 				wire = strings.Replace(wire, `,"usage":{"output_tokens":3}`, "", 1)
 				reason = "missing_terminal_usage"
 			}
@@ -336,7 +336,7 @@ func TestConvertedCacheBillingExplicitZero(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			wire := convertedBillingProviderBody(source, true)
 			if source == "messages" {
-				wire = strings.Replace(wire, `"input_tokens":18,"cache_read_input_tokens":2`, `"input_tokens":20,"cache_read_input_tokens":0`, 1)
+				wire = strings.Replace(wire, `"input_tokens":2046,"cache_read_input_tokens":2`, `"input_tokens":2048,"cache_read_input_tokens":0`, 1)
 			} else {
 				wire = strings.Replace(wire, `"cached_tokens":2`, `"cached_tokens":0`, 1)
 			}
@@ -347,13 +347,13 @@ func TestConvertedCacheBillingExplicitZero(t *testing.T) {
 			require.Zero(t, result.Usage.CacheReadInputTokens)
 			require.Equal(t, source != "messages", result.Usage.CacheReadKnown)
 			usage := convertedBillingDeliveredUsage(t, "chat/completions", true, body)
-			require.EqualValues(t, 12, usage.Get("prompt_tokens_details.cached_tokens").Int())
+			require.EqualValues(t, 1152, usage.Get("prompt_tokens_details.cached_tokens").Int())
 		})
 	}
 }
 
 func TestConvertedCacheBillingMockResponseContext(t *testing.T) {
-	ctx, decision := cacheBillingWireTestContext(t, 12)
+	ctx, decision := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://upstream.example/v1/chat/completions", strings.NewReader("{}"))
 	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}}
 	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}

@@ -18,7 +18,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const nativeBillingReceipt = `{"object":"response","id":"resp_one","created_at":1,"model":"provider","service_tier":"default","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":20,"output_tokens":3,"total_tokens":23,"input_tokens_details":{"cached_tokens":2}}}`
+const nativeBillingReceipt = `{"object":"response","id":"resp_one","created_at":1,"model":"provider","service_tier":"default","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":2048,"output_tokens":3,"total_tokens":2051,"input_tokens_details":{"cached_tokens":2}}}`
 
 func nativeBillingEvent(event, response string) string {
 	return "event: " + event + "\n" + "data: " + `{"type":"` + event + `","response":` + response + "}\n\n"
@@ -59,7 +59,7 @@ func deliverNativeBilling(ctx context.Context, c *gin.Context, resp *http.Respon
 
 func nativeBillingHTTP(t *testing.T, passthrough, stream, buffered, compact bool, wire string, mediaType ...string) (string, OpenAIUsage, *cacheBillingWireTestDecision) {
 	t.Helper()
-	ctx, decision := cacheBillingWireTestContext(t, 12)
+	ctx, decision := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	tier := "priority"
 	ctx = withResponsesBillingModels(ctx, "billed", "upstream", &tier, nil)
 	rec := httptest.NewRecorder()
@@ -86,7 +86,7 @@ func nativeBillingHTTP(t *testing.T, passthrough, stream, buffered, compact bool
 		require.Equal(t, usage.CacheReadInputTokens, result.CacheBilling.Upstream.CacheReadInputTokens)
 		require.Equal(t, usage.CacheReadInputTokens, result.CacheBilling.Effective.CacheReadInputTokens)
 	}
-	if !stream && !compact {
+	if passthrough && !stream && !compact {
 		require.Equal(t, strconv.Itoa(rec.Body.Len()), rec.Result().Header.Get("Content-Length"))
 	} else {
 		require.Empty(t, rec.Result().Header.Get("Content-Length"))
@@ -95,7 +95,7 @@ func nativeBillingHTTP(t *testing.T, passthrough, stream, buffered, compact bool
 }
 
 func TestNativeResponsesCacheBillingEarlyClientUsage(t *testing.T) {
-	const earlyUsage = `{"input_tokens":20,"output_tokens":1,"total_tokens":21,"input_tokens_details":{"cached_tokens":1}}`
+	const earlyUsage = `{"input_tokens":2048,"output_tokens":1,"total_tokens":2049,"input_tokens_details":{"cached_tokens":1}}`
 	const first = "data: " + `{"type":"response.output_text.delta","delta":"hello"}` + "\n\n"
 	for _, tc := range []struct {
 		name, payload string
@@ -119,7 +119,7 @@ func TestNativeResponsesCacheBillingEarlyClientUsage(t *testing.T) {
 				cached := gjson.GetBytes(terminal, "usage.input_tokens_details.cached_tokens").Int()
 				if tc.applies {
 					require.Equal(t, 1, decision.Calls)
-					require.EqualValues(t, 12, cached)
+					require.EqualValues(t, 1152, cached)
 				} else {
 					require.Zero(t, decision.Calls)
 					require.NotEmpty(t, decision.Reason)
@@ -181,8 +181,8 @@ func TestNativeResponsesCacheBillingDelivery(t *testing.T) {
 					require.True(t, ok)
 					body = string(final)
 				}
-				require.EqualValues(t, 12, gjson.Get(body, "usage.input_tokens_details.cached_tokens").Int())
-				require.EqualValues(t, 20, gjson.Get(body, "usage.input_tokens").Int())
+				require.EqualValues(t, 1152, gjson.Get(body, "usage.input_tokens_details.cached_tokens").Int())
+				require.EqualValues(t, 2048, gjson.Get(body, "usage.input_tokens").Int())
 				require.Equal(t, 2, raw.CacheReadInputTokens)
 				require.Equal(t, raw, decision.Raw)
 				require.Equal(t, 1, decision.Calls)
@@ -201,7 +201,7 @@ func TestNativeResponsesCacheBillingDelivery(t *testing.T) {
 func TestNativeResponsesCacheBillingFirstVisibleFlush(t *testing.T) {
 	for _, pass := range []bool{false, true} {
 		t.Run("passthrough="+strconv.FormatBool(pass), func(t *testing.T) {
-			ctx, decision := cacheBillingWireTestContext(t, 12)
+			ctx, decision := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 			rec := newOpenAIResponseFlushRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
@@ -221,7 +221,7 @@ func TestNativeResponsesCacheBillingFirstVisibleFlush(t *testing.T) {
 			_, err = io.WriteString(writer, strings.TrimSuffix(terminal, "\n"))
 			require.NoError(t, err)
 			body, _ = rec.snapshot()
-			require.NotContains(t, body, `"cached_tokens":12`)
+			require.NotContains(t, body, `"cached_tokens":1152`)
 			_, err = io.WriteString(writer, "\n")
 			require.NoError(t, err)
 			select {
@@ -253,7 +253,7 @@ func TestNativeResponsesCacheBillingRawTerminalFraming(t *testing.T) {
 				out, _, decision := nativeBillingHTTP(t, pass, true, false, false, wire)
 				if tc.applies {
 					require.Equal(t, 1, decision.Calls)
-					require.Equal(t, strings.Replace(wire, `"cached_tokens":2`, `"cached_tokens":12`, 1), out)
+					require.Equal(t, strings.Replace(wire, `"cached_tokens":2`, `"cached_tokens":1152`, 1), out)
 				} else {
 					require.Zero(t, decision.Calls)
 					require.Equal(t, wire, out)
@@ -272,13 +272,13 @@ func TestNativeResponsesCacheBillingFallbacks(t *testing.T) {
 	}{
 		{"unknown_read", strings.Replace(nativeBillingReceipt, `"cached_tokens":2`, `"other":2`, 1), false, false, false},
 		{"invalid_read", strings.Replace(nativeBillingReceipt, `"cached_tokens":2`, `"cached_tokens":"2"`, 1), false, false, false},
-		{"missing_total", strings.Replace(nativeBillingReceipt, `"total_tokens":23,`, "", 1), false, false, false},
-		{"invalid_total", strings.Replace(nativeBillingReceipt, `"total_tokens":23`, `"total_tokens":24`, 1), false, false, false},
-		{"conflicting_alias", strings.Replace(nativeBillingReceipt, `"input_tokens":20`, `"input_tokens":20,"prompt_tokens":19`, 1), false, false, false},
+		{"missing_total", strings.Replace(nativeBillingReceipt, `"total_tokens":2051,`, "", 1), false, false, false},
+		{"invalid_total", strings.Replace(nativeBillingReceipt, `"total_tokens":2051`, `"total_tokens":2052`, 1), false, false, false},
+		{"conflicting_alias", strings.Replace(nativeBillingReceipt, `"input_tokens":2048`, `"input_tokens":2048,"prompt_tokens":2047`, 1), false, false, false},
 		{"incomplete_status", strings.Replace(nativeBillingReceipt, `"status":"completed"`, `"status":"incomplete"`, 1), false, false, false},
 		{"image_tokens", strings.Replace(nativeBillingReceipt, `"cached_tokens":2`, `"cached_tokens":2,"image_tokens":1`, 1), false, false, false},
 		{"search", strings.Replace(nativeBillingReceipt, `"type":"message"`, `"type":"web_search_call"`, 1), false, false, false},
-		{"unrenderable_compact", strings.Replace(nativeBillingReceipt, `"total_tokens":23,`, "", 1), false, false, true},
+		{"unrenderable_compact", strings.Replace(nativeBillingReceipt, `"total_tokens":2051,`, "", 1), false, false, true},
 		{"done", first + "data: [DONE]\n\n", true, false, false},
 		{"terminal_without_usage", first + nativeBillingEvent("response.done", `{"id":"resp_one","created_at":1,"status":"completed","output":[]}`), true, false, false},
 		{"terminal_at_eof", first + strings.TrimSuffix(completed, "\n"), true, false, false},
@@ -296,7 +296,7 @@ func TestNativeResponsesCacheBillingFallbacks(t *testing.T) {
 				body, _, decision := nativeBillingHTTP(t, pass, test.stream, test.buffered, test.compact, test.wire)
 				require.Zero(t, decision.Calls)
 				require.NotEmpty(t, decision.Reason)
-				require.NotContains(t, body, `"cached_tokens":12`)
+				require.NotContains(t, body, `"cached_tokens":1152`)
 				if test.name == "done" {
 					require.Equal(t, test.wire, body)
 				}

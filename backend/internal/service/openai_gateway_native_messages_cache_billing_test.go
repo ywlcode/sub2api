@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const nativeMessagesTestUsage = `{"input_tokens":15, "output_tokens":3,"cache_creation_input_tokens":3,"cache_read_input_tokens":2,"speed":"standard"}`
+const nativeMessagesTestUsage = `{"input_tokens":2043, "output_tokens":3,"cache_creation_input_tokens":3,"cache_read_input_tokens":2,"speed":"standard"}`
 const nativeMessagesTestJSON = `{"id":"msg_one","type":"message","model":"provider","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":` + nativeMessagesTestUsage + `}`
 const nativeMessagesTestStart = "event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg_one","model":"provider","usage":{"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"speed":"standard"}}}` + "\n\n"
 const nativeMessagesTestText = "event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}` + "\n\n"
@@ -43,8 +43,8 @@ func serveNativeMessagesBilling(ctx context.Context, w http.ResponseWriter, read
 func TestNativeMessagesCacheBillingReceipt(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
-			ctx, rec := cacheBillingWireTestContext(t, 12)
-			expectProjection := strings.NewReplacer(`"input_tokens":15`, `"input_tokens":5`, `"cache_read_input_tokens":2`, `"cache_read_input_tokens":12`)
+			ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
+			expectProjection := strings.NewReplacer(`"input_tokens":2043`, `"input_tokens":893`, `"cache_read_input_tokens":2`, `"cache_read_input_tokens":1152`)
 			wire := nativeMessagesTestJSON
 			terminal := "json"
 			if stream {
@@ -64,7 +64,7 @@ func TestNativeMessagesCacheBillingReceipt(t *testing.T) {
 			require.Equal(t, 1, rec.Calls)
 			require.Empty(t, rec.Reason)
 			require.True(t, rec.Raw.CacheReadKnown)
-			require.Equal(t, 20, rec.Raw.InputTokens)
+			require.Equal(t, 2048, rec.Raw.InputTokens)
 			require.Equal(t, 3, rec.Raw.OutputTokens)
 			require.Equal(t, 3, rec.Raw.CacheCreationInputTokens)
 			require.Equal(t, 2, rec.Raw.CacheReadInputTokens)
@@ -85,7 +85,7 @@ func TestNativeMessagesCacheBillingReceipt(t *testing.T) {
 }
 
 func TestNativeMessagesCacheBillingForwardAsAnthropic(t *testing.T) {
-	ctx, rec := cacheBillingWireTestContext(t, 12)
+	ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	const body = `{"model":"k3","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"hi"}]}`
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -103,7 +103,7 @@ func TestNativeMessagesCacheBillingForwardAsAnthropic(t *testing.T) {
 	rec.finish(r)
 	require.Equal(t, 1, rec.Calls)
 	require.Equal(t, 2, r.Usage.CacheReadInputTokens)
-	require.Contains(t, w.Body.String(), `"cache_read_input_tokens":12`)
+	require.Contains(t, w.Body.String(), `"cache_read_input_tokens":1152`)
 }
 
 func TestNativeMessagesCacheBillingJSONFallback(t *testing.T) {
@@ -112,13 +112,13 @@ func TestNativeMessagesCacheBillingJSONFallback(t *testing.T) {
 		{"truncated", `"end_turn"`, `"max_tokens"`, "unsuccessful_terminal"},
 		{"foreign_stop", `"end_turn"`, `"stop"`, "unsuccessful_terminal"},
 		{"unknown_read", `"cache_read_input_tokens":2,`, "", "invalid_upstream_usage"},
-		{"duplicate", `"input_tokens":15`, `"input_tokens":15,"input_tokens":15`, "invalid_upstream_usage"},
-		{"inconsistent_total", `"input_tokens":15`, `"input_tokens":15,"total_tokens":20`, "invalid_upstream_usage"},
+		{"duplicate", `"input_tokens":2043`, `"input_tokens":2043,"input_tokens":2043`, "invalid_upstream_usage"},
+		{"inconsistent_total", `"input_tokens":2043`, `"input_tokens":2043,"total_tokens":2048`, "invalid_upstream_usage"},
 		{"server_tool", `"speed":"standard"`, `"server_tool_use":{"web_search_requests":1}`, "ineligible_result"},
 		{"image", `"type":"text"`, `"type":"image"`, "ineligible_result"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, rec := cacheBillingWireTestContext(t, 12)
+			ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 			wire := strings.Replace(nativeMessagesTestJSON, tc.old, tc.new, 1)
 			writer := httptest.NewRecorder()
 			r, err := serveNativeMessagesBilling(ctx, writer, io.NopCloser(strings.NewReader(wire)), false)
@@ -133,7 +133,7 @@ func TestNativeMessagesCacheBillingJSONFallback(t *testing.T) {
 
 func TestNativeMessagesCacheBillingStreamFallback(t *testing.T) {
 	start, delta, stop := nativeMessagesTestStart, nativeMessagesTestDelta, nativeMessagesTestStop
-	realStart := strings.Replace(start, `"input_tokens":0`, `"input_tokens":15`, 1)
+	realStart := strings.Replace(start, `"input_tokens":0`, `"input_tokens":2043`, 1)
 	outputOnly := strings.Replace(delta, nativeMessagesTestUsage, `{"output_tokens":3}`, 1)
 	for _, tc := range []struct {
 		name, wire, reason string
@@ -158,7 +158,7 @@ func TestNativeMessagesCacheBillingStreamFallback(t *testing.T) {
 		{"sse_eof", start + delta, "incomplete_stream", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, rec := cacheBillingWireTestContext(t, 12)
+			ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 			writer := httptest.NewRecorder()
 			r, err := serveNativeMessagesBilling(ctx, writer, io.NopCloser(strings.NewReader(tc.wire)), true)
 			if tc.incomplete {
@@ -186,7 +186,7 @@ func TestNativeMessagesCacheBillingInterruptedCandidate(t *testing.T) {
 		{"upstream_error", io.NopCloser(strings.NewReader(prefix + "event: error\ndata: " + `{"type":"error","error":{"type":"api_error","message":"stream failed"}}` + "\n\n")), prefix + "event: error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, rec := cacheBillingWireTestContext(t, 12)
+			ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 			writer := httptest.NewRecorder()
 			r, err := serveNativeMessagesBilling(ctx, writer, tc.reader, true)
 			require.Error(t, err)
@@ -194,14 +194,14 @@ func TestNativeMessagesCacheBillingInterruptedCandidate(t *testing.T) {
 			require.Zero(t, rec.Calls)
 			require.NotEmpty(t, rec.Reason)
 			require.True(t, strings.HasPrefix(writer.Body.String(), tc.expected), writer.Body.String())
-			require.NotContains(t, writer.Body.String(), `"cache_read_input_tokens":12`)
+			require.NotContains(t, writer.Body.String(), `"cache_read_input_tokens":1152`)
 			require.Equal(t, 2, r.Usage.CacheReadInputTokens)
 		})
 	}
 }
 
 func TestNativeMessagesCacheBillingVisibleBeforeStop(t *testing.T) {
-	ctx, rec := cacheBillingWireTestContext(t, 12)
+	ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	writer := newOpenAIResponseFlushRecorder()
 	r, upstream := io.Pipe()
 	defer r.Close()
@@ -235,7 +235,7 @@ func TestNativeMessagesCacheBillingVisibleBeforeStop(t *testing.T) {
 }
 
 func TestNativeMessagesCacheBillingZeroReadCRLF(t *testing.T) {
-	ctx, rec := cacheBillingWireTestContext(t, 12)
+	ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	rawDelta := strings.Replace(nativeMessagesTestDelta, `"cache_read_input_tokens":2`, `"cache_read_input_tokens":0`, 1)
 	wire := strings.ReplaceAll(nativeMessagesTestStart+nativeMessagesTestText+rawDelta+nativeMessagesTestStop, "\n", "\r\n")
 	writer := httptest.NewRecorder()
@@ -245,14 +245,14 @@ func TestNativeMessagesCacheBillingZeroReadCRLF(t *testing.T) {
 	require.Equal(t, 1, rec.Calls)
 	require.True(t, rec.Raw.CacheReadKnown)
 	require.Zero(t, rec.Raw.CacheReadInputTokens)
-	clientDelta := strings.NewReplacer(`"input_tokens":15`, `"input_tokens":3`, `"cache_read_input_tokens":0`, `"cache_read_input_tokens":12`).Replace(rawDelta)
+	clientDelta := strings.NewReplacer(`"input_tokens":2043`, `"input_tokens":891`, `"cache_read_input_tokens":0`, `"cache_read_input_tokens":1152`).Replace(rawDelta)
 	require.Equal(t, strings.ReplaceAll(nativeMessagesTestStart+nativeMessagesTestText+clientDelta+nativeMessagesTestStop, "\n", "\r\n"), writer.Body.String())
 }
 
 func TestNativeMessagesCacheBillingRegionalFallback(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
-			ctx, rec := cacheBillingWireTestContext(t, 12)
+			ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 			ctx = context.WithValue(ctx, regionalMeterKey{}, &regionalMeterAttempt{})
 			wire := nativeMessagesTestJSON
 			if stream {
@@ -272,7 +272,7 @@ func TestNativeMessagesCacheBillingRegionalFallback(t *testing.T) {
 }
 
 func TestNativeMessagesCacheBillingDisconnectBeforeDelta(t *testing.T) {
-	ctx, rec := cacheBillingWireTestContext(t, 12)
+	ctx, rec := cacheBillingWireTestContext(t, cacheBillingWirePrediction)
 	writer := newOpenAIResponseFlushRecorder()
 	writer.failAfterWrites = 1
 	wire := nativeMessagesTestStart + nativeMessagesTestText + nativeMessagesTestDelta + nativeMessagesTestStop
