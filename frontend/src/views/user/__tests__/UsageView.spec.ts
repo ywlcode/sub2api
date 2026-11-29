@@ -425,6 +425,24 @@ describe('user UsageView', () => {
     expect(getDashboardSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
   })
 
+  it('never counts or shows the previous filter total when CSV starts with a changed query', async () => {
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    vm.filters.model = 'changed-model'
+    let finish!: (value: { items: never[]; total: number }) => void
+    query.mockClear().mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const exporting = vm.exportToCSV()
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toBe('usage.exportedCountUnknown')
+    expect(query).toHaveBeenCalledWith(expect.objectContaining({ model: 'changed-model', page: 1, skip_total: true, exact_total: false }))
+    finish({ items: [], total: 999 })
+    await exporting
+    expect(query).toHaveBeenCalledOnce()
+    expect(showWarning).toHaveBeenCalledWith('No data')
+    wrapper.unmount()
+  })
+
   it('exports csv with current filters and without admin-only fields', async () => {
     query.mockResolvedValue({
       items: [{ ...usageLog, cache_billing: { algorithm: 'private-cache-algorithm' } }], total: 1, pages: 1,
@@ -578,8 +596,35 @@ describe('user UsageView', () => {
     wrapper.unmount()
   })
 
+  it('uses the same billing and model cohort and cutoff for list, stats and charts', async () => {
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    Object.assign(vm.filters, { billing_mode: 'image', model: 'client-model', group_id: 8, request_type: 'ws_v2' })
+    vm.applyFilters()
+    await flushPromises()
+    const cohort = { billing_mode: 'image', model: 'client-model', group_id: 8, request_type: 'ws_v2',
+      as_of: query.mock.lastCall?.[0].as_of }
+    expect(Number.isFinite(Date.parse(cohort.as_of))).toBe(true)
+    expect(query.mock.lastCall?.[0]).toMatchObject({ ...cohort, skip_total: true })
+    expect(getStats.mock.lastCall?.[0]).toMatchObject(cohort)
+    expect(getDashboardModels.mock.lastCall?.[0]).toMatchObject({ ...cohort, model_source: 'requested' })
+    expect(getDashboardSnapshotV2.mock.lastCall?.[0]).toMatchObject(cohort)
+    vm.handlePageChange(2)
+    await flushPromises()
+    expect(query.mock.lastCall?.[0]).toMatchObject({ ...cohort, page: 2, skip_total: true,
+      after_id: usageLog.id, after_created_at: usageLog.created_at })
+    vm.handlePageChange(7)
+    await flushPromises()
+    expect(query.mock.lastCall?.[0]).not.toHaveProperty('after_id')
+    wrapper.unmount()
+  })
+
   it('keeps the initial filters, sort, and filename while exporting multiple pages', async () => {
-    const pageResponse = { items: [usageLog], total: 101, pages: 2 }
+    const firstRow = { ...usageLog, id: 103, created_at: '2026-03-08T00:00:00.123456Z' }
+    const secondRow = { ...firstRow, id: 3 }
+    const fullPage = (last: typeof firstRow) => Array.from({ length: 100 }, (_, i) => ({ ...last, id: last.id + 99 - i }))
+    const pageResponse = { items: fullPage(firstRow), total: 101, pages: 2 }
     query.mockResolvedValue(pageResponse)
     const wrapper = mountUsageView()
     await flushPromises()
@@ -592,7 +637,9 @@ describe('user UsageView', () => {
     const firstPage = new Promise<typeof pageResponse>((resolve) => { resolveFirstPage = resolve })
     query.mockClear()
     query.mockImplementation((params, options) =>
-      !options && params.page === 1 ? firstPage : Promise.resolve(pageResponse)
+      !options && params.page === 1 ? firstPage : Promise.resolve({
+        items: params.page === 2 ? fullPage(secondRow) : [{ ...secondRow, id: 2 }], total: 201, pages: 3,
+      })
     )
     const originalCreateObjectURL = window.URL.createObjectURL
     const originalRevokeObjectURL = window.URL.revokeObjectURL
@@ -628,7 +675,11 @@ describe('user UsageView', () => {
       await flushPromises()
 
       const exportCalls = query.mock.calls.filter((call) => call.length === 1)
-      expect.soft(exportCalls).toEqual([[initialParams], [{ ...initialParams, page: 2 }]])
+      expect(initialParams).toMatchObject({ skip_total: true, as_of: expect.any(String) })
+      expect.soft(exportCalls).toEqual([[initialParams],
+        [{ ...initialParams, page: 2, after_id: firstRow.id, after_created_at: firstRow.created_at }],
+        [{ ...initialParams, page: 3, after_id: secondRow.id, after_created_at: secondRow.created_at }],
+      ])
       expect.soft(filename).toBe('usage_2026-03-01_to_2026-03-08.csv')
       expect(showSuccess).toHaveBeenCalledWith('Export success')
       expect(showError).not.toHaveBeenCalled()

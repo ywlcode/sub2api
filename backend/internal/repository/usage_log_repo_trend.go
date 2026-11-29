@@ -53,7 +53,12 @@ func (r *usageLogRepository) GetAPIKeyUsageTrend(ctx context.Context, startTime,
 		ORDER BY date ASC, tokens DESC
 	`, dateFormat)
 
-	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit, startTime, endTime)
+	args := []any{startTime, endTime, limit, startTime, endTime}
+	if r.useUsageReportFacts(startTime, endTime) {
+		query = entityUsageTrendSQL(dateFormat, false, "")
+		args = args[:3]
+	}
+	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +120,12 @@ func (r *usageLogRepository) GetUserUsageTrend(ctx context.Context, startTime, e
 		ORDER BY date ASC, tokens DESC
 	`, rankExpr, dateFormat)
 
-	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit, startTime, endTime)
+	args := []any{startTime, endTime, limit, startTime, endTime}
+	if r.useUsageReportFacts(startTime, endTime) {
+		query = entityUsageTrendSQL(dateFormat, true, metric)
+		args = args[:3]
+	}
+	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -191,6 +201,25 @@ func (r *usageLogRepository) GetUserSpendingRanking(ctx context.Context, startTi
 		FROM ranked
 		ORDER BY actual_cost DESC, tokens DESC, user_id ASC
 	`
+	if r.useUsageReportFacts(startTime, endTime) {
+		// Read names only for users who make the cut. The window sums still
+		// include all users, before LIMIT is applied.
+		query = `WITH user_spend AS (
+				SELECT user_id, SUM(actual_cost) AS actual_cost, SUM(requests) AS requests,
+					SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens) AS tokens
+				FROM ` + usageReportSource("$1", "$2", true) + ` AS u
+				GROUP BY user_id
+			), ranked AS (
+				SELECT s.*, SUM(actual_cost) OVER () AS total_actual_cost,
+					SUM(requests) OVER () AS total_requests, SUM(tokens) OVER () AS total_tokens
+				FROM user_spend s
+				ORDER BY actual_cost DESC, tokens DESC, user_id ASC LIMIT $3
+			)
+			SELECT r.user_id, COALESCE(us.email, ''), COALESCE(us.username, ''),
+				r.actual_cost, r.requests, r.tokens, r.total_actual_cost, r.total_requests, r.total_tokens
+			FROM ranked r LEFT JOIN users us ON us.id = r.user_id
+			ORDER BY r.actual_cost DESC, r.tokens DESC, r.user_id ASC`
+	}
 
 	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit)
 	if err != nil {
@@ -230,10 +259,15 @@ func (r *usageLogRepository) GetUserSpendingRanking(ctx context.Context, startTi
 func (r *usageLogRepository) GetUserUsageTrendByUserID(ctx context.Context, userID int64, startTime, endTime time.Time, granularity string) (results []TrendDataPoint, err error) {
 	dateFormat := safeDateFormat(granularity)
 
+	from, requests := "usage_logs", "COUNT(*)"
+	if r.useUsageReportFacts(startTime, endTime) {
+		from = usageReportCalendarSource("$2", "$3", true, dateFormat) + " AS u"
+		requests = "SUM(requests)"
+	}
 	query := fmt.Sprintf(`
 		SELECT
 			TO_CHAR(created_at, '%s') as date,
-			COUNT(*) as requests,
+			%s as requests,
 			COALESCE(SUM(input_tokens), 0) as input_tokens,
 			COALESCE(SUM(output_tokens), 0) as output_tokens,
 			COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens,
@@ -241,11 +275,11 @@ func (r *usageLogRepository) GetUserUsageTrendByUserID(ctx context.Context, user
 			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			COALESCE(SUM(actual_cost), 0) as actual_cost
-		FROM usage_logs
+		FROM %s
 		WHERE user_id = $1 AND created_at >= $2 AND created_at < $3
 		GROUP BY date
 		ORDER BY date ASC
-	`, dateFormat)
+	`, dateFormat, requests, from)
 
 	rows, err := r.sql.QueryContext(ctx, query, userID, startTime, endTime)
 	if err != nil {
@@ -269,32 +303,35 @@ func (r *usageLogRepository) GetUserUsageTrendByUserID(ctx context.Context, user
 
 // GetUserModelStats 获取指定用户的模型统计
 func (r *usageLogRepository) GetUserModelStats(ctx context.Context, userID int64, startTime, endTime time.Time) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, 0, 0, 0, "", nil, nil, nil, usagestats.ModelSourceRequested, "", nil, nil, "", "")
+	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, 0, 0, 0, "", nil, nil, nil, usagestats.ModelSourceRequested, "", nil, nil, "", "", "")
 }
 
 // GetUsageTrendWithFilters returns usage trend data with optional filters
 func (r *usageLogRepository) GetUsageTrendWithFilters(ctx context.Context, startTime, endTime time.Time, granularity string, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8) (results []TrendDataPoint, err error) {
-	return r.getUsageTrendWithFilters(ctx, startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, "", requestType, stream, billingType, "", nil, nil, "")
+	return r.getUsageTrendWithFilters(ctx, startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, "", requestType, stream, billingType, "", nil, nil, "", "")
 }
 
 func (r *usageLogRepository) GetUsageTrendWithUsageFilters(ctx context.Context, startTime, endTime time.Time, granularity string, filters UsageLogFilters) (results []TrendDataPoint, err error) {
-	return r.getUsageTrendWithFilters(ctx, startTime, endTime, granularity, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.ModelFilterSource, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.Platform)
+	return r.getUsageTrendWithFilters(ctx, startTime, endTime, granularity, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.ModelFilterSource, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.Platform, filters.RequestID)
 }
 
-func (r *usageLogRepository) getUsageTrendWithFilters(ctx context.Context, startTime, endTime time.Time, granularity string, userID, apiKeyID, accountID, groupID int64, model string, modelSource string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, platform string) (results []TrendDataPoint, err error) {
-	if platform == "" && r.trendRangeMatchesAggregateBuckets(startTime, endTime, granularity) && shouldUsePreaggregatedTrend(granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2) {
+func (r *usageLogRepository) getUsageTrendWithFilters(ctx context.Context, startTime, endTime time.Time, granularity string, userID, apiKeyID, accountID, groupID int64, model string, modelSource string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, platform, requestID string) (results []TrendDataPoint, err error) {
+	dateFormat := safeDateFormat(granularity)
+	from, requests := "usage_logs", "COUNT(*)"
+	if requestID == "" && r.useUsageReportFacts(startTime, endTime) {
+		from = usageReportCalendarSource("$1", "$2", usageReportNeedsIDs(userID, apiKeyID, accountID), dateFormat) + " usage_logs"
+		requests = "SUM(requests)"
+	} else if requestID == "" && platform == "" && r.trendRangeMatchesAggregateBuckets(startTime, endTime, granularity) && shouldUsePreaggregatedTrend(granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2) {
 		aggregated, aggregatedErr := r.getUsageTrendFromAggregates(ctx, startTime, endTime, granularity)
 		if aggregatedErr == nil && len(aggregated) > 0 {
 			return aggregated, nil
 		}
 	}
 
-	dateFormat := safeDateFormat(granularity)
-
 	query := fmt.Sprintf(`
 		SELECT
 			TO_CHAR(created_at, '%s') as date,
-			COUNT(*) as requests,
+			%s as requests,
 			COALESCE(SUM(input_tokens), 0) as input_tokens,
 			COALESCE(SUM(output_tokens), 0) as output_tokens,
 			COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens,
@@ -302,11 +339,15 @@ func (r *usageLogRepository) getUsageTrendWithFilters(ctx context.Context, start
 			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			COALESCE(SUM(actual_cost), 0) as actual_cost
-		FROM usage_logs
+		FROM %s
 		WHERE created_at >= $1 AND created_at < $2
-	`, dateFormat)
+	`, dateFormat, requests, from)
 
 	args := []any{startTime, endTime}
+	if requestID != "" {
+		query += fmt.Sprintf(" AND request_id = $%d", len(args)+1)
+		args = append(args, requestID)
+	}
 	platformConditions, args := appendUsageLogPlatformCondition(nil, args, platform, "")
 	if len(platformConditions) > 0 {
 		query += " AND " + platformConditions[0]
@@ -460,38 +501,29 @@ func (r *usageLogRepository) getUsageTrendFromAggregates(ctx context.Context, st
 
 // GetModelStatsWithFilters returns model statistics with optional filters
 func (r *usageLogRepository) GetModelStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, usagestats.ModelSourceRequested, "", nil, nil, "", "")
+	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, usagestats.ModelSourceRequested, "", nil, nil, "", "", "")
 }
 
 // GetModelStatsWithFiltersBySource returns model statistics with optional filters and model source dimension.
 // source: requested | upstream | mapping.
 func (r *usageLogRepository) GetModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8, source string) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, source, "", nil, nil, "", "")
+	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, source, "", nil, nil, "", "", "")
 }
 
 func (r *usageLogRepository) GetModelStatsWithUsageFiltersBySource(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters, source string) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, source, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.Platform, filters.ModelFilterSource)
+	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, source, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.Platform, filters.ModelFilterSource, filters.RequestID)
 }
 
-func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, source string, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, platform, modelFilterSource string) (results []ModelStat, err error) {
+func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, source string, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, platform, modelFilterSource, requestID string) (results []ModelStat, err error) {
 	modelExpr := resolveModelDimensionExpression(source)
-	inputTokensSQL, outputTokensSQL := "input_tokens", "output_tokens"
-	cacheCreationTokensSQL, cacheReadTokensSQL := "cache_creation_tokens", "cache_read_tokens"
-	totalTokensSQL := "input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens"
-	if accountID > 0 {
-		inputTokensSQL = usageLogUpstreamOrdinaryInputTokensSQL("usage_logs")
-		outputTokensSQL = usageLogUpstreamOutputTokensSQL("usage_logs")
-		cacheCreationTokensSQL = usageLogUpstreamCacheCreationTokensSQL("usage_logs")
-		cacheReadTokensSQL = `CASE WHEN ` + usageLogUpstreamCacheReadKnownSQL("usage_logs") + ` THEN ` + usageLogUpstreamCacheReadTokensSQL("usage_logs") + ` END`
-		// Keep the inclusive upstream total independent of the displayed input
-		// split, which reports ordinary input and cache buckets separately.
-		totalTokensSQL = usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + outputTokensSQL
-	}
+	useFacts := requestID == "" && r.useUsageReportFacts(startTime, endTime)
+	table := usageReportReadTableSQL(useFacts, "$1", "$2", usageReportNeedsIDs(userID, apiKeyID, accountID), "")
+	tokens := usageReportReadTokenSQL(accountID, useFacts)
 
 	query := fmt.Sprintf(`
 		SELECT
 			%s as model,
-			COUNT(*) as requests,
+			%s as requests,
 			COALESCE(SUM(%s), 0) as input_tokens,
 			COALESCE(SUM(%s), 0) as output_tokens,
 			COALESCE(SUM(%s), 0) as cache_creation_tokens,
@@ -499,12 +531,16 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 			COALESCE(SUM(%s), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			COALESCE(SUM(actual_cost), 0) as actual_cost,
-			COALESCE(SUM(`+usageLogAccountCostSQL("usage_logs")+`), 0) as account_cost
-		FROM usage_logs
+			COALESCE(SUM(%s), 0) as account_cost
+		FROM %s
 		WHERE created_at >= $1 AND created_at < $2
-	`, modelExpr, inputTokensSQL, outputTokensSQL, cacheCreationTokensSQL, cacheReadTokensSQL, totalTokensSQL)
+	`, modelExpr, table.requests, tokens.input, tokens.output, tokens.creation, tokens.read, tokens.total, table.accountCost, table.from)
 
 	args := []any{startTime, endTime}
+	if requestID != "" {
+		query += fmt.Sprintf(" AND request_id = $%d", len(args)+1)
+		args = append(args, requestID)
+	}
 	platformConditions, args := appendUsageLogPlatformCondition(nil, args, platform, "")
 	if len(platformConditions) > 0 {
 		query += " AND " + platformConditions[0]
@@ -541,7 +577,7 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 	if upstreamModelMismatch != nil {
 		query += " AND " + upstreamModelMismatchCondition("upstream_model_mismatch", *upstreamModelMismatch)
 	}
-	query += fmt.Sprintf(" GROUP BY %s ORDER BY total_tokens DESC", modelExpr)
+	query += fmt.Sprintf(" GROUP BY %s ORDER BY total_tokens DESC, model ASC", modelExpr)
 
 	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -565,29 +601,34 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 
 // GetGroupStatsWithFilters returns group usage statistics with optional filters
 func (r *usageLogRepository) GetGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) (results []usagestats.GroupStat, err error) {
-	return r.getGroupStatsWithFilters(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, "", nil, nil, "")
+	return r.getGroupStatsWithFilters(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, "", nil, nil, "", "", "")
 }
 
 func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters) (results []usagestats.GroupStat, err error) {
-	return r.getGroupStatsWithFilters(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.Platform)
+	return r.getGroupStatsWithFilters(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.Platform, filters.ModelFilterSource, filters.RequestID)
 }
 
-func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, platform string) (results []usagestats.GroupStat, err error) {
-	query := `
+func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, platform, modelFilterSource, requestID string) (results []usagestats.GroupStat, err error) {
+	table := usageReportReadTableSQL(requestID == "" && r.useUsageReportFacts(startTime, endTime), "$1", "$2", usageReportNeedsIDs(userID, apiKeyID, accountID), "ul")
+	query := fmt.Sprintf(`
 		SELECT
 			COALESCE(ul.group_id, 0) as group_id,
 			COALESCE(g.name, '') as group_name,
-			COUNT(*) as requests,
+			%s as requests,
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
 			COALESCE(SUM(ul.actual_cost), 0) as actual_cost,
-			COALESCE(SUM(` + usageLogAccountCostSQL("ul") + `), 0) as account_cost
-		FROM usage_logs ul
+			COALESCE(SUM(%s), 0) as account_cost
+		FROM %s
 		LEFT JOIN groups g ON g.id = ul.group_id
 		WHERE ul.created_at >= $1 AND ul.created_at < $2
-	`
+	`, table.requests, table.accountCost, table.from)
 
 	args := []any{startTime, endTime}
+	if requestID != "" {
+		query += fmt.Sprintf(" AND ul.request_id = $%d", len(args)+1)
+		args = append(args, requestID)
+	}
 	platformConditions, args := appendUsageLogPlatformCondition(nil, args, platform, "ul.")
 	if len(platformConditions) > 0 {
 		query += " AND " + platformConditions[0]
@@ -609,7 +650,7 @@ func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, start
 		args = append(args, groupID)
 	}
 	if strings.TrimSpace(model) != "" {
-		modelExpr := resolveModelDimensionExpressionWithAlias(usagestats.ModelSourceRequested, "ul")
+		modelExpr := resolveModelDimensionExpressionWithAlias(modelFilterSource, "ul")
 		query += fmt.Sprintf(" AND %s = $%d", modelExpr, len(args)+1)
 		args = append(args, model)
 	}
@@ -623,7 +664,7 @@ func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, start
 	if upstreamModelMismatch != nil {
 		query += " AND " + upstreamModelMismatchCondition("ul.upstream_model_mismatch", *upstreamModelMismatch)
 	}
-	query += " GROUP BY ul.group_id, g.name ORDER BY total_tokens DESC"
+	query += " GROUP BY ul.group_id, g.name ORDER BY total_tokens DESC, ul.group_id ASC NULLS FIRST"
 
 	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -660,24 +701,29 @@ func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, start
 
 // GetUserBreakdownStats returns per-user usage breakdown within a specific dimension.
 func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTime, endTime time.Time, dim usagestats.UserBreakdownDimension, limit int) (results []usagestats.UserBreakdownItem, err error) {
-	query := `
+	table := usageReportReadTableSQL(dim.RequestID == "" && r.useUsageReportFacts(startTime, endTime), "$1", "$2", true, "ul")
+	query := fmt.Sprintf(`
 		SELECT
 			COALESCE(ul.user_id, 0) as user_id,
 			COALESCE(u.email, '') as email,
-			COUNT(*) as requests,
+			%s as requests,
 			COALESCE(SUM(ul.input_tokens), 0) as input_tokens,
 			COALESCE(SUM(ul.output_tokens), 0) as output_tokens,
 			COALESCE(SUM(ul.cache_creation_tokens + ul.cache_read_tokens), 0) as cache_tokens,
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
 			COALESCE(SUM(ul.actual_cost), 0) as actual_cost,
-			COALESCE(SUM(` + usageLogAccountCostSQL("ul") + `), 0) as account_cost
-		FROM usage_logs ul
+			COALESCE(SUM(%s), 0) as account_cost
+		FROM %s
 		LEFT JOIN users u ON u.id = ul.user_id
 		WHERE ul.created_at >= $1 AND ul.created_at < $2
-	`
+	`, table.requests, table.accountCost, table.from)
 	args := []any{startTime, endTime}
 
+	if dim.RequestID != "" {
+		query += fmt.Sprintf(" AND ul.request_id = $%d", len(args)+1)
+		args = append(args, dim.RequestID)
+	}
 	if dim.GroupID > 0 {
 		query += fmt.Sprintf(" AND ul.group_id = $%d", len(args)+1)
 		args = append(args, dim.GroupID)
@@ -718,13 +764,18 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 		args = append(args, *dim.BillingType)
 	}
 
+	query, args = appendUsageLogBillingModeQueryFilter(query, args, dim.BillingMode, "ul")
+	if dim.UpstreamModelMismatch != nil {
+		query += " AND " + upstreamModelMismatchCondition("ul.upstream_model_mismatch", *dim.UpstreamModelMismatch)
+	}
+
 	// ORDER BY 列来自固定 allowlist(非用户原样字符串),避免 SQL 注入。
 	orderBy := "actual_cost"
 	switch dim.SortBy {
 	case "total_tokens", "input_tokens", "output_tokens", "cache_tokens", "requests", "cost", "actual_cost":
 		orderBy = dim.SortBy
 	}
-	query += " GROUP BY ul.user_id, u.email ORDER BY " + orderBy + " DESC"
+	query += " GROUP BY ul.user_id, u.email ORDER BY " + orderBy + " DESC, ul.user_id ASC"
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}

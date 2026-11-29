@@ -279,13 +279,13 @@
                 <span v-if="usageLoading && !usageStats[row.id]" data-test="usage-pending"
                   class="inline-block h-3 w-14 animate-pulse rounded bg-gray-200 dark:bg-dark-600" />
                 <span v-else class="key-usage-amount font-medium text-gray-900 dark:text-white">
-                  {{ formatUsageCost(row.id, 'today_actual_cost') }}
+                  {{ formatUsageCost(row, 'today_actual_cost') }}
                 </span>
               </div>
               <div class="mt-0.5 flex items-center gap-1.5">
                 <span class="key-usage-label text-gray-500 dark:text-gray-400">{{ t(usagePreset === '30days' ? 'keys.total' : 'keys.selectedPeriod') }}:</span>
                 <span class="key-usage-amount font-medium text-gray-900 dark:text-white" :title="`${usageStartDate} ~ ${usageEndDate}`">
-                  {{ formatUsageCost(row.id, 'total_actual_cost') }}
+                  {{ formatUsageCost(row, 'total_actual_cost') }}
                 </span>
               </div>
               <!-- Quota progress (if quota is set) -->
@@ -1570,10 +1570,11 @@ const usageEndDate = ref(formatDateLocalInput(defaultUsageEnd))
 const usageStartDate = ref(formatDateLocalInput(defaultUsageStart))
 const usagePreset = ref<string | null>('30days')
 const usageLoading = ref(false)
-const usageFailed = ref(false)
-const formatUsageCost = (keyID: number, field: 'today_actual_cost' | 'total_actual_cost') => {
-  if (usageLoading.value || usageFailed.value) return '—'
-  return `$${(usageStats.value[keyID]?.[field] ?? 0).toFixed(4)}`
+const formatUsageCost = (key: ApiKey, field: 'today_actual_cost' | 'total_actual_cost') => {
+  const cost = field === 'total_actual_cost' && key.usage_actual_cost != null
+    ? key.usage_actual_cost
+    : usageStats.value[key.id]?.[field]
+  return typeof cost === 'number' && Number.isFinite(cost) ? `$${cost.toFixed(4)}` : '—'
 }
 const onUsageDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
   if (!range.startDate || !range.endDate || range.startDate > range.endDate) {
@@ -1952,7 +1953,6 @@ const loadApiKeys = async () => {
   const { signal } = controller
   loading.value = true
   usageLoading.value = true
-  usageFailed.value = false
   usageStats.value = {}
   const range = {
     start_date: usageStartDate.value,
@@ -1989,14 +1989,14 @@ const loadApiKeys = async () => {
 
     usageLoading.value = response.items.length > 0
     if (response.items.length > 0) {
-      void loadUsageStats(response.items.map((k) => k.id), controller, range)
+      void loadUsageStats(response.items, controller, range)
     }
 
   } catch (error) {
     if (signal.aborted || isAbortError(error)) {
       return
     }
-    usageFailed.value = true
+    apiKeys.value = []
     usageLoading.value = false
     appStore.showError(t('keys.failedToLoad'))
   } finally {
@@ -2009,23 +2009,30 @@ const loadApiKeys = async () => {
 }
 
 const loadUsageStats = async (
-  keyIds: number[],
+  keys: ApiKey[],
   controller: AbortController,
   range: { start_date: string; end_date: string; timezone: string }
 ) => {
   const { signal } = controller
-  try {
-    const response = await usageAPI.getDashboardApiKeysUsage(keyIds, { signal, ...range })
-    if (signal.aborted || abortController !== controller || disposed) return
-    usageStats.value = response.stats
-  } catch (error) {
-    if (signal.aborted || abortController !== controller || disposed) return
-    if (!isAbortError(error)) {
-      usageFailed.value = true
-      appStore.showError(t('keys.failedToLoadUsage'))
+  const isCurrent = () => !signal.aborted && abortController === controller && !disposed
+  const today = formatDateLocalInput(new Date())
+  let failed = false
+  // The endpoint enforces 100 IDs. Keep completed chunks visible if a later chunk fails.
+  for (let offset = 0; offset < keys.length && isCurrent(); offset += 100) {
+    const batch = keys.slice(offset, offset + 100)
+    const dates = batch.every(key => key.usage_actual_cost != null)
+      ? { start_date: today, end_date: today, timezone: range.timezone }
+      : range
+    try {
+      const { stats } = await usageAPI.getDashboardApiKeysUsage(batch.map(key => key.id), { ...dates, signal })
+      if (isCurrent()) Object.assign(usageStats.value, stats)
+    } catch (error) {
+      if (!isAbortError(error)) failed = true
     }
-  } finally {
-    if (!signal.aborted && abortController === controller && !disposed) usageLoading.value = false
+  }
+  if (isCurrent()) {
+    usageLoading.value = false
+    if (failed) appStore.showError(t('keys.failedToLoadUsage'))
   }
 }
 

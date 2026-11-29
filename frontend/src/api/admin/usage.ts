@@ -120,6 +120,10 @@ export async function list(
  * @returns Usage statistics
  */
 export async function getStats(params: {
+  request_id?: string
+  as_of?: string
+  billing_mode?: string | null
+  billing_type?: number | null
   platform?: string
   user_id?: number
   api_key_id?: number

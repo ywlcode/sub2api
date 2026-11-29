@@ -141,6 +141,19 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		args = append(args, *filters.EndTime)
 	}
 
+	if a := filters.After; a != nil {
+		op := "<"
+		if params.NormalizedSortOrder(pagination.SortOrderDesc) == pagination.SortOrderAsc {
+			op = ">"
+		}
+		if strings.EqualFold(strings.TrimSpace(params.SortBy), "created_at") {
+			conditions = append(conditions, fmt.Sprintf("(created_at,id) %s ($%d,$%d)", op, len(args)+1, len(args)+2))
+			args = append(args, a.CreatedAt, a.ID)
+		} else {
+			conditions = append(conditions, fmt.Sprintf("id %s $%d", op, len(args)+1))
+			args = append(args, a.ID)
+		}
+	}
 	whereClause := buildWhere(conditions)
 	var (
 		logs []service.UsageLog
@@ -148,7 +161,7 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		err  error
 	)
 	if shouldUseFastUsageLogTotal(filters) {
-		logs, page, err = r.listUsageLogsWithFastPagination(ctx, whereClause, args, params)
+		logs, page, err = r.listUsageLogsWithFastPagination(ctx, whereClause, args, params, filters.After != nil)
 	} else {
 		logs, page, err = r.listUsageLogsWithPagination(ctx, whereClause, args, params)
 	}
@@ -170,7 +183,13 @@ func upstreamModelMismatchCondition(column string, mismatch bool) string {
 }
 
 func shouldUseFastUsageLogTotal(filters UsageLogFilters) bool {
-	if filters.ExactTotal || filters.Platform != "" {
+	if filters.ExactTotal {
+		return false
+	}
+	if filters.SkipTotal {
+		return true
+	}
+	if filters.Platform != "" {
 		return false
 	}
 	// 强选择过滤下记录集通常较小，保留精确总数。
@@ -195,14 +214,18 @@ func (r *usageLogRepository) listUsageLogsWithPagination(ctx context.Context, wh
 	return logs, paginationResultFromTotal(total, params), nil
 }
 
-func (r *usageLogRepository) listUsageLogsWithFastPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
+func (r *usageLogRepository) listUsageLogsWithFastPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams, anchored bool) ([]service.UsageLog, *pagination.PaginationResult, error) {
 	limit := params.Limit()
 	offset := params.Offset()
 
 	limitPos := len(args) + 1
 	offsetPos := len(args) + 2
-	listArgs := append(append([]any{}, args...), limit+1, offset)
-	query := fmt.Sprintf("SELECT %s FROM usage_logs %s ORDER BY %s LIMIT $%d OFFSET $%d", usageLogSelectColumns, whereClause, usageLogOrderBy(params), limitPos, offsetPos)
+	listArgs := append(append([]any{}, args...), limit+1)
+	query := fmt.Sprintf("SELECT %s FROM usage_logs %s ORDER BY %s LIMIT $%d", usageLogSelectColumns, whereClause, usageLogOrderBy(params), limitPos)
+	if !anchored {
+		query += fmt.Sprintf(" OFFSET $%d", offsetPos)
+		listArgs = append(listArgs, offset)
+	}
 
 	logs, err := r.queryUsageLogs(ctx, query, listArgs...)
 	if err != nil {

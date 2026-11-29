@@ -121,6 +121,18 @@ func (r *usageLogRepository) GetAccountStatsAggregated(ctx context.Context, acco
 		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3
 	`
 
+	if r.useUsageReportFacts(startTime, endTime) {
+		query = `SELECT
+			COALESCE(SUM(requests), 0),
+			COALESCE(SUM(up_ordinary_tokens), 0), COALESCE(SUM(up_output_tokens), 0),
+			COALESCE(SUM(up_creation_tokens), 0) + COALESCE(SUM(up_read_tokens), 0),
+			COALESCE(SUM(up_creation_tokens), 0), COALESCE(SUM(up_read_tokens), 0),
+			COALESCE(SUM(total_cost), 0), COALESCE(SUM(actual_cost), 0),
+			COALESCE(SUM(duration_sum)::numeric / NULLIF(SUM(requests), 0), 0)
+			FROM ` + usageReportSource("$2", "$3", true) + ` AS u
+			WHERE account_id = $1`
+	}
+
 	var stats usagestats.UsageStats
 	if err := scanSingleRow(
 		ctx,
@@ -274,48 +286,12 @@ func resolveUsageStatsTimezone() string {
 
 // GetAccountTodayStats 获取账号今日统计
 func (r *usageLogRepository) GetAccountTodayStats(ctx context.Context, accountID int64) (*usagestats.AccountStats, error) {
-	today := timezone.Today()
-
-	query := `
-		SELECT
-			COUNT(*) as requests,
-			COALESCE(SUM(` + usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + usageLogUpstreamOutputTokensSQL("usage_logs") + `), 0) as tokens,
-			COALESCE(SUM(` + usageLogAccountCostSQL("usage_logs") + `), 0) as cost,
-			COALESCE(SUM(total_cost), 0) as standard_cost,
-			COALESCE(SUM(actual_cost), 0) as user_cost
-		FROM usage_logs
-		WHERE account_id = $1 AND created_at >= $2
-	`
-
-	stats := &usagestats.AccountStats{}
-	if err := scanSingleRow(
-		ctx,
-		r.sql,
-		query,
-		[]any{accountID, today},
-		&stats.Requests,
-		&stats.Tokens,
-		&stats.Cost,
-		&stats.StandardCost,
-		&stats.UserCost,
-	); err != nil {
-		return nil, err
-	}
-	return stats, nil
+	return r.GetAccountWindowStats(ctx, accountID, timezone.Today())
 }
 
 // GetAccountWindowStats 获取账号时间窗口内的统计
 func (r *usageLogRepository) GetAccountWindowStats(ctx context.Context, accountID int64, startTime time.Time) (*usagestats.AccountStats, error) {
-	query := `
-		SELECT
-			COUNT(*) as requests,
-			COALESCE(SUM(` + usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + usageLogUpstreamOutputTokensSQL("usage_logs") + `), 0) as tokens,
-			COALESCE(SUM(` + usageLogAccountCostSQL("usage_logs") + `), 0) as cost,
-			COALESCE(SUM(total_cost), 0) as standard_cost,
-			COALESCE(SUM(actual_cost), 0) as user_cost
-		FROM usage_logs
-		WHERE account_id = $1 AND created_at >= $2
-	`
+	query := accountWindowUsageSQL(r.useUsageReportFacts(startTime, time.Now()), false)
 
 	stats := &usagestats.AccountStats{}
 	if err := scanSingleRow(
@@ -342,18 +318,7 @@ func (r *usageLogRepository) GetAccountWindowStatsBatch(ctx context.Context, acc
 		return result, nil
 	}
 
-	query := `
-		SELECT
-			account_id,
-			COUNT(*) as requests,
-			COALESCE(SUM(` + usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + usageLogUpstreamOutputTokensSQL("usage_logs") + `), 0) as tokens,
-			COALESCE(SUM(` + usageLogAccountCostSQL("usage_logs") + `), 0) as cost,
-			COALESCE(SUM(total_cost), 0) as standard_cost,
-			COALESCE(SUM(actual_cost), 0) as user_cost
-		FROM usage_logs
-		WHERE account_id = ANY($1) AND created_at >= $2
-		GROUP BY account_id
-	`
+	query := accountWindowUsageSQL(r.useUsageReportFacts(startTime, time.Now()), true)
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(accountIDs), startTime)
 	if err != nil {
 		return nil, err
@@ -395,16 +360,26 @@ func (r *usageLogRepository) GetGeminiUsageTotalsBatch(ctx context.Context, acco
 		return result, nil
 	}
 
+	from, weight := "usage_logs", "1"
+	var tokens, cost string
+	if r.useUsageReportFacts(startTime, endTime) {
+		from = usageReportSource("$2", "$3", true) + " AS u"
+		weight, tokens, cost = "requests", "up_total_tokens", "account_cost"
+	} else {
+		tokens = usageLogUpstreamInputTokensSQL("usage_logs") + " + " + usageLogUpstreamOutputTokensSQL("usage_logs")
+		cost = usageLogAccountCostSQL("usage_logs")
+	}
+	const flash = "LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%'"
 	query := `
 		SELECT
 			account_id,
-			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 1 ELSE 0 END), 0) AS flash_requests,
-			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 0 ELSE 1 END), 0) AS pro_requests,
-			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN (` + usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + usageLogUpstreamOutputTokensSQL("usage_logs") + `) ELSE 0 END), 0) AS flash_tokens,
-			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 0 ELSE (` + usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + usageLogUpstreamOutputTokensSQL("usage_logs") + `) END), 0) AS pro_tokens,
-			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN ` + usageLogAccountCostSQL("usage_logs") + ` ELSE 0 END), 0) AS flash_cost,
-			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 0 ELSE ` + usageLogAccountCostSQL("usage_logs") + ` END), 0) AS pro_cost
-		FROM usage_logs
+			COALESCE(SUM(CASE WHEN ` + flash + ` THEN ` + weight + ` ELSE 0 END), 0) AS flash_requests,
+			COALESCE(SUM(CASE WHEN ` + flash + ` THEN 0 ELSE ` + weight + ` END), 0) AS pro_requests,
+			COALESCE(SUM(CASE WHEN ` + flash + ` THEN (` + tokens + `) ELSE 0 END), 0) AS flash_tokens,
+			COALESCE(SUM(CASE WHEN ` + flash + ` THEN 0 ELSE (` + tokens + `) END), 0) AS pro_tokens,
+			COALESCE(SUM(CASE WHEN ` + flash + ` THEN ` + cost + ` ELSE 0 END), 0) AS flash_cost,
+			COALESCE(SUM(CASE WHEN ` + flash + ` THEN 0 ELSE ` + cost + ` END), 0) AS pro_cost
+		FROM ` + from + `
 		WHERE account_id = ANY($1) AND created_at >= $2 AND created_at < $3
 		GROUP BY account_id
 	`
@@ -493,21 +468,33 @@ func (r *usageLogRepository) GetBatchUserUsageStats(ctx context.Context, userIDs
 
 	// GROUP BY (user_id, effective_platform) 一次查询同时得到总值与按平台拆分。
 	// 应用层把同一 user_id 的多行累加为总值，并把非空 platform 行收集到 ByPlatform。
+	today := timezone.Today()
+	start, todayCut := entityReportBoundary{"$2", startTime}, entityReportBoundary{"$4", today}
+	first := start
+	if today.Before(startTime) {
+		first = todayCut
+	}
+	from, paid := "usage_logs", usageLogSuccessFilterUL
+	if r.useUsageReportFacts(first.at, endTime) || r.useUsageReportFacts(first.at, time.Now()) {
+		// Even a platform with spend only between the two windows gets a zero
+		// ByPlatform row in the raw query. Retain that entire lower-bounded scope.
+		from = entityReportSourceSince(first, start, entityReportBoundary{"$3", endTime}, todayCut)
+		paid = "ul.paid"
+	}
 	query := `
 		SELECT
 			ul.user_id,
 			` + usageLogEffectivePlatformExpr + ` as platform,
 			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $2 AND ul.created_at < $3), 0) as total_cost,
 			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $4), 0) as today_cost
-		FROM usage_logs ul
+		FROM ` + from + ` ul
 		LEFT JOIN groups g ON g.id = ul.group_id
 		LEFT JOIN accounts a ON a.id = ul.account_id
 		WHERE ul.user_id = ANY($1)
 		  AND ul.created_at >= LEAST($2, $4)
-		  AND ` + usageLogSuccessFilterUL + `
+		  AND ` + paid + `
 		GROUP BY ul.user_id, ` + usageLogEffectivePlatformExpr + `
 	`
-	today := timezone.Today()
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(normalizedUserIDs), startTime, endTime, today)
 	if err != nil {
 		return nil, err
@@ -580,6 +567,11 @@ func (r *usageLogRepository) GetBatchAPIKeyUsageStats(ctx context.Context, apiKe
 		GROUP BY api_key_id
 	`
 	today := timezone.Today()
+	rangeFacts := r.useUsageReportFacts(startTime, endTime)
+	todayFacts := r.useUsageReportFacts(today, time.Now())
+	if rangeFacts || todayFacts || (endTime.Before(today) && r.useUsageReportFacts(time.Time{}, time.Time{})) {
+		query = batchKeyUsageCostSQL(rangeFacts, todayFacts)
+	}
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(normalizedAPIKeyIDs), startTime, endTime, today)
 	if err != nil {
 		return nil, err
@@ -609,13 +601,15 @@ func (r *usageLogRepository) GetBatchAPIKeyUsageStats(ctx context.Context, apiKe
 
 // resolveEndpointColumn maps endpoint type to the corresponding DB column name.
 func resolveEndpointColumn(endpointType string) string {
+	const inbound = "COALESCE(NULLIF(TRIM(ul.inbound_endpoint), ''), 'unknown')"
+	const upstream = "COALESCE(NULLIF(TRIM(ul.upstream_endpoint), ''), 'unknown')"
 	switch endpointType {
 	case "upstream":
-		return "ul.upstream_endpoint"
+		return upstream
 	case "path":
-		return "ul.inbound_endpoint || ' -> ' || ul.upstream_endpoint"
+		return "(" + inbound + " || ' -> ' || " + upstream + ")"
 	default:
-		return "ul.inbound_endpoint"
+		return inbound
 	}
 }
 
@@ -682,6 +676,10 @@ func usageStatsWhereConditions(filters UsageLogFilters) ([]string, []any) {
 		conditions = append(conditions, fmt.Sprintf("group_id = $%d", len(args)+1))
 		args = append(args, filters.GroupID)
 	}
+	if filters.RequestID != "" {
+		conditions = append(conditions, fmt.Sprintf("request_id = $%d", len(args)+1))
+		args = append(args, filters.RequestID)
+	}
 	conditions, args = appendUsageLogModelWhereCondition(conditions, args, filters.Model, filters.ModelFilterSource)
 	conditions, args = appendRequestTypeOrStreamWhereCondition(conditions, args, filters.RequestType, filters.Stream)
 	conditions, args = appendNativeCompactionV2WhereCondition(conditions, args, filters.NativeCompactionV2, "")
@@ -706,14 +704,17 @@ func usageStatsWhereConditions(filters UsageLogFilters) ([]string, []any) {
 }
 
 func (r *usageLogRepository) getStatsWithConditions(ctx context.Context, filters UsageLogFilters, conditions []string, args []any) (*UsageStats, error) {
-	inputTokensSQL, outputTokensSQL := "input_tokens", "output_tokens"
-	cacheCreationTokensSQL, cacheReadTokensSQL := "cache_creation_tokens", "cache_read_tokens"
-	if filters.AccountID > 0 {
-		inputTokensSQL = usageLogUpstreamOrdinaryInputTokensSQL("usage_logs")
-		outputTokensSQL = usageLogUpstreamOutputTokensSQL("usage_logs")
-		cacheCreationTokensSQL = usageLogUpstreamCacheCreationTokensSQL("usage_logs")
-		cacheReadTokensSQL = `CASE WHEN ` + usageLogUpstreamCacheReadKnownSQL("usage_logs") + ` THEN ` + usageLogUpstreamCacheReadTokensSQL("usage_logs") + ` END`
+	useFacts := filters.RequestID == "" && filters.StartTime != nil && filters.EndTime != nil && r.useUsageReportFacts(*filters.StartTime, *filters.EndTime)
+	var startArg, endArg string
+	durationColumns, averageDuration := "duration_ms", "COALESCE(AVG(duration_ms), 0)"
+	if useFacts {
+		// usageStatsWhereConditions appends the two time bounds after all other arguments.
+		startArg, endArg = fmt.Sprintf("$%d", len(args)-1), fmt.Sprintf("$%d", len(args))
+		durationColumns = "requests, duration_sum, duration_count"
+		averageDuration = "COALESCE(SUM(duration_sum)::numeric / NULLIF(SUM(duration_count), 0), 0)"
 	}
+	table := usageReportReadTableSQL(useFacts, startArg, endArg, usageReportNeedsIDs(filters.UserID, filters.APIKeyID, filters.AccountID), "")
+	tokens := usageReportReadTokenSQL(filters.AccountID, useFacts)
 	query := fmt.Sprintf(`
 		WITH scoped AS (
 			SELECT
@@ -725,9 +726,9 @@ func (r *usageLogRepository) getStatsWithConditions(ctx context.Context, filters
 				%s AS cache_read_tokens,
 				total_cost,
 				actual_cost,
-				`+usageLogAccountCostSQL("usage_logs")+` AS account_cost,
-				duration_ms
-			FROM usage_logs
+				%s AS account_cost,
+				%s
+			FROM %s
 			%s
 		)
 		SELECT
@@ -735,7 +736,7 @@ func (r *usageLogRepository) getStatsWithConditions(ctx context.Context, filters
 			GROUPING(upstream_endpoint) AS upstream_grouped,
 			inbound_endpoint,
 			upstream_endpoint,
-			COUNT(*) AS requests,
+			%s AS requests,
 			COALESCE(SUM(input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(output_tokens), 0) AS output_tokens,
 			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
@@ -743,7 +744,7 @@ func (r *usageLogRepository) getStatsWithConditions(ctx context.Context, filters
 			COALESCE(SUM(total_cost), 0) AS cost,
 			COALESCE(SUM(actual_cost), 0) AS actual_cost,
 			COALESCE(SUM(account_cost), 0) AS account_cost,
-			COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+			%s AS avg_duration_ms
 		FROM scoped
 		GROUP BY GROUPING SETS (
 			(),
@@ -751,7 +752,8 @@ func (r *usageLogRepository) getStatsWithConditions(ctx context.Context, filters
 			(upstream_endpoint),
 			(inbound_endpoint, upstream_endpoint)
 		)
-	`, inputTokensSQL, outputTokensSQL, cacheCreationTokensSQL, cacheReadTokensSQL, buildWhere(conditions))
+	`, tokens.input, tokens.output, tokens.creation, tokens.read, table.accountCost, durationColumns,
+		table.from, buildWhere(conditions), table.requests, averageDuration)
 
 	stats := &UsageStats{}
 	var totalAccountCost float64
@@ -852,21 +854,20 @@ type AccountUsageStatsResponse = usagestats.AccountUsageStatsResponse
 type EndpointStat = usagestats.EndpointStat
 
 func (r *usageLogRepository) getEndpointStatsByColumnWithFilters(ctx context.Context, endpointColumn string, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, modelSource string, requestType *int16, stream *bool, billingType *int8, billingMode string) (results []EndpointStat, err error) {
-	totalTokensSQL := "input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens"
-	if accountID > 0 {
-		totalTokensSQL = usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + usageLogUpstreamOutputTokensSQL("usage_logs")
-	}
+	useFacts := r.useUsageReportFacts(startTime, endTime)
+	table := usageReportReadTableSQL(useFacts, "$1", "$2", usageReportNeedsIDs(userID, apiKeyID, accountID), "")
+	tokens := usageReportReadTokenSQL(accountID, useFacts)
 	query := fmt.Sprintf(`
 		SELECT
 			COALESCE(NULLIF(TRIM(%s), ''), 'unknown') AS endpoint,
-			COUNT(*) AS requests,
+			%s AS requests,
 			COALESCE(SUM(%s), 0) AS total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			COALESCE(SUM(actual_cost), 0) as actual_cost,
-			COALESCE(SUM(`+usageLogAccountCostSQL("usage_logs")+`), 0) as account_cost
-		FROM usage_logs
+			COALESCE(SUM(%s), 0) as account_cost
+		FROM %s
 		WHERE created_at >= $1 AND created_at < $2
-	`, endpointColumn, totalTokensSQL)
+	`, endpointColumn, table.requests, tokens.total, table.accountCost, table.from)
 
 	args := []any{startTime, endTime}
 	if userID > 0 {
@@ -892,7 +893,7 @@ func (r *usageLogRepository) getEndpointStatsByColumnWithFilters(ctx context.Con
 		args = append(args, int16(*billingType))
 	}
 	query, args = appendUsageLogBillingModeQueryFilter(query, args, billingMode, "")
-	query += " GROUP BY endpoint ORDER BY requests DESC"
+	query += " GROUP BY endpoint ORDER BY requests DESC, endpoint ASC"
 
 	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -949,6 +950,17 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		GROUP BY date
 		ORDER BY date ASC
 	`
+	useFacts := r.useUsageReportFacts(startTime, endTime)
+	if useFacts {
+		format := safeDateFormat("day")
+		query = `SELECT TO_CHAR(created_at, '` + format + `') AS date,
+			SUM(requests), COALESCE(SUM(up_total_tokens), 0), COALESCE(SUM(total_cost), 0),
+			COALESCE(SUM(account_cost), 0), COALESCE(SUM(actual_cost), 0),
+			COALESCE(SUM(SUM(duration_sum)) OVER () / NULLIF(SUM(SUM(duration_count)) OVER (), 0), 0)
+			FROM ` + usageReportCalendarSource("$2", "$3", true, format) + ` AS u
+			WHERE account_id = $1
+			GROUP BY date ORDER BY date ASC`
+	}
 
 	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime)
 	if err != nil {
@@ -964,6 +976,7 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 	}()
 
 	history := make([]AccountUsageHistory, 0)
+	var avgDuration float64
 	for rows.Next() {
 		var date string
 		var requests int64
@@ -971,7 +984,11 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		var cost float64
 		var actualCost float64
 		var userCost float64
-		if err = rows.Scan(&date, &requests, &tokens, &cost, &actualCost, &userCost); err != nil {
+		dest := []any{&date, &requests, &tokens, &cost, &actualCost, &userCost}
+		if useFacts {
+			dest = append(dest, &avgDuration)
+		}
+		if err = rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		t, _ := time.Parse("2006-01-02", date)
@@ -1014,10 +1031,11 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		actualDaysUsed = 1
 	}
 
-	avgQuery := "SELECT COALESCE(AVG(duration_ms), 0) as avg_duration_ms FROM usage_logs WHERE account_id = $1 AND created_at >= $2 AND created_at < $3"
-	var avgDuration float64
-	if err := scanSingleRow(ctx, r.sql, avgQuery, []any{accountID, startTime, endTime}, &avgDuration); err != nil {
-		return nil, err
+	if !useFacts {
+		avgQuery := "SELECT COALESCE(AVG(duration_ms), 0) as avg_duration_ms FROM usage_logs WHERE account_id = $1 AND created_at >= $2 AND created_at < $3"
+		if err := scanSingleRow(ctx, r.sql, avgQuery, []any{accountID, startTime, endTime}, &avgDuration); err != nil {
+			return nil, err
+		}
 	}
 
 	summary := AccountUsageSummary{

@@ -18,6 +18,8 @@ var (
 )
 
 type dashboardTrendCacheKey struct {
+	RequestID             string `json:"request_id,omitempty"`
+	BillingMode           string `json:"billing_mode"`
 	Platform              string `json:"platform"`
 	StartTime             string `json:"start_time"`
 	EndTime               string `json:"end_time"`
@@ -35,6 +37,8 @@ type dashboardTrendCacheKey struct {
 }
 
 type dashboardModelGroupCacheKey struct {
+	RequestID             string `json:"request_id,omitempty"`
+	BillingMode           string `json:"billing_mode"`
 	Model                 string `json:"model"`
 	Platform              string `json:"platform"`
 	StartTime             string `json:"start_time"`
@@ -94,7 +98,7 @@ func (h *DashboardHandler) getUsageTrendCached(
 	nativeCompactionV2 *bool,
 	billingType *int8,
 	upstreamModelMismatch *bool,
-	platform string,
+	platform, billingMode, requestID string,
 ) ([]usagestats.TrendDataPoint, bool, error) {
 	key := mustMarshalDashboardCacheKey(dashboardTrendCacheKey{
 		StartTime:             startTime.UTC().Format(time.RFC3339Nano),
@@ -111,6 +115,8 @@ func (h *DashboardHandler) getUsageTrendCached(
 		BillingType:           billingType,
 		UpstreamModelMismatch: upstreamModelMismatch,
 		Platform:              platform,
+		BillingMode:           billingMode,
+		RequestID:             requestID,
 	})
 	entry, hit, err := dashboardTrendCache.GetOrLoad(key, func() (any, error) {
 		return h.dashboardService.GetUsageTrendWithUsageFilters(ctx, startTime, endTime, granularity, usagestats.UsageLogFilters{
@@ -118,6 +124,8 @@ func (h *DashboardHandler) getUsageTrendCached(
 			Model: model, ModelFilterSource: usagestats.ModelSourceRequested, RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
 			UpstreamModelMismatch: upstreamModelMismatch,
 			Platform:              platform,
+			BillingMode:           billingMode,
+			RequestID:             requestID,
 		})
 	})
 	if err != nil {
@@ -137,7 +145,7 @@ func (h *DashboardHandler) getModelStatsCached(
 	nativeCompactionV2 *bool,
 	billingType *int8,
 	upstreamModelMismatch *bool,
-	platform, model string,
+	platform, model, billingMode, requestID string,
 ) ([]usagestats.ModelStat, bool, error) {
 	key := mustMarshalDashboardCacheKey(dashboardModelGroupCacheKey{
 		Model:                 model,
@@ -154,6 +162,8 @@ func (h *DashboardHandler) getModelStatsCached(
 		BillingType:           billingType,
 		UpstreamModelMismatch: upstreamModelMismatch,
 		Platform:              platform,
+		BillingMode:           billingMode,
+		RequestID:             requestID,
 	})
 	entry, hit, err := dashboardModelStatsCache.GetOrLoad(key, func() (any, error) {
 		return h.dashboardService.GetModelStatsWithUsageFiltersBySource(ctx, startTime, endTime, usagestats.UsageLogFilters{
@@ -163,6 +173,8 @@ func (h *DashboardHandler) getModelStatsCached(
 			RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
 			UpstreamModelMismatch: upstreamModelMismatch,
 			Platform:              platform,
+			BillingMode:           billingMode,
+			RequestID:             requestID,
 		}, modelSource)
 	})
 	if err != nil {
@@ -181,7 +193,7 @@ func (h *DashboardHandler) getGroupStatsCached(
 	nativeCompactionV2 *bool,
 	billingType *int8,
 	upstreamModelMismatch *bool,
-	platform, model string,
+	platform, model, billingMode, requestID string,
 ) ([]usagestats.GroupStat, bool, error) {
 	key := mustMarshalDashboardCacheKey(dashboardModelGroupCacheKey{
 		Model:                 model,
@@ -197,6 +209,8 @@ func (h *DashboardHandler) getGroupStatsCached(
 		BillingType:           billingType,
 		UpstreamModelMismatch: upstreamModelMismatch,
 		Platform:              platform,
+		BillingMode:           billingMode,
+		RequestID:             requestID,
 	})
 	entry, hit, err := dashboardGroupStatsCache.GetOrLoad(key, func() (any, error) {
 		return h.dashboardService.GetGroupStatsWithUsageFilters(ctx, startTime, endTime, usagestats.UsageLogFilters{
@@ -206,6 +220,8 @@ func (h *DashboardHandler) getGroupStatsCached(
 			RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
 			UpstreamModelMismatch: upstreamModelMismatch,
 			Platform:              platform,
+			BillingMode:           billingMode,
+			RequestID:             requestID,
 		})
 	})
 	if err != nil {

@@ -280,7 +280,7 @@ func TestUserUsageListIncludesUpstreamResponseModelOnlyWhenEnabled(t *testing.T)
 	}}, nil)
 	router := newUserUsageRequestTypeTestRouterWithSettings(repo, settings)
 
-	req := httptest.NewRequest(http.MethodGet, "/usage", nil)
+	req := httptest.NewRequest(http.MethodGet, "/usage?skip_total=true&user_id=999", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 

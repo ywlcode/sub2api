@@ -135,6 +135,9 @@ func ProvideRouter(
 	lifecycle.onDrain = append(lifecycle.onDrain, manager.Stop)
 	r.Use(manager.Ingress())
 	if handlers.Admin != nil && handlers.Admin.Usage != nil {
+		if cfg.RunsBackgroundJobs() {
+			lifecycle.onDrain = append(lifecycle.onDrain, handlers.Admin.Usage.ConfigureReports(db))
+		}
 		stop, err := handlers.Admin.Usage.ConfigureTrafficDelivery(func() string {
 			return filepath.Join(setup.GetDataDir(), "user-traffic-pending")
 		})

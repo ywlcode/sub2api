@@ -22,6 +22,7 @@ import (
 
 // UsageHandler handles admin usage-related requests
 type UsageHandler struct {
+	reports                   *adminUsageReports
 	trafficUninitializedDrops atomic.Int64
 	trafficDelivery           *service.TrafficDelivery
 	usageService              *service.UsageService
@@ -75,6 +76,12 @@ func (h *UsageHandler) List(c *gin.Context) {
 			return
 		}
 		exactTotal = parsed
+	}
+
+	skipTotal, err := parseOptionalBoolDashboardFilter(c, "skip_total")
+	if err != nil {
+		response.BadRequest(c, "Invalid skip_total value, use true or false")
+		return
 	}
 
 	// Parse filters
@@ -196,6 +203,11 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
+	endTime, err = timezone.UsageListCutoff(endTime, c.Query("as_of"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	params := pagination.PaginationParams{
 		Page:      page,
 		PageSize:  pageSize,
@@ -220,8 +232,15 @@ func (h *UsageHandler) List(c *gin.Context) {
 		StartTime:             startTime,
 		EndTime:               endTime,
 		ExactTotal:            exactTotal,
+		SkipTotal:             skipTotal != nil && *skipTotal,
 	}
 
+	anchor, anchorErr := usagestats.ParseUsagePageAnchor(params, filters.SkipTotal, filters.ExactTotal, c.Query("after_id"), c.Query("after_created_at"))
+	if anchorErr != nil {
+		response.BadRequest(c, anchorErr.Error())
+		return
+	}
+	filters.After = anchor
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, filters)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -367,6 +386,12 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		return
 	}
 
+	endTime, err = timezone.UsageCutoff(endTime, c.Query("as_of"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
 	// Build filters and call GetStatsWithFilters
 	filters := usagestats.UsageLogFilters{
 		Platform:              platform,
@@ -375,6 +400,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		AccountID:             accountID,
 		GroupID:               groupID,
 		Model:                 model,
+		RequestID:             strings.TrimSpace(c.Query("request_id")),
 		ModelFilterSource:     usagestats.ModelSourceRequested,
 		RequestType:           requestType,
 		Stream:                stream,

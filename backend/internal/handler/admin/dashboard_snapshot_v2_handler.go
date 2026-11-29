@@ -37,6 +37,8 @@ type dashboardSnapshotV2Response struct {
 }
 
 type dashboardSnapshotV2Filters struct {
+	RequestID             string
+	BillingMode           string
 	Platform              string
 	UserID                int64
 	APIKeyID              int64
@@ -51,6 +53,8 @@ type dashboardSnapshotV2Filters struct {
 }
 
 type dashboardSnapshotV2CacheKey struct {
+	RequestID             string `json:"request_id,omitempty"`
+	BillingMode           string `json:"billing_mode"`
 	Platform              string `json:"platform"`
 	StartTime             string `json:"start_time"`
 	EndTime               string `json:"end_time"`
@@ -103,6 +107,7 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 	}
 
 	keyRaw, _ := json.Marshal(dashboardSnapshotV2CacheKey{
+		RequestID:             filters.RequestID,
 		StartTime:             startTime.UTC().Format(time.RFC3339Nano),
 		EndTime:               endTime.UTC().Format(time.RFC3339Nano),
 		Granularity:           granularity,
@@ -111,6 +116,7 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 		AccountID:             filters.AccountID,
 		GroupID:               filters.GroupID,
 		Platform:              filters.Platform,
+		BillingMode:           filters.BillingMode,
 		Model:                 filters.Model,
 		RequestType:           filters.RequestType,
 		Stream:                filters.Stream,
@@ -168,7 +174,7 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 	resp := &dashboardSnapshotV2Response{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		StartDate:   startTime.Format("2006-01-02"),
-		EndDate:     endTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		EndDate:     endTime.Add(-time.Nanosecond).Format("2006-01-02"),
 		Granularity: granularity,
 	}
 
@@ -200,6 +206,7 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 			filters.BillingType,
 			filters.UpstreamModelMismatch,
 			filters.Platform,
+			filters.BillingMode, filters.RequestID,
 		)
 		if err != nil {
 			return nil, errors.New("failed to get usage trend")
@@ -224,6 +231,7 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 			filters.UpstreamModelMismatch,
 			filters.Platform,
 			filters.Model,
+			filters.BillingMode, filters.RequestID,
 		)
 		if err != nil {
 			return nil, errors.New("failed to get model statistics")
@@ -247,6 +255,7 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 			filters.UpstreamModelMismatch,
 			filters.Platform,
 			filters.Model,
+			filters.BillingMode, filters.RequestID,
 		)
 		if err != nil {
 			return nil, errors.New("failed to get group statistics")
@@ -271,8 +280,10 @@ func parseDashboardSnapshotV2Filters(c *gin.Context) (*dashboardSnapshotV2Filter
 		return nil, err
 	}
 	filters := &dashboardSnapshotV2Filters{
-		Platform: platform,
-		Model:    strings.TrimSpace(c.Query("model")),
+		RequestID:   strings.TrimSpace(c.Query("request_id")),
+		Platform:    platform,
+		BillingMode: strings.TrimSpace(c.Query("billing_mode")),
+		Model:       strings.TrimSpace(c.Query("model")),
 	}
 
 	if userIDStr := strings.TrimSpace(c.Query("user_id")); userIDStr != "" {

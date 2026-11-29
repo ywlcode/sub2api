@@ -11,6 +11,7 @@
     <div v-if="loading" class="flex h-48 items-center justify-center">
       <LoadingSpinner />
     </div>
+    <p v-else-if="failed" role="status" class="py-8 text-center text-sm text-gray-500">{{ t('usage.statsUnavailable') }}</p>
     <div v-else-if="trendData.length > 0 && chartData" class="h-48">
       <Line :data="chartData" :options="lineOptions" />
     </div>
@@ -59,6 +60,7 @@ const { t } = useI18n()
 
 const props = withDefaults(defineProps<{
   trendData: TrendDataPoint[]
+  failed?: boolean
   loading?: boolean
   /** Add each bucket's average RPM/TPM to the tooltip, using rateContext. */
   showRate?: boolean
@@ -237,7 +239,8 @@ const formatTokens = (value: number): string => {
   return value.toLocaleString()
 }
 
-const formatCost = (value: number): string => {
+const formatCost = (value: number | undefined): string => {
+  if (value == null || !Number.isFinite(value)) return '—'
   if (value >= 1000) {
     return (value / 1000).toFixed(2) + 'K'
   } else if (value >= 1) {

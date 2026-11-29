@@ -56,6 +56,7 @@ export interface UserDashboardStats extends RequestPhaseAverages {
 }
 
 export interface TrendParams {
+  as_of?: string
   start_date?: string
   end_date?: string
   granularity?: 'day' | 'hour'
@@ -278,6 +279,7 @@ export async function getDashboardTrend(params?: TrendParams): Promise<TrendResp
  * @returns Model usage statistics for current user
  */
 export async function getDashboardModels(params?: {
+  as_of?: string
   start_date?: string
   end_date?: string
   api_key_id?: number

@@ -42,3 +42,5 @@ go test -tags=unit ./internal/service ./internal/repository -run 'Test(Backup|Pg
 真实恢复用例 `TestCompactBackupPostgresRestore` 通过全部迁移建库，执行实际 `pg_dump`/`psql`，覆盖并发扣费快照、恢复后补扣与重复投递、冷热去重、主从身份/outbox/回执、分区/继承诊断表排除、特殊字符和非 ISO 数据库日期设置、完整备份兼容、恢复 SQL 失败回滚、外键变化拒绝以及取消导出的锁释放。
 
 运行时提供 `SUB2API_BACKUP_TEST_SOCKET` 和 `SUB2API_BACKUP_TEST_CONTAINER`。容器名以 `sub2api-compact-backup-` 开头，socket 目录以 `sub2api-compact-` 开头。只使用专用 PostgreSQL 容器，配置 `--network=none`、临时数据目录和绑定挂载的 Unix socket，禁止使用生产数据库。PostgreSQL 的 `unix_socket_directories` 需同时保留 `/var/run/postgresql`（供镜像初始化使用）和绑定目录；不要创建默认 Docker 网桥或占用公司内网网段。该测试创建并销毁自身随机命名的数据库；完成后删除本轮容器和临时目录。
+
+精简备份保留用量原始记录和报表保留下界，跳过从它们推导的小时事实、完成标记、24 小时临时报表及分片。恢复后可[逐小时初始化](USAGE_REPORTS.md)；在完成之前，查询从保留的明细读取。

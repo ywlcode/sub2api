@@ -45,6 +45,9 @@ export async function getRealtimeMetrics(): Promise<{
 }
 
 export interface TrendParams {
+  request_id?: string
+  as_of?: string
+  billing_mode?: string | null
   platform?: string
   start_date?: string
   end_date?: string
@@ -58,7 +61,7 @@ export interface TrendParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
-	upstream_model_mismatch?: boolean
+  upstream_model_mismatch?: boolean
 }
 
 export interface TrendResponse {
@@ -79,6 +82,9 @@ export async function getUsageTrend(params?: TrendParams): Promise<TrendResponse
 }
 
 export interface ModelStatsParams {
+  request_id?: string
+  as_of?: string
+  billing_mode?: string | null
   platform?: string
   start_date?: string
   end_date?: string
@@ -92,7 +98,7 @@ export interface ModelStatsParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
-	upstream_model_mismatch?: boolean
+  upstream_model_mismatch?: boolean
 }
 
 export interface ModelStatsResponse {
@@ -112,6 +118,10 @@ export async function getModelStats(params?: ModelStatsParams): Promise<ModelSta
 }
 
 export interface GroupStatsParams {
+  model?: string
+  request_id?: string
+  as_of?: string
+  billing_mode?: string | null
   platform?: string
   start_date?: string
   end_date?: string
@@ -123,7 +133,7 @@ export interface GroupStatsParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
-	upstream_model_mismatch?: boolean
+  upstream_model_mismatch?: boolean
 }
 
 export interface GroupStatsResponse {
@@ -168,6 +178,10 @@ export async function getGroupStats(params?: GroupStatsParams): Promise<GroupSta
 }
 
 export interface UserBreakdownParams {
+  upstream_model_mismatch?: boolean
+  request_id?: string
+  as_of?: string
+  billing_mode?: string | null
   start_date?: string
   end_date?: string
   group_id?: number

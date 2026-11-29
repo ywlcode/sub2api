@@ -1624,6 +1624,30 @@ describe('user KeysView column settings', () => {
       expect(wrapper.get('[data-test="usage"]').text()).toContain('$12.2500')
     })
 
+    it('chunks 201 keys, preserves projected range costs and isolates a failed chunk', async () => {
+      const keys = Array.from({ length: 201 }, (_, i) => ({ ...createApiKey(), id: i + 1, usage_actual_cost: i }))
+      setKeys(...keys)
+      getDashboardApiKeysUsage.mockImplementation(async (ids: number[]) => {
+        if (ids[0] === 101) throw new Error('timeout')
+        return { stats: Object.fromEntries(ids.filter(id => id !== 2).map(id => [id, {
+          api_key_id: id, today_actual_cost: 0.25, total_actual_cost: 999,
+        }])) }
+      })
+      const wrapper = await mountView()
+      const calls = getDashboardApiKeysUsage.mock.calls
+      expect(calls.map(([ids]) => ids.length)).toEqual([100, 100, 1])
+      expect(calls.flatMap(([ids]) => ids)).toEqual(keys.map(k => k.id))
+      const today = formatDateLocalInput(new Date())
+      for (const [, range] of calls) expect(range).toMatchObject({ start_date: today, end_date: today })
+      const rows = wrapper.findAll('[data-test="usage"]')
+      const amounts = (index: number) => rows[index].findAll('.key-usage-amount').map(el => el.text())
+      expect(amounts(0)).toEqual(['$0.2500', '$0.0000'])
+      expect(amounts(1)).toEqual(['—', '$1.0000'])
+      expect(amounts(100)).toEqual(['—', '$100.0000'])
+      expect(amounts(200)).toEqual(['$0.2500', '$200.0000'])
+      expect(showError).toHaveBeenCalledWith('keys.failedToLoadUsage')
+    })
+
     it('stops showing usage placeholders when the usage request fails', async () => {
       const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
       getDashboardApiKeysUsage.mockRejectedValue(new Error('timeout'))

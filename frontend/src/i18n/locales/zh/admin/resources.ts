@@ -524,6 +524,21 @@ export default {
 
     // Usage Records
     usage: {
+      report: {
+        retentionNotice: '所选时段内，{date} 之前的用量明细可能不完整。报告包含该时段仍可查询的全部数据。',
+        loading: '正在加载用量报告…',
+        pending: '用量报告排队中',
+        running: '正在统计用量…',
+        failed: '用量报告生成失败',
+        interrupted: '用量报告加载失败',
+        expired: '这份用量报告已过期。',
+        paused: '已暂停查看报告进度',
+        invalid: '服务器返回的报告不完整。',
+        progress: '已完成 {completed} / {total} 个分片',
+        pause: '暂停查看',
+        resume: '继续获取报告',
+        recreate: '重新生成报告',
+      },
       platform: '平台',
       allPlatforms: '全部平台',
       unknownPlatform: '未知（历史记录）',

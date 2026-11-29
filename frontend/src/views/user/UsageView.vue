@@ -1,7 +1,7 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
-      <UsageStatsCards v-if="activeTab !== 'traffic'" :stats="usageStats" :show-account-cost="false" :strike-standard-cost="true" show-request-phases />
+      <UsageStatsCards v-if="activeTab !== 'traffic'" :stats="usageStats" :loading="endpointStatsLoading" :failed="statsFailed" :show-account-cost="false" :strike-standard-cost="true" show-request-phases />
 
       <div v-if="activeTab !== 'traffic'" class="space-y-4">
         <div class="card p-4">
@@ -27,7 +27,7 @@
           <ModelDistributionChart
             v-model:metric="modelDistributionMetric"
             :model-stats="requestedModelStats"
-            :loading="modelStatsLoading"
+            :loading="modelStatsLoading" :failed="modelStatsFailed"
             :show-source-toggle="false"
             :show-metric-toggle="true"
             :enable-breakdown="false"
@@ -38,7 +38,7 @@
           <GroupDistributionChart
             v-model:metric="groupDistributionMetric"
             :group-stats="groupStats"
-            :loading="chartsLoading"
+            :loading="chartsLoading" :failed="chartsFailed"
             :show-metric-toggle="true"
             :enable-breakdown="false"
             :show-account-cost="false"
@@ -54,7 +54,7 @@
             :endpoint-stats="inboundEndpointStats"
             :upstream-endpoint-stats="upstreamEndpointStats"
             :endpoint-path-stats="endpointPathStats"
-            :loading="endpointStatsLoading"
+            :loading="endpointStatsLoading" :failed="statsFailed"
             :show-source-toggle="false"
             :show-metric-toggle="true"
             :enable-breakdown="false"
@@ -63,7 +63,7 @@
             :start-date="startDate"
             :end-date="endDate"
           />
-          <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
+          <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" :failed="chartsFailed" />
         </div>
       </div>
 
@@ -161,6 +161,9 @@
                 </button>
               </div>
             </div>
+            <span v-if="exporting" role="status" class="text-sm text-gray-600 dark:text-gray-400">
+              {{ t(exportProgress.total == null ? 'usage.exportedCountUnknown' : 'usage.exportedCount', { current: exportProgress.current, total: exportProgress.total }) }}
+            </span>
             <button v-if="activeTab !== 'errors'" type="button" @click="exportToCSV" :disabled="exporting" class="btn btn-primary">
               {{ exporting ? t('usage.exporting') : t('usage.exportCsv') }}
             </button>
@@ -197,6 +200,7 @@
           v-if="pagination.total > 0"
           :page="pagination.page"
           :total="pagination.total"
+          :total-is-lower-bound="totalIsLowerBound"
           :page-size="pagination.page_size"
           @update:page="handlePageChange"
           @update:pageSize="handlePageSizeChange"
@@ -224,7 +228,7 @@
 
 <script setup lang="ts">
 import { usageSessionText, usageRequestSourceText } from '@/utils/usageClientContext'
-import { getTodayRangeDates } from '@/utils/dateRange'
+import { alignedRangeNow, getTodayRangeDates } from '@/utils/dateRange'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -243,7 +247,9 @@ import EndpointDistributionChart from '@/components/charts/EndpointDistributionC
 import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import Icon from '@/components/icons/Icon.vue'
 import UserErrorRequestsTable from '@/components/user/UserErrorRequestsTable.vue'
-import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
+import { useUsagePagination } from '@/composables/useUsagePagination'
+import { readUsageExportPages, useUsageExportProgress } from '@/composables/useUsageExport'
+import { resolveUsageStatsWindow } from '@/utils/usageRate'
 import { formatReasoningEffort } from '@/utils/format'
 import { formatUsageCacheRate, showUsageCacheRate } from '@/utils/usageCacheRate'
 import { showUpstreamResponseModelToUsers } from '@/utils/upstreamResponseModel'
@@ -281,9 +287,13 @@ const endpointPathStats = ref<EndpointStat[]>([])
 
 const loading = ref(false)
 const chartsLoading = ref(false)
+const chartsFailed = ref(false)
 const modelStatsLoading = ref(false)
+const modelStatsFailed = ref(false)
 const endpointStatsLoading = ref(false)
+const statsFailed = ref(false)
 const exporting = ref(false)
+const exportProgress = useUsageExportProgress()
 const errorRows = ref<UserErrorRequest[]>([])
 const errorLoading = ref(false)
 const errorPage = ref(1)
@@ -372,11 +382,8 @@ const filters = ref<UsageQueryParams>({
   billing_mode: null,
 })
 
-const pagination = reactive({
-  page: 1,
-  page_size: getPersistedPageSize(),
-  total: 0,
-})
+const { pagination, acceptPage, statsTotal, resetTotals, totalIsLowerBound, anchor } = useUsagePagination()
+const asOf = ref(alignedRangeNow().toISOString())
 const sortState = reactive({
   sort_by: 'created_at',
   sort_order: 'desc' as 'asc' | 'desc',
@@ -432,10 +439,14 @@ const modelOptions = computed<SelectOption[]>(() => [
 const normalizedFilters = computed<UsageQueryParams>(() => {
   const requestType = filters.value.request_type
   const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
+  const { start, end } = resolveUsageStatsWindow({
+    start: startDate.value, end: endDate.value, now: Date.parse(asOf.value),
+  }, 'observer')
   return {
     ...filters.value,
-    start_date: startDate.value,
-    end_date: endDate.value,
+    start_date: start,
+    end_date: end,
+    as_of: asOf.value,
     stream: legacyStream === null ? undefined : legacyStream,
   }
 })
@@ -444,6 +455,7 @@ const buildUsageListParams = (page: number, pageSize: number): UsageQueryParams 
   page,
   page_size: pageSize,
   ...normalizedFilters.value,
+  skip_total: true,
   sort_by: sortState.sort_by,
   sort_order: sortState.sort_order,
 })
@@ -454,15 +466,18 @@ const loadLogs = async () => {
   abortController = controller
   loading.value = true
   try {
-    const res = await usageAPI.query(buildUsageListParams(pagination.page, pagination.page_size), {
+    const params = anchor.request(buildUsageListParams(pagination.page, pagination.page_size))
+    const res = await usageAPI.query(params, {
       signal: controller.signal,
     })
     if (!controller.signal.aborted) {
       usageLogs.value = res.items
-      pagination.total = res.total
+      anchor.remember(params, res.items)
+      acceptPage(res.total)
     }
   } catch (error: any) {
-    if (error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {
+    if (!controller.signal.aborted && error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {
+      usageLogs.value = []
       appStore.showError(t('usage.failedToLoad'))
     }
   } finally {
@@ -470,18 +485,24 @@ const loadLogs = async () => {
   }
 }
 
+let countedQuery: UsageQueryParams | undefined
 const loadStats = async () => {
   const seq = ++statsReqSeq
+  const query = normalizedFilters.value
+  statsFailed.value = false
   endpointStatsLoading.value = true
   try {
-    const stats = await usageAPI.getStats(normalizedFilters.value)
+    const stats = await usageAPI.getStats(query)
     if (seq !== statsReqSeq) return
     usageStats.value = stats
+    statsTotal.value = stats.total_requests
+    countedQuery = query
     inboundEndpointStats.value = stats.endpoints || []
     upstreamEndpointStats.value = []
     endpointPathStats.value = []
   } catch (error) {
     if (seq !== statsReqSeq) return
+    statsFailed.value = true
     console.error('Failed to load usage stats:', error)
     inboundEndpointStats.value = []
     upstreamEndpointStats.value = []
@@ -493,6 +514,7 @@ const loadStats = async () => {
 
 const loadModelStats = async () => {
   const seq = ++modelStatsReqSeq
+  modelStatsFailed.value = false
   modelStatsLoading.value = true
   try {
     const response = await usageAPI.getDashboardModels({
@@ -504,6 +526,7 @@ const loadModelStats = async () => {
     refreshModelOptions(response.models || [])
   } catch (error) {
     if (seq !== modelStatsReqSeq) return
+    modelStatsFailed.value = true
     console.error('Failed to load model stats:', error)
     requestedModelStats.value = []
   } finally {
@@ -513,6 +536,7 @@ const loadModelStats = async () => {
 
 const loadChartData = async () => {
   const seq = ++chartReqSeq
+  chartsFailed.value = false
   chartsLoading.value = true
   try {
     const snapshot = await usageAPI.getDashboardSnapshotV2({
@@ -527,6 +551,7 @@ const loadChartData = async () => {
     groupStats.value = snapshot.groups || []
   } catch (error) {
     if (seq !== chartReqSeq) return
+    chartsFailed.value = true
     console.error('Failed to load chart data:', error)
     trendData.value = []
     groupStats.value = []
@@ -546,6 +571,8 @@ const refreshModelOptions = (models: ModelStat[]) => {
 }
 
 const applyFilters = () => {
+  asOf.value = alignedRangeNow().toISOString()
+  resetTotals()
   pagination.page = 1
   void loadLogs()
   void loadStats()
@@ -555,6 +582,8 @@ const applyFilters = () => {
 }
 
 const refreshData = () => {
+  asOf.value = alignedRangeNow().toISOString()
+  resetTotals()
   if (datePreset.value === 'today') {
     const range = getTodayRangeDates()
     startDate.value = range.start
@@ -605,12 +634,14 @@ const handlePageChange = (page: number) => {
 }
 
 const handlePageSizeChange = (pageSize: number) => {
+  anchor.reset()
   pagination.page_size = pageSize
   pagination.page = 1
   void loadLogs()
 }
 
 const handleSort = (key: string, order: 'asc' | 'desc') => {
+  anchor.reset()
   sortState.sort_by = key
   sortState.sort_order = order
   pagination.page = 1
@@ -646,30 +677,19 @@ const escapeCSVValue = (value: unknown): string => {
 }
 
 const exportToCSV = async () => {
-  if (pagination.total === 0) {
-    appStore.showWarning(t('usage.noDataToExport'))
-    return
-  }
+  if (exporting.value) return
   exporting.value = true
+  exportProgress.start(countedQuery === normalizedFilters.value ? statsTotal.value : null)
   appStore.showInfo(t('usage.preparingExport'))
   try {
-    const allLogs: UsageLog[] = []
-    const pageSize = 100
-    const exportParams = buildUsageListParams(1, pageSize)
-    const totalPages = Math.ceil(pagination.total / pageSize)
-    for (let page = 1; page <= totalPages; page++) {
-      const response = await usageAPI.query({ ...exportParams, page })
-      allLogs.push(...response.items)
-    }
-    if (allLogs.length === 0) {
-      appStore.showWarning(t('usage.noDataToExport'))
-      return
-    }
+    const exportParams = buildUsageListParams(1, 100)
+    const withResponseModel = includeUpstreamResponseModel.value
+    const withCacheRate = includeCacheRate.value
     const headers = [
       'Time',
       'API Key Name',
       'Model',
-      ...(includeUpstreamResponseModel.value ? ['Upstream Response Model'] : []),
+      ...(withResponseModel ? ['Upstream Response Model'] : []),
       'Reasoning Effort',
       'Inbound Endpoint',
       'IP Address',
@@ -679,7 +699,7 @@ const exportToCSV = async () => {
       'Output Tokens',
       'Cache Read Tokens',
       'Cache Creation Tokens',
-      ...(includeCacheRate.value ? ['Cache Rate'] : []),
+      ...(withCacheRate ? ['Cache Rate'] : []),
       'Rate Multiplier',
       'Billed Cost',
       'Original Cost',
@@ -688,11 +708,11 @@ const exportToCSV = async () => {
       'Session',
       'Request Source',
     ]
-    const rows = allLogs.map((log) => [
+    const csvRow = (log: UsageLog) => [
       log.created_at,
       log.api_key?.name || '',
       log.model,
-      ...(includeUpstreamResponseModel.value ? [log.upstream_response_model?.trim() || ''] : []),
+      ...(withResponseModel ? [log.upstream_response_model?.trim() || ''] : []),
       formatReasoningEffort(log.reasoning_effort),
       log.inbound_endpoint || '',
       log.ip_address || '',
@@ -702,20 +722,25 @@ const exportToCSV = async () => {
       log.output_tokens,
       log.cache_read_tokens,
       log.cache_creation_tokens,
-      ...(includeCacheRate.value ? [formatUsageCacheRate(log) ?? ''] : []),
+      ...(withCacheRate ? [formatUsageCacheRate(log) ?? ''] : []),
       log.rate_multiplier,
-      log.actual_cost.toFixed(8),
-      log.total_cost.toFixed(8),
+      log.actual_cost?.toFixed(8) ?? '',
+      log.total_cost?.toFixed(8) ?? '',
       log.first_token_ms ?? '',
       log.duration_ms ?? '',
       usageSessionText(log, t),
       usageRequestSourceText(log, t),
-    ].map(escapeCSVValue))
-    const csvContent = [
-      headers.map(escapeCSVValue).join(','),
-      ...rows.map((row) => row.join(',')),
-    ].join('\n')
-    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' })
+    ].map(escapeCSVValue).join(',')
+    const parts = ['\uFEFF' + headers.map(escapeCSVValue).join(',')]
+    for await (const { items, hasMore } of readUsageExportPages(exportParams, params => usageAPI.query(params))) {
+      if (items.length) parts.push('\n' + items.map(csvRow).join('\n'))
+      exportProgress.add(items.length, hasMore)
+    }
+    if (!exportProgress.current) {
+      appStore.showWarning(t('usage.noDataToExport'))
+      return
+    }
+    const blob = new Blob(parts, { type: 'text/csv;charset=utf-8;' })
     const url = window.URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
@@ -879,8 +904,9 @@ const loadErrors = async () => {
     const resp = await usageAPI.listMyErrorRequests({
       page: errorPage.value,
       page_size: errorPageSize.value,
-      start_date: startDate.value,
-      end_date: endDate.value,
+      start_date: normalizedFilters.value.start_date,
+      end_date: normalizedFilters.value.end_date,
+      as_of: normalizedFilters.value.as_of,
       model: (errorFilter.value.model ?? '').trim() || undefined,
       category: errorFilter.value.category || undefined,
       api_key_id: errorFilter.value.api_key_id ?? undefined,

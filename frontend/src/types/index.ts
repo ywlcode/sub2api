@@ -775,6 +775,7 @@ export interface CompositeRouteDecision {
 }
 
 export interface ApiKey {
+  usage_actual_cost?: number
   id: number
   user_id: number
   key: string
@@ -2575,6 +2576,7 @@ export interface UserErrorRequest {
 }
 
 export interface UserErrorListParams {
+  as_of?: string
   page?: number
   page_size?: number
   start_date?: string
@@ -2590,6 +2592,10 @@ export interface UserErrorListParams {
 }
 
 export interface UsageQueryParams {
+  after_id?: number
+  after_created_at?: string
+  as_of?: string
+  skip_total?: boolean
   page?: number
   page_size?: number
   api_key_id?: number

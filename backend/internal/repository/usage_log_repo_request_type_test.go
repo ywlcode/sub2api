@@ -1273,3 +1273,29 @@ func TestUsageLogRepositoryGetEndpointStatsAccountFilterKeepsActualCost(t *testi
 	require.Equal(t, 0.9, results[0].AccountCost)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestUsageListSkipTotalPreservesScopeAndDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		skip, exact, count bool
+	}{{"legacy", false, false, true}, {"lookahead", true, false, false}, {"exact wins", true, true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newSQLMock(t)
+			repo := &usageLogRepository{sql: db}
+			where := ` FROM usage_logs WHERE platform = \$1 AND user_id = \$2`
+			limit := 6
+			if tc.count {
+				mock.ExpectQuery(`SELECT COUNT\(\*\)`+where).WithArgs("openai", int64(42)).
+					WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+				limit = 5
+			}
+			mock.ExpectQuery("SELECT .*"+where+` ORDER BY created_at DESC, id DESC LIMIT \$3 OFFSET \$4`).
+				WithArgs("openai", int64(42), limit, 0).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+			_, page, err := repo.ListWithFilters(context.Background(), pagination.PaginationParams{Page: 1, PageSize: 5, SortBy: "created_at"},
+				UsageLogFilters{Platform: "openai", UserID: 42, SkipTotal: tc.skip, ExactTotal: tc.exact})
+			require.NoError(t, err)
+			require.Zero(t, page.Total)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

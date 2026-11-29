@@ -15,15 +15,17 @@ import (
 )
 
 func TestResolveEndpointColumn(t *testing.T) {
+	const inbound = "COALESCE(NULLIF(TRIM(ul.inbound_endpoint), ''), 'unknown')"
+	const upstream = "COALESCE(NULLIF(TRIM(ul.upstream_endpoint), ''), 'unknown')"
 	tests := []struct {
 		endpointType string
 		want         string
 	}{
-		{"inbound", "ul.inbound_endpoint"},
-		{"upstream", "ul.upstream_endpoint"},
-		{"path", "ul.inbound_endpoint || ' -> ' || ul.upstream_endpoint"},
-		{"", "ul.inbound_endpoint"},        // default
-		{"unknown", "ul.inbound_endpoint"}, // fallback
+		{"inbound", inbound},
+		{"upstream", upstream},
+		{"path", "(" + inbound + " || ' -> ' || " + upstream + ")"},
+		{"", inbound},        // default
+		{"unknown", inbound}, // fallback
 	}
 
 	for _, tc := range tests {
@@ -98,5 +100,23 @@ func TestGetUserBreakdownStatsFiltersNativeCompactionV2(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Empty(t, rows)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetUserBreakdownStatsRequestIDUsesRawScopedRows(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db, reportFacts: true}
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 30)
+	mismatch := true
+	predicates := "ul.request_id = $3 AND COALESCE(NULLIF(TRIM(requested_model), ''), model) = $4 AND ul.billing_mode = $5 AND ul.upstream_model_mismatch IS TRUE"
+	mock.ExpectQuery("FROM usage_logs ul .*"+regexp.QuoteMeta(predicates)).
+		WithArgs(start, end, "request-A", "model-A", "video").
+		WillReturnRows(sqlmock.NewRows([]string{"user_id", "email", "requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens", "cost", "actual_cost", "account_cost"}))
+	_, err := repo.GetUserBreakdownStats(context.Background(), start, end, usagestats.UserBreakdownDimension{
+		RequestID: "request-A", Model: "model-A", ModelType: usagestats.ModelSourceRequested,
+		BillingMode: "video", UpstreamModelMismatch: &mismatch,
+	}, 0)
+	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

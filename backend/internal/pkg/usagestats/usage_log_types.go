@@ -181,19 +181,22 @@ type UserBreakdownItem struct {
 
 // UserBreakdownDimension specifies the dimension to filter for user breakdown.
 type UserBreakdownDimension struct {
+	RequestID    string
 	GroupID      int64  // filter by group_id (>0 to enable)
 	Model        string // filter by model name (non-empty to enable)
 	ModelType    string // "requested", "upstream", or "mapping"
 	Endpoint     string // filter by endpoint value (non-empty to enable)
 	EndpointType string // "inbound", "upstream", or "path"
 	// Additional filter conditions
-	UserID             int64  // filter by user_id (>0 to enable)
-	APIKeyID           int64  // filter by api_key_id (>0 to enable)
-	AccountID          int64  // filter by account_id (>0 to enable)
-	RequestType        *int16 // filter by request_type (non-nil to enable)
-	Stream             *bool  // filter by stream flag (non-nil to enable)
-	NativeCompactionV2 *bool  // filter by native compaction v2 flag (non-nil to enable)
-	BillingType        *int8  // filter by billing_type (non-nil to enable)
+	BillingMode           string
+	UpstreamModelMismatch *bool
+	UserID                int64  // filter by user_id (>0 to enable)
+	APIKeyID              int64  // filter by api_key_id (>0 to enable)
+	AccountID             int64  // filter by account_id (>0 to enable)
+	RequestType           *int16 // filter by request_type (non-nil to enable)
+	Stream                *bool  // filter by stream flag (non-nil to enable)
+	NativeCompactionV2    *bool  // filter by native compaction v2 flag (non-nil to enable)
+	BillingType           *int8  // filter by billing_type (non-nil to enable)
 	// SortBy 指定排序列(空 = 默认按 actual_cost)。合法值由 repo 层 allowlist 校验。
 	SortBy string
 }
@@ -290,6 +293,9 @@ type UsageLogFilters struct {
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// SkipTotal opts into a page-size + 1 lookup even for selective filters.
+	SkipTotal bool
+	After     *UsagePageAnchor `json:"-"` // pagination only, never changes aggregate filters
 }
 
 // UsageStats represents usage statistics

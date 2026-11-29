@@ -280,6 +280,22 @@ func (s *DashboardAggregationService) runScheduledGroupUsageSync() {
 	if err := s.syncGroupUsageRollups(ctx, time.Now().UTC()); err != nil {
 		logger.LegacyPrintf("service.dashboard_aggregation", "[DashboardAggregation] 分组用量日汇总失败: %v", err)
 	}
+	// This bounded stage runs only on the elected full-site worker. Do not scan
+	// the full retention window on a fresh installation unless backfill is enabled.
+	if repo, ok := s.repo.(interface {
+		SyncUsageReportHours(context.Context, time.Time, time.Time) error
+	}); ok {
+		now := time.Now().UTC()
+		days := 1
+		if s.cfg.BackfillEnabled && s.cfg.BackfillMaxDays > days {
+			days = s.cfg.BackfillMaxDays
+		}
+		reportCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		if err := repo.SyncUsageReportHours(reportCtx, now.AddDate(0, 0, -days), now); err != nil {
+			logger.LegacyPrintf("service.dashboard_aggregation", "[DashboardAggregation] 用量报表小时汇总失败: %v", err)
+		}
+	}
 }
 
 func (s *DashboardAggregationService) runStartupGroupUsageSync() {

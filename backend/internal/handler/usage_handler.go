@@ -233,6 +233,15 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 		}
 	}
 
+	if asOf := strings.TrimSpace(c.Query("as_of")); asOf != "" {
+		bound, err := timezone.UsageCutoff(endTime, asOf)
+		if err != nil {
+			response.BadRequest(c, err.Error())
+			return nil, false
+		}
+		endTime, endPtr = bound, &endTime
+	}
+
 	parsed := &userUsageFilters{
 		Filters: usagestats.UsageLogFilters{
 			UserID:             subject.UserID,
@@ -273,6 +282,18 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
+	parsed.Filters.SkipTotal, ok = parseBoolQueryWithDefault(c, "skip_total", false)
+	if !ok {
+		return
+	}
+
+	if parsed.Filters.SkipTotal && !isObserverUsageRequest(c) {
+		parsed.Filters.ExactTotal, ok = parseBoolQueryWithDefault(c, "exact_total", false)
+		if !ok {
+			return
+		}
+	}
+
 	params := pagination.PaginationParams{
 		Page:      page,
 		PageSize:  pageSize,
@@ -280,6 +301,12 @@ func (h *UsageHandler) List(c *gin.Context) {
 		SortOrder: c.DefaultQuery("sort_order", "desc"),
 	}
 
+	anchor, anchorErr := usagestats.ParseUsagePageAnchor(params, parsed.Filters.SkipTotal, parsed.Filters.ExactTotal, c.Query("after_id"), c.Query("after_created_at"))
+	if anchorErr != nil {
+		response.BadRequest(c, anchorErr.Error())
+		return
+	}
+	parsed.Filters.After = anchor
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, parsed.Filters)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -348,6 +375,13 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 		t = t.AddDate(0, 0, 1)
 		filter.EndTime = &t
 	}
+
+	end, err := timezone.UsageListCutoff(filter.EndTime, c.Query("as_of"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	filter.EndTime = end
 
 	filter.Model = strings.TrimSpace(c.Query("model"))
 
@@ -535,7 +569,7 @@ func (h *UsageHandler) DashboardTrend(c *gin.Context) {
 	response.Success(c, gin.H{
 		"trend":       trend,
 		"start_date":  parsed.StartTime.Format("2006-01-02"),
-		"end_date":    parsed.EndTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		"end_date":    parsed.EndTime.Add(-time.Nanosecond).Format("2006-01-02"),
 		"granularity": granularity,
 	})
 }
@@ -570,7 +604,7 @@ func (h *UsageHandler) DashboardModels(c *gin.Context) {
 	response.Success(c, gin.H{
 		"models":     models,
 		"start_date": parsed.StartTime.Format("2006-01-02"),
-		"end_date":   parsed.EndTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		"end_date":   parsed.EndTime.Add(-time.Nanosecond).Format("2006-01-02"),
 	})
 }
 
@@ -602,7 +636,7 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 	resp := gin.H{
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 		"start_date":   parsed.StartTime.Format("2006-01-02"),
-		"end_date":     parsed.EndTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		"end_date":     parsed.EndTime.Add(-time.Nanosecond).Format("2006-01-02"),
 		"granularity":  granularity,
 	}
 

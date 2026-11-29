@@ -86,6 +86,7 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		return nil
 	}
 	out := &APIKey{
+		UsageActualCost:    k.UsageActualCost,
 		ID:                 k.ID,
 		UserID:             k.UserID,
 		Key:                k.Key,

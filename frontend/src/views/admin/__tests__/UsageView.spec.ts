@@ -1,3 +1,4 @@
+import { readyUsageReport } from './fixtures/usageReport'
 import { getTodayRangeDates } from '@/utils/dateRange'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -44,6 +45,14 @@ const own = vi.hoisted(() => ({
   settings: { allow_user_view_error_requests: true },
 }))
 vi.mock('@/api/observerUsage', () => ({ observerUsageAPI: own }))
+const reports = vi.hoisted(() => ({ create: vi.fn(), get: vi.fn(), retry: vi.fn() }))
+vi.mock('@/api/admin/usageReports', () => ({ usageReportsAPI: reports }))
+beforeEach(() => {
+  sessionStorage.clear()
+  reports.create.mockReset().mockImplementation(async query => readyUsageReport(query))
+  reports.get.mockReset()
+  reports.retry.mockReset()
+})
 
 const messages: Record<string, string> = {
   'admin.dashboard.timeRange': 'Time Range',
@@ -222,18 +231,6 @@ describe('admin UsageView route filters', () => {
     vi.useFakeTimers()
     Object.keys(routeQuery).forEach((key) => delete routeQuery[key])
     list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
-    getStats.mockReset().mockResolvedValue({
-      total_requests: 0,
-      total_input_tokens: 0,
-      total_output_tokens: 0,
-      total_cache_tokens: 0,
-      total_tokens: 0,
-      total_cost: 0,
-      total_actual_cost: 0,
-      average_duration_ms: 0,
-    })
-    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
-    getModelStats.mockReset().mockResolvedValue({ models: [] })
     getById.mockReset()
   })
 
@@ -274,76 +271,109 @@ describe('admin UsageView route filters', () => {
     wrapper.unmount()
   })
 
-  it('gives the RPM/TPM card the range its stats were loaded for, not a newer pending range', async () => {
+  it('pairs card and trend rates with the completed server window and applied granularity', async () => {
+    const response = readyUsageReport({ start_date: '2026-11-01T07:00:00Z', end_date: '2026-11-01T12:05:30Z' })
+    reports.create.mockResolvedValue(response)
     const wrapper = mountRouteFilteredUsageView()
     await flushPromises()
     const cards = () => wrapper.findComponent(UsageStatsCards)
-    const vm = wrapper.vm as any
+    const trend = () => wrapper.findComponent(TokenUsageTrend)
+    const window = { start: response.start, end: response.end, now: Date.parse(response.end) }
     expect(cards().props('showRate')).toBe(true)
-    expect(cards().props('rateWindow')).toMatchObject({ start: vm.filters.start_date, end: vm.filters.end_date, now: expect.any(Number) })
+    expect(cards().props('rateWindow')).toEqual(window)
+    expect(trend().props('showRate')).toBe(true)
+    expect(trend().props('noticeUserId')).toBe(41)
+    expect(trend().props('rateContext')).toMatchObject({ window, granularity: 'hour' })
 
-    let resolveStats!: (value: unknown) => void
-    getStats.mockReturnValueOnce(new Promise((resolve) => { resolveStats = resolve }))
-    const previousWindow = cards().props('rateWindow')
-    vm.onDateRangeChange({ startDate: '2026-11-01', endDate: '2026-11-07', preset: null })
-    await flushPromises()
-    expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining({ start_date: '2026-11-01', end_date: '2026-11-07' }))
-    expect(cards().props('rateWindow')).toEqual(previousWindow)
-
-    resolveStats({ total_requests: 10_080, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0 })
-    await flushPromises()
-    expect(cards().props('rateWindow')).toMatchObject({ start: '2026-11-01', end: '2026-11-07' })
-    wrapper.unmount()
-  })
-
-  it('gives the trend tooltip the range and granularity its trend was loaded for, and the server zone once settings load', async () => {
-    // Public settings arrive after the trend.
     const settings = useAppStore().cachedPublicSettings as Record<string, unknown>
     try {
-      const wrapper = mountRouteFilteredUsageView()
-      vi.advanceTimersByTime(120)
-      await flushPromises()
-      const trend = () => wrapper.findComponent(TokenUsageTrend)
-      const vm = wrapper.vm as any
-      expect(trend().props('showRate')).toBe(true)
-      expect(trend().props('noticeUserId')).toBe(41)
-      const firstRequest = getSnapshotV2.mock.lastCall![0]
-      const firstRequestContext = {
-        window: { start: firstRequest.start_date, end: firstRequest.end_date, now: expect.any(Number) },
-        granularity: firstRequest.granularity,
-      }
-      expect(trend().props('rateContext')).toEqual({ ...firstRequestContext, serverTimezone: null, serverUTCOffset: null })
-      expect(firstRequest.start_date).toBe(vm.filters.start_date)
-
       Object.assign(settings, { server_timezone: 'Asia/Shanghai', server_utc_offset: '+08:00' })
       await flushPromises()
-      expect(getSnapshotV2).toHaveBeenCalledTimes(1)
-      expect(trend().props('rateContext')).toEqual({
-        ...firstRequestContext,
-        serverTimezone: 'Asia/Shanghai',
-        serverUTCOffset: '+08:00',
-      })
+      expect(reports.create).toHaveBeenCalledTimes(1)
+      expect(trend().props('rateContext')).toMatchObject({ serverTimezone: 'Asia/Shanghai', serverUTCOffset: '+08:00' })
 
-      let resolveTrend!: (value: unknown) => void
-      getSnapshotV2.mockReturnValueOnce(new Promise((resolve) => { resolveTrend = resolve }))
-      const previousContext = trend().props('rateContext')
-      vm.onDateRangeChange({ startDate: '2026-11-01', endDate: '2026-11-07', preset: null })
+      let finish!: (value: unknown) => void
+      reports.create.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      ;(wrapper.vm as any).onDateRangeChange({ startDate: '2026-11-01', endDate: '2026-11-07', preset: null })
       await flushPromises()
-      const newerRequest = getSnapshotV2.mock.lastCall![0]
-      expect(newerRequest).toMatchObject({ start_date: '2026-11-01', end_date: '2026-11-07' })
-      expect(trend().props('rateContext')).toEqual(previousContext)
+      expect(reports.create).toHaveBeenCalledTimes(2)
+      const query = reports.create.mock.lastCall![0]
+      expect(query).toMatchObject({ start_date: '2026-11-01', end_date: '2026-11-07', granularity: 'day' })
+      expect(cards().exists() && cards().isVisible()).toBe(false)
+      expect(trend().exists() && trend().isVisible()).toBe(false)
 
-      resolveTrend({ trend: [], models: [], groups: [] })
+      const updated = readyUsageReport(query)
+      finish(updated)
       await flushPromises()
-      expect(trend().props('rateContext')).toMatchObject({
-        window: { start: '2026-11-01', end: '2026-11-07' },
-        granularity: newerRequest.granularity,
-        serverTimezone: 'Asia/Shanghai',
-      })
-      wrapper.unmount()
+      expect(trend().props('rateContext')).toMatchObject({ window: { start: updated.start, end: updated.end }, granularity: 'day' })
     } finally {
       delete settings.server_timezone
       delete settings.server_utc_offset
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps the picker and details available while a long report progresses, fails and resumes', async () => {
+    const range = { start_date: '2026-07-01', end_date: '2026-07-20' }
+    Object.assign(routeQuery, range)
+    const ready = readyUsageReport(range)
+    const pending = { status: 'pending', id: 'long', completed: 0, total: 2, start: ready.start, end: ready.end }
+    reports.create.mockResolvedValueOnce(pending)
+    reports.get.mockResolvedValueOnce({ ...pending, status: 'failed', completed: 1, error: 'fixture shard failed' })
+    reports.retry.mockResolvedValueOnce({ ...pending, status: 'running', completed: 1 })
+    const endpoints = [{ endpoint: '/v1/responses' }]
+    const upstream_endpoints = [{ endpoint: '/v1/chat/completions' }]
+    const endpoint_paths = [{ endpoint: '/v1/responses → /v1/chat/completions' }]
+    reports.get.mockResolvedValueOnce({ ...ready, id: 'long', result: {
+      ...ready.result, stats: { ...ready.result.stats, endpoints, upstream_endpoints, endpoint_paths },
+    } })
+    const wrapper = mountRouteFilteredUsageView()
+    try {
+      await flushPromises()
+      expect(reports.create).toHaveBeenCalledOnce()
+      expect(wrapper.findComponent(UsageStatsCards).exists()).toBe(false)
+      expect(wrapper.findComponent(DateRangePicker).exists()).toBe(true)
+      expect(wrapper.findComponent(UsageFiltersStub).exists()).toBe(true)
+      expect(list).toHaveBeenCalledOnce()
+      expect(list.mock.lastCall?.[0]).toMatchObject({ ...range, skip_total: true })
+      expect(list.mock.lastCall?.[0].as_of).toBe(reports.create.mock.lastCall?.[0].as_of)
+
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(wrapper.get('[role="status"]').text()).toContain('fixture shard failed')
+      expect(wrapper.findComponent(UsageStatsCards).exists()).toBe(false)
+      const resume = wrapper.findAll('button').find(el => el.text() === 'admin.usage.report.resume')!
+      await resume.trigger('click')
+      await flushPromises()
+      expect(reports.retry).toHaveBeenCalledWith('long', expect.any(AbortSignal))
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(wrapper.findComponent(UsageStatsCards).props('stats')).toMatchObject({ total_requests: 2 })
+      expect(wrapper.findComponent('endpoint-distribution-chart-stub').props()).toMatchObject({
+        endpointStats: endpoints, upstreamEndpointStats: upstream_endpoints, endpointPathStats: endpoint_paths,
+      })
+      expect(reports.get).toHaveBeenCalledTimes(2)
+      expect(reports.create).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('sends one report on a granularity change with the applied filters', async () => {
+    const wrapper = mountRouteFilteredUsageView()
+    try {
+      await flushPromises()
+      const select = wrapper.findComponent('select-stub')
+      select.vm.$emit('update:modelValue', 'day')
+      select.vm.$emit('change', 'day')
+      await flushPromises()
+      expect(reports.create).toHaveBeenCalledTimes(2)
+      expect(reports.create.mock.calls.map(call => call[0].granularity)).toEqual(['hour', 'day'])
+      expect(getStats).not.toHaveBeenCalled()
+      expect(getModelStats).not.toHaveBeenCalled()
+      expect(getSnapshotV2).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
     }
   })
 
@@ -365,7 +395,7 @@ describe('admin UsageView route filters', () => {
     await flushPromises()
     const start = new Date(2026, 10, 10).toISOString()
     const end = now.toISOString()
-    expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining({ start_date: start, end_date: end }))
+    expect(reports.create.mock.lastCall?.[0]).toMatchObject({ start_date: start, end_date: end })
     const window = wrapper.findComponent(UsageStatsCards).props('rateWindow')
     expect(window).toEqual({ start, end, now: now.getTime() })
     expect(usagePerMinute(390, window)).toBe(1)
@@ -448,33 +478,18 @@ describe('admin UsageView native compaction filter', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
-    getStats.mockReset().mockResolvedValue({
-      total_requests: 0,
-      total_input_tokens: 0,
-      total_output_tokens: 0,
-      total_cache_tokens: 0,
-      total_tokens: 0,
-      total_cost: 0,
-      total_actual_cost: 0,
-      average_duration_ms: 0,
-    })
-    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
-    getModelStats.mockReset().mockResolvedValue({ models: [] })
   })
 
   afterEach(() => {
     vi.useRealTimers()
   })
 
-  it('propagates the filter to list/stats/model/snapshot requests and clears it on reset', async () => {
+  it('propagates the filter to list and report requests and clears it on reset', async () => {
     const wrapper = mountRouteFilteredUsageView()
     vi.advanceTimersByTime(120)
     await flushPromises()
 
     list.mockClear()
-    getStats.mockClear()
-    getModelStats.mockClear()
-    getSnapshotV2.mockClear()
 
     ;(wrapper.vm as any).filters.native_compaction_v2 = true
     ;(wrapper.vm as any).applyFilters()
@@ -485,27 +500,22 @@ describe('admin UsageView native compaction filter', () => {
       expect.objectContaining({ native_compaction_v2: true }),
       expect.anything()
     )
-    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
-    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
+    expect(reports.create).toHaveBeenCalledTimes(2)
+    expect(reports.create.mock.lastCall?.[0]).toMatchObject({ native_compaction_v2: true })
 
     list.mockClear()
-    getStats.mockClear()
-    getModelStats.mockClear()
-    getSnapshotV2.mockClear()
 
     ;(wrapper.vm as any).resetFilters()
     await flushPromises()
 
     expect((wrapper.vm as any).filters.native_compaction_v2).toBeNull()
-    expect((wrapper.vm as any).breakdownFilters).not.toHaveProperty('native_compaction_v2')
+    expect((wrapper.vm as any).breakdownFilters.native_compaction_v2).toBeUndefined()
     expect(list).toHaveBeenCalledWith(
-      expect.objectContaining({ native_compaction_v2: null }),
+      expect.not.objectContaining({ native_compaction_v2: true }),
       expect.anything()
     )
-    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
-    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
+    expect(reports.create).toHaveBeenCalledTimes(3)
+    expect(reports.create.mock.lastCall?.[0]).not.toHaveProperty('native_compaction_v2')
   })
 })
 
@@ -513,67 +523,48 @@ describe('admin UsageView distribution metric toggles', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     list.mockReset()
-    getStats.mockReset()
-    getSnapshotV2.mockReset()
+
     getById.mockReset()
-    getModelStats.mockReset()
 
     list.mockResolvedValue({
       items: [],
       total: 0,
       pages: 0,
     })
-    getStats.mockResolvedValue({
-      total_requests: 0,
-      total_input_tokens: 0,
-      total_output_tokens: 0,
-      total_cache_tokens: 0,
-      total_tokens: 0,
-      total_cost: 0,
-      total_actual_cost: 0,
-      average_duration_ms: 0,
-    })
-    getSnapshotV2.mockResolvedValue({
-      trend: [],
-      models: [],
-      groups: [],
-    })
-    getModelStats.mockResolvedValue({ models: [] })
+
   })
 
   afterEach(() => {
     vi.useRealTimers()
   })
 
-  it('keeps previous model stats visible during refresh until new data arrives', async () => {
-    // 首次加载返回 A
-    getModelStats.mockResolvedValueOnce({ models: [{ model: 'A', total_tokens: 10 }] })
-
-    const wrapper = mount(UsageView, {
-      global: { stubs: {
-        AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
-        UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
-        UserBalanceHistoryModal: true, AuditLogModal: true, Pagination: true, Select: true,
-        DateRangePicker: true, Icon: true, TokenUsageTrend: true,
-        ModelDistributionChart: ModelDistributionChartStub, GroupDistributionChart: GroupDistributionChartStub,
-        EndpointDistributionChart: true, UserTokenRanking: true,
-      } },
-    })
-    vi.advanceTimersByTime(120)
+  it('hides stale stats during manual refresh and switches model sources from one response', async () => {
+    const response = readyUsageReport({ start_date: '2026-10-01', end_date: '2026-10-02' })
+    const models = { requested: [{ model: 'A' }], upstream: [{ model: 'U' }], mapping: [{ model: 'A → U' }] }
+    reports.create.mockResolvedValueOnce({ ...response, result: { ...response.result, models } })
+    const wrapper = mountRouteFilteredUsageView()
     await flushPromises()
-    expect((wrapper.vm as any).requestedModelStats).toEqual([{ model: 'A', total_tokens: 10 }])
+    const chart = () => wrapper.findComponent('model-distribution-chart-stub')
+    expect(chart().props('modelStats')).toEqual(models.requested)
+    chart().vm.$emit('update:source', 'upstream')
+    await flushPromises()
+    expect(chart().props('upstreamModelStats')).toEqual(models.upstream)
+    chart().vm.$emit('update:source', 'mapping')
+    await flushPromises()
+    expect(chart().props('mappingModelStats')).toEqual(models.mapping)
+    expect(reports.create).toHaveBeenCalledOnce()
+    expect(getModelStats).not.toHaveBeenCalled()
 
-    // 刷新:让第二次 getModelStats 处于 pending,断言旧数据 A 仍在(不被清空成 [])
-    let resolveSecond: (v: any) => void = () => {}
-    getModelStats.mockReturnValueOnce(new Promise((res) => { resolveSecond = res }))
+    let finish!: (value: unknown) => void
+    reports.create.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
     ;(wrapper.vm as any).refreshData()
     await flushPromises()
-    expect((wrapper.vm as any).requestedModelStats).toEqual([{ model: 'A', total_tokens: 10 }])
-
-    // 新数据到达后替换为 B
-    resolveSecond({ models: [{ model: 'B', total_tokens: 20 }] })
+    expect(chart().exists() && chart().isVisible()).toBe(false)
+    expect(reports.create.mock.lastCall?.[0].refresh_key).toEqual(expect.any(String))
+    finish(response)
     await flushPromises()
-    expect((wrapper.vm as any).requestedModelStats).toEqual([{ model: 'B', total_tokens: 20 }])
+    expect(chart().props('modelStats')).toEqual([])
+    wrapper.unmount()
   })
 
   it('keeps model and group metric toggles independent without refetching chart data', async () => {
@@ -602,14 +593,14 @@ describe('admin UsageView distribution metric toggles', () => {
     vi.advanceTimersByTime(120)
     await flushPromises()
 
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(reports.create).toHaveBeenCalledTimes(1)
     const now = new Date(Date.now() - 120) // The applied snapshot was captured before advancing timers.
     const today = getTodayRangeDates(now)
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
+    expect(reports.create.mock.lastCall?.[0]).toMatchObject({
       start_date: today.start,
       end_date: today.end,
       granularity: 'hour'
-    }))
+    })
 
     const modelChart = wrapper.find('[data-test="model-chart"]')
     const groupChart = wrapper.find('[data-test="group-chart"]')
@@ -622,14 +613,14 @@ describe('admin UsageView distribution metric toggles', () => {
 
     expect(modelChart.find('.metric').text()).toBe('actual_cost')
     expect(groupChart.find('.metric').text()).toBe('tokens')
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(reports.create).toHaveBeenCalledTimes(1)
 
     await groupChart.find('.switch-metric').trigger('click')
     await flushPromises()
 
     expect(modelChart.find('.metric').text()).toBe('actual_cost')
     expect(groupChart.find('.metric').text()).toBe('actual_cost')
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(reports.create).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -639,12 +630,6 @@ describe('admin UsageView request ID column visibility', () => {
     vi.mocked(localStorage.getItem).mockReset().mockReturnValue(null)
     vi.mocked(localStorage.setItem).mockReset()
     list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
-    getStats.mockReset().mockResolvedValue({
-      total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
-      total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
-    })
-    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
-    getModelStats.mockReset().mockResolvedValue({ models: [] })
   })
 
   afterEach(() => {
@@ -753,16 +738,11 @@ describe('admin UsageView handleUserClick', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     list.mockReset()
-    getStats.mockReset()
-    getSnapshotV2.mockReset()
+
     getById.mockReset()
 
     list.mockResolvedValue({ items: [], total: 0, pages: 0 })
-    getStats.mockResolvedValue({
-      total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
-      total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
-    })
-    getSnapshotV2.mockResolvedValue({ trend: [], models: [], groups: [] })
+
   })
 
   afterEach(() => {
@@ -810,18 +790,11 @@ describe('admin UsageView errors tab filter forwarding', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     list.mockReset()
-    getStats.mockReset()
-    getSnapshotV2.mockReset()
-    getModelStats.mockReset()
+
     listErrorLogs.mockReset()
 
     list.mockResolvedValue({ items: [], total: 0, pages: 0 })
-    getStats.mockResolvedValue({
-      total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
-      total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
-    })
-    getSnapshotV2.mockResolvedValue({ trend: [], models: [], groups: [] })
-    getModelStats.mockResolvedValue({ models: [] })
+
     listErrorLogs.mockResolvedValue({ items: [], total: 0, pages: 0 })
   })
 
@@ -868,17 +841,9 @@ describe('admin UsageView ranking tab', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     list.mockReset()
-    getStats.mockReset()
-    getSnapshotV2.mockReset()
-    getModelStats.mockReset()
 
     list.mockResolvedValue({ items: [], total: 0, pages: 0 })
-    getStats.mockResolvedValue({
-      total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
-      total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
-    })
-    getSnapshotV2.mockResolvedValue({ trend: [], models: [], groups: [] })
-    getModelStats.mockResolvedValue({ models: [] })
+
   })
 
   afterEach(() => {
@@ -949,12 +914,6 @@ describe('admin UsageView model audit export', () => {
 			total: 1,
 			pages: 1,
 		})
-		getStats.mockReset().mockResolvedValue({
-			total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
-			total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
-		})
-		getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
-		getModelStats.mockReset().mockResolvedValue({ models: [] })
 		aoaToSheet.mockClear()
 		sheetAddAoa.mockClear()
 		saveAs.mockClear()
@@ -970,6 +929,8 @@ describe('admin UsageView model audit export', () => {
 		vi.advanceTimersByTime(120)
 		await flushPromises()
 		;(wrapper.vm as any).filters.native_compaction_v2 = true
+		;(wrapper.vm as any).applyFilters()
+		await flushPromises()
 
 		await (wrapper.vm as any).exportToExcel()
 		await flushPromises()
@@ -996,7 +957,6 @@ describe('admin UsageView model audit export', () => {
 		expect(saveAs).toHaveBeenCalledTimes(1)
 	})
 })
-
 
 describe('observer own usage view', () => {
   beforeEach(() => {
@@ -1143,13 +1103,13 @@ describe('observer own usage view', () => {
     filter.vm.$emit('cleanup')
     filter.vm.$emit('export')
     await flushPromises()
-    expect(own.list).toHaveBeenLastCalledWith(expect.objectContaining({ page_size: 100, exact_total: true, account_id: 7 }), expect.anything())
+    expect(own.list).toHaveBeenLastCalledWith(expect.objectContaining({ page_size: 100, exact_total: false, skip_total: true, account_id: 7 }), expect.anything())
     expect(saveAs).toHaveBeenCalled()
     const errorTab = wrapper.findAll('[data-testid="usage-detail-tab"]').find(tab => tab.text() === 'usage.tabs.errors')!
     await errorTab.trigger('click')
     await flushPromises()
     expect(own.listErrors).toHaveBeenCalledWith(expect.objectContaining({ start_date: '2026-09-01', account_id: 7, group_id: 8 }))
-    for (const fn of [list, exportList, getStats, getModelStats, getSnapshotV2, getById, listErrorLogs]) expect(fn).not.toHaveBeenCalled()
+    for (const fn of [list, exportList, getStats, getModelStats, getSnapshotV2, reports.create, reports.get, reports.retry, getById, listErrorLogs]) expect(fn).not.toHaveBeenCalled()
     wrapper.unmount()
   })
   it('honors the user error visibility switch', async () => {
@@ -1173,9 +1133,6 @@ describe('admin UsageView rolling 24 hour requests', () => {
     Object.keys(routeQuery).forEach(key => delete routeQuery[key])
     list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
     exportList.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
-    getStats.mockReset().mockResolvedValue({ total_requests: 2, total_cost: 12, total_actual_cost: 3, total_account_cost: 5, average_user_upload_ms: 2000, average_processing_ms: 6000, timing_sample_count: 2 })
-    getModelStats.mockReset().mockResolvedValue({ models: [] })
-    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], groups: [] })
     listErrorLogs.mockReset().mockResolvedValue({ items: [], total: 0 })
   })
   afterEach(() => {
@@ -1188,12 +1145,12 @@ describe('admin UsageView rolling 24 hour requests', () => {
   const expectRequests = (instant: Date) => {
     const end = new Date(Math.floor(instant.getTime() / 30_000) * 30_000)
     const range = { start_date: new Date(end.getTime() - 86_400_000).toISOString(), end_date: end.toISOString() }
-    for (const request of [list, getStats, getModelStats, getSnapshotV2]) {
+    for (const request of [list, reports.create]) {
       expect(request.mock.lastCall?.[0]).toMatchObject(range)
       const params = request.mock.lastCall![0]
       expect(Date.parse(params.end_date) - Date.parse(params.start_date)).toBe(86_400_000)
     }
-    expect(getSnapshotV2.mock.lastCall?.[0].granularity).toBe('hour')
+    expect(reports.create.mock.lastCall?.[0].granularity).toBe('hour')
     return range
   }
 
@@ -1246,7 +1203,7 @@ describe('admin UsageView rolling 24 hour requests', () => {
     vi.advanceTimersByTime(120)
     await flushPromises()
     const today = getTodayRangeDates(now)
-    for (const request of [list, getStats, getModelStats, getSnapshotV2]) {
+    for (const request of [list, reports.create]) {
       expect(request.mock.lastCall?.[0]).toMatchObject({ start_date: today.start, end_date: today.end })
     }
     expect(wrapper.findComponent(DateRangePicker).get('.date-picker-trigger').text()).toContain('dates.today')
@@ -1255,6 +1212,30 @@ describe('admin UsageView rolling 24 hour requests', () => {
       average_user_upload_ms: 2000, average_processing_ms: 6000,
     })
     expect(wrapper.findComponent(UsageStatsCards).props('showRequestPhases')).toBe(true)
+  })
+
+  it('keeps the same 90-day report and detail cutoff when refreshed before and after the job ID arrives', async () => {
+    const range = { start_date: '2026-07-01', end_date: '2026-09-28' }
+    Object.assign(routeQuery, range)
+    const ready = readyUsageReport(range)
+    const id = 'ninety-days'
+    let finish!: (value: unknown) => void
+    reports.create.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    reports.get.mockResolvedValueOnce({ ...ready, id })
+    wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    const cutoff = reports.create.mock.calls[0][0].as_of
+    vi.setSystemTime(now.getTime() + 120_000)
+    wrapper.vm.refreshData()
+    finish({ id, status: 'pending', completed: 0, total: 2, start: ready.start, end: ready.end })
+    await flushPromises()
+    wrapper.vm.refreshData()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect({
+      creates: reports.create.mock.calls.length,
+      pollIDs: reports.get.mock.calls.map(([jobID]) => jobID),
+      detailCutoffs: list.mock.calls.map(([params]) => params.as_of),
+    }).toEqual({ creates: 1, pollIDs: [id], detailCutoffs: [cutoff, cutoff, cutoff] })
   })
 
   it('refreshes the rolling window once and keeps pagination/export on that applied snapshot', async () => {
@@ -1297,7 +1278,7 @@ describe('admin UsageView rolling 24 hour requests', () => {
     ;(wrapper.vm as any).resetFilters()
     await flushPromises()
     const today = getTodayRangeDates(resetAt)
-    for (const request of [list, getStats, getModelStats, getSnapshotV2]) {
+    for (const request of [list, reports.create]) {
       expect(request.mock.lastCall?.[0]).toMatchObject({ start_date: today.start, end_date: today.end })
     }
   })
@@ -1309,7 +1290,7 @@ describe('admin UsageView rolling 24 hour requests', () => {
     await flushPromises()
     ;(wrapper.vm as any).refreshData()
     await flushPromises()
-    for (const request of [list, getStats, getModelStats, getSnapshotV2]) {
+    for (const request of [list, reports.create]) {
       expect(request.mock.lastCall?.[0]).toMatchObject({ start_date: '2026-09-30', end_date: '2026-10-01' })
     }
     expect(wrapper.findComponent(DateRangePicker).get('.date-picker-trigger').text()).not.toContain('dates.last24Hours')

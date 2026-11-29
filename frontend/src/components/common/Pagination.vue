@@ -12,7 +12,7 @@
         {{ t('pagination.previous') }}
       </button>
       <span class="text-sm text-gray-700 dark:text-gray-300">
-        {{ t('pagination.pageOf', { page, total: totalPages }) }}
+        {{ t('pagination.pageOf', { page, total: totalIsLowerBound ? totalPages + '+' : totalPages }) }}
       </span>
       <button
         @click="goToPage(page + 1)"
@@ -32,7 +32,7 @@
           {{ t('pagination.to') }}
           <span class="font-medium">{{ toItem }}</span>
           {{ t('pagination.of') }}
-          <span class="font-medium">{{ total }}</span>
+          <span class="font-medium">{{ total }}{{ totalIsLowerBound ? '+' : '' }}</span>
           {{ t('pagination.results') }}
         </p>
 
@@ -129,6 +129,7 @@ const { t } = useI18n()
 
 interface Props {
   total: number
+  totalIsLowerBound?: boolean
   page: number
   pageSize: number
   pageSizeOptions?: number[]

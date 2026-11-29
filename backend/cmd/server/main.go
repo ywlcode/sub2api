@@ -64,7 +64,23 @@ func main() {
 	showVersion := flag.Bool("version", false, "Show version information")
 	migrateMihomo := flag.String("migrate-mihomo", "", "Stage legacy Mihomo into the specified Sub2API data directory (root deployment only)")
 	checkMihomo := flag.String("check-managed-mihomo", "", "Check managed Mihomo in the specified data directory")
+	reportDays := flag.Int("usage-report-backfill-days", 0, "Initialize completed hours of retained usage reporting history without starting the server (1–366 days)")
+	reportPause := flag.Duration("usage-report-backfill-pause", 400*time.Millisecond, "Pause between each historical report hour")
 	flag.Parse()
+	reportRequested := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "usage-report-backfill-days" || f.Name == "usage-report-backfill-pause" {
+			reportRequested = true
+		}
+	})
+	if reportRequested {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := initializeUsageReports(ctx, *reportDays, *reportPause); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *checkMihomo != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

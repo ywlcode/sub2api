@@ -67,15 +67,18 @@ describe('UserTokenRanking', () => {
     expect(wrapper.emitted('select-user')![0]).toEqual([1, 'u1@test.com'])
   })
 
-  it('reloads when shared filters change', async () => {
+  it('loads once per refresh even when the cutoff and shared filters also change', async () => {
     const wrapper = mountRanking()
     await flushPromises()
     expect(getUserBreakdown).toHaveBeenCalledTimes(1)
 
-    await wrapper.setProps({ filters: { user_id: 9 } })
+    const asOf = '2026-07-08T12:01:05Z'
+    await wrapper.setProps({ filters: { user_id: 9, as_of: asOf }, refreshToken: 1 })
     await flushPromises()
 
     expect(getUserBreakdown).toHaveBeenCalledTimes(2)
-    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ user_id: 9 }))
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ user_id: 9, as_of: asOf }))
+    await wrapper.setProps({ refreshToken: 2 })
+    expect(getUserBreakdown).toHaveBeenCalledTimes(3)
   })
 })

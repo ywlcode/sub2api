@@ -16,8 +16,9 @@ import (
 
 type dashboardAggregationRepository struct {
 	configuredTimezone
-	sql   sqlExecutor
-	clock func() time.Time
+	sql         sqlExecutor
+	clock       func() time.Time
+	reportFacts bool
 }
 
 const usageLogsCleanupBatchSize = 10000
@@ -35,7 +36,9 @@ func NewDashboardAggregationRepository(sqlDB *sql.DB) service.DashboardAggregati
 		log.Printf("[DashboardAggregation] 检测到非 PostgreSQL 驱动，已自动禁用预聚合")
 		return nil
 	}
-	return newDashboardAggregationRepositoryWithSQL(sqlDB)
+	r := newDashboardAggregationRepositoryWithSQL(sqlDB)
+	r.reportFacts = true
+	return r
 }
 
 func newDashboardAggregationRepositoryWithSQL(sqlq sqlExecutor) *dashboardAggregationRepository {
@@ -217,6 +220,11 @@ func (r *dashboardAggregationRepository) UpdateAggregationWatermark(ctx context.
 }
 
 func (r *dashboardAggregationRepository) CleanupAggregates(ctx context.Context, hourlyCutoff, dailyCutoff time.Time) error {
+	if r.reportFacts {
+		if err := expireUsageReportFacts(ctx, r.sql, hourlyCutoff); err != nil {
+			return err
+		}
+	}
 	for _, target := range []struct {
 		table, column string
 		cutoff        time.Time
@@ -239,6 +247,11 @@ func (r *dashboardAggregationRepository) CleanupUsageLogs(ctx context.Context, c
 	cutoff = r.groupUsageTodayStart(cutoff)
 	if err := expireGroupUsageRollupsBefore(ctx, r.sql, cutoff); err != nil {
 		return err
+	}
+	if r.reportFacts {
+		if err := expireUsageReportFacts(ctx, r.sql, cutoff); err != nil {
+			return err
+		}
 	}
 	isPartitioned, err := r.isUsageLogsPartitioned(ctx)
 	if err != nil {
@@ -599,15 +612,45 @@ func (r *dashboardAggregationRepository) dropUsageLogsPartition(ctx context.Cont
 		`, nil, &expiredBefore); err != nil {
 			return fmt.Errorf("读取分组用量汇总保留下界: %w", err)
 		}
-		var earliestRetained sql.NullTime
-		if err := scanSingleRow(ctx, q,
+		var earliestRetained, latestRetained sql.NullTime
+		var before string
+		if r.reportFacts {
+			// Acquire the same lock as the imminent DROP before sampling bounds.
+			// Parent first, like ordinary writes; honor our short lock_timeout.
+			if _, err := q.ExecContext(ctx, "LOCK TABLE ONLY usage_logs, ONLY "+pq.QuoteIdentifier(name)+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+				return err
+			}
+			if err := captureManagedReportTree(ctx, q, &before); err != nil {
+				return err
+			}
+			if err := scanSingleRow(ctx, q, fmt.Sprintf("SELECT MIN(created_at), MAX(created_at) FROM %s WHERE created_at >= $1", pq.QuoteIdentifier(name)), []any{expiredBefore.UTC()}, &earliestRetained, &latestRetained); err != nil {
+				return err
+			}
+		} else if err := scanSingleRow(ctx, q,
 			fmt.Sprintf("SELECT MIN(created_at) FROM %s WHERE created_at >= $1", pq.QuoteIdentifier(name)),
 			[]any{expiredBefore.UTC()}, &earliestRetained,
 		); err != nil {
 			return err
 		}
+		// Dropping a whole partition does not fire a DELETE trigger. Fence its
+		// published facts in the same transaction as the DDL.
+		if r.reportFacts && earliestRetained.Valid && latestRetained.Valid {
+			// Historical partitions may use a local midnight or a changed zone.
+			// Do not infer their UTC data bounds from their names.
+			if _, err := q.ExecContext(ctx, "SELECT usage_report_invalidate_job_range($1,$2)", earliestRetained.Time, latestRetained.Time.Add(time.Microsecond)); err != nil {
+				return err
+			}
+			if _, err := q.ExecContext(ctx, `UPDATE usage_report_hours SET ready=false, build_token=NULL, build_started_at=NULL WHERE bucket_start >= $1 AND bucket_start <= $2 AND (ready OR build_token IS NOT NULL)`, earliestRetained.Time.UTC().Truncate(time.Hour), latestRetained.Time.UTC().Truncate(time.Hour)); err != nil {
+				return err
+			}
+		}
 		if _, err := q.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", pq.QuoteIdentifier(name))); err != nil {
 			return err
+		}
+		if r.reportFacts {
+			if err := publishManagedReportTree(ctx, q, before); err != nil {
+				return err
+			}
 		}
 		if earliestRetained.Valid {
 			return invalidateGroupUsageRollupsAt(ctx, q, earliestRetained.Time, r.timezoneLocation().String())
@@ -634,6 +677,22 @@ func (r *dashboardAggregationRepository) dropUsageLogsPartition(ctx context.Cont
 	return tx.Commit()
 }
 
+// Managed creation is empty and managed DROP explicitly invalidates the affected
+// time range. Preserve other facts only if this transaction started from the
+// trusted tree. An external change must never become trusted by a later DDL.
+func captureManagedReportTree(ctx context.Context, q sqlExecutor, before *string) error {
+	if _, err := q.ExecContext(ctx, "LOCK TABLE usage_logs IN SHARE UPDATE EXCLUSIVE MODE"); err != nil {
+		return err
+	}
+	return scanSingleRow(ctx, q, "SELECT usage_report_partition_fingerprint()", nil, before)
+}
+
+func publishManagedReportTree(ctx context.Context, q sqlExecutor, before string) error {
+	_, err := q.ExecContext(ctx, `UPDATE usage_report_policy SET source_fingerprint=usage_report_partition_fingerprint()
+		WHERE id AND source_fingerprint=$1 AND source_fingerprint<>usage_report_partition_fingerprint()`, before)
+	return err
+}
+
 func (r *dashboardAggregationRepository) createUsageLogsPartition(ctx context.Context, month time.Time) error {
 	monthStart := truncateToMonthUTC(month)
 	nextMonth := monthStart.AddDate(0, 1, 0)
@@ -644,8 +703,40 @@ func (r *dashboardAggregationRepository) createUsageLogsPartition(ctx context.Co
 		pq.QuoteLiteral(monthStart.Format("2006-01-02")),
 		pq.QuoteLiteral(nextMonth.Format("2006-01-02")),
 	)
-	_, err := r.sql.ExecContext(ctx, query)
-	return err
+	db, ok := r.sql.(*sql.DB)
+	if !r.reportFacts || !ok {
+		_, err := r.sql.ExecContext(ctx, query)
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", usageLogsPartitionDropLockTimeout.Milliseconds())); err != nil {
+		return err
+	}
+	var exists bool
+	if err = tx.QueryRowContext(ctx, "SELECT to_regclass($1) IS NOT NULL", name).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		var before string
+		if err = captureManagedReportTree(ctx, tx, &before); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, query); err != nil {
+			return err
+		}
+		if err = publishManagedReportTree(ctx, tx, before); err != nil {
+			return err
+		}
+	}
+	// Direct writes to a newly attached child must be observed immediately.
+	if _, err = tx.ExecContext(ctx, "SELECT usage_report_watch_table($1::regclass)", name); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func truncateToMonthUTC(t time.Time) time.Time {

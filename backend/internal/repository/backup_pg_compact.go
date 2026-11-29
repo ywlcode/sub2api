@@ -23,6 +23,10 @@ var compactBackupHistoryTables = []string{
 	"request_connection_traces", "request_timing_details",
 	"request_capture_records", "request_capture_tasks",
 	"user_traffic_events",
+	// Rebuild report facts from the retained source; never restore a ready
+	// marker without its facts. Keep the persistent retention floor.
+	"usage_report_hours", "usage_report_facts",
+	"admin_usage_report_jobs", "admin_usage_report_job_shards",
 	"usage_request_phase_hourly_global", "usage_request_phase_hourly_dirty",
 	"usage_billing_quotes",
 }

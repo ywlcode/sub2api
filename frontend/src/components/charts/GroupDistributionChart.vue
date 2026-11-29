@@ -33,6 +33,7 @@
     <div v-if="loading" class="flex h-48 items-center justify-center">
       <LoadingSpinner />
     </div>
+    <p v-else-if="failed" role="status" class="py-8 text-center text-sm text-gray-500">{{ t('usage.statsUnavailable') }}</p>
     <div v-else-if="displayGroupStats.length > 0 && chartData" class="flex flex-col items-center gap-4 sm:flex-row sm:gap-6">
       <div class="h-48 w-48 shrink-0">
         <Doughnut :data="chartData" :options="doughnutOptions" />
@@ -89,6 +90,7 @@
                   <UserBreakdownSubTable
                     :items="breakdownItems"
                     :loading="breakdownLoading"
+                    :failed="breakdownFailed"
                     :show-account-cost="showAccountCost"
                   />
                 </td>
@@ -125,6 +127,7 @@ type DistributionMetric = 'tokens' | 'actual_cost'
 
 const props = withDefaults(defineProps<{
   groupStats: GroupStat[]
+  failed?: boolean
   loading?: boolean
   metric?: DistributionMetric
   showMetricToggle?: boolean
@@ -148,6 +151,7 @@ const emit = defineEmits<{
 const expandedKey = ref<string | null>(null)
 const breakdownItems = ref<UserBreakdownItem[]>([])
 const breakdownLoading = ref(false)
+const breakdownFailed = ref(false)
 let breakdownRequest = 0
 const clearBreakdown = () => {
   breakdownRequest++
@@ -170,6 +174,7 @@ const toggleBreakdown = async (type: string, id: number | string) => {
   if (!props.enableBreakdown) return
   const request = ++breakdownRequest
   expandedKey.value = key
+  breakdownFailed.value = false
   breakdownLoading.value = true
   breakdownItems.value = []
   try {
@@ -181,7 +186,7 @@ const toggleBreakdown = async (type: string, id: number | string) => {
     })
     if (request === breakdownRequest) breakdownItems.value = res.users || []
   } catch {
-    if (request === breakdownRequest) breakdownItems.value = []
+    if (request === breakdownRequest) breakdownFailed.value = true
   } finally {
     if (request === breakdownRequest) breakdownLoading.value = false
   }
@@ -266,6 +271,7 @@ const toFiniteNumber = (value: unknown): number => {
 }
 
 const formatCost = (value: number | null | undefined): string => {
+  if (value == null || !Number.isFinite(value)) return '—'
   const safeValue = toFiniteNumber(value)
   if (safeValue >= 1000) {
     return (safeValue / 1000).toFixed(2) + 'K'

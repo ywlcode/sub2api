@@ -41,6 +41,9 @@
               <LoadingSpinner />
             </td>
           </tr>
+          <tr v-else-if="failed">
+            <td :colspan="sortableColumns.length + 2" role="status" class="py-12 text-center text-sm text-gray-500">{{ t('usage.statsUnavailable') }}</td>
+          </tr>
           <tr v-else-if="items.length === 0">
             <td :colspan="sortableColumns.length + 2" class="py-12 text-center text-sm text-gray-400">
               {{ t('admin.dashboard.noDataAvailable') }}
@@ -93,6 +96,7 @@ const props = defineProps<{
   endDate: string
   filters: Record<string, unknown>
   model?: string
+  refreshToken?: number
 }>()
 
 defineEmits<{ (e: 'select-user', userId: number, email: string): void }>()
@@ -125,6 +129,7 @@ const RANK_BADGE_CLASSES = [
 
 const items = ref<UserBreakdownItem[]>([])
 const loading = ref(false)
+const failed = ref(false)
 const sortBy = ref<SortKey>('total_tokens')
 const limit = ref(50)
 let reqSeq = 0
@@ -140,6 +145,7 @@ const setSort = (key: SortKey) => {
 
 const load = async () => {
   const seq = ++reqSeq
+  failed.value = false
   loading.value = true
   try {
     const params: UserBreakdownParams = {
@@ -155,6 +161,7 @@ const load = async () => {
     items.value = res.users || []
   } catch {
     if (seq !== reqSeq) return
+    failed.value = true
     items.value = []
   } finally {
     if (seq === reqSeq) loading.value = false
@@ -163,7 +170,7 @@ const load = async () => {
 
 // Reload when the shared filters / date range / model change.
 watch(
-  () => [props.startDate, props.endDate, props.model, JSON.stringify(props.filters)],
+  [() => props.startDate, () => props.endDate, () => props.model, () => JSON.stringify(props.filters), () => props.refreshToken],
   () => load(),
   { immediate: true }
 )

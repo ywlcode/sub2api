@@ -110,6 +110,12 @@ func TestCompactBackupPostgresRestore(t *testing.T) {
 	// Pause after the snapshot is exported but before pg_dump imports it. A live
 	// debit now changes balances, claims and events together, but must not leak
 	// into either half of the earlier backup snapshot.
+	_, err = source.ExecContext(ctx, `UPDATE usage_report_policy SET discard_before='2001-01-01' WHERE id;
+		INSERT INTO usage_report_hours(bucket_start,ready) VALUES ('2002-01-01',true);
+		INSERT INTO usage_report_facts(bucket_start,detailed,paid,image_count,requests,input_tokens,output_tokens,
+		cache_creation_tokens,cache_read_tokens,total_cost,actual_cost,duration_count)
+		VALUES ('2002-01-01',false,false,0,1,3,0,0,0,0,0,0)`)
+	require.NoError(t, err)
 	baseCommand := dumper.commandContext
 	ready, proceed := make(chan struct{}), make(chan struct{})
 	dumper.commandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
@@ -177,7 +183,8 @@ func TestCompactBackupPostgresRestore(t *testing.T) {
 	var observed time.Time
 	require.NoError(t, target.QueryRowContext(ctx, "SELECT observed_at FROM usage_billing_events WHERE state='pending'").Scan(&observed))
 	require.WithinDuration(t, usages["pending"].CreatedAt, observed, time.Microsecond)
-	for _, table := range []string{"usage_billing_quotes", "request_timing_details", "compact_diagnostic_child", "request_capture_tasks", "request_capture_records"} {
+	require.EqualValues(t, 1, count(target, "SELECT count(*) FROM usage_report_policy WHERE discard_before=TIMESTAMPTZ '2001-01-01'"))
+	for _, table := range []string{"usage_report_hours", "usage_report_facts", "admin_usage_report_jobs", "admin_usage_report_job_shards", "usage_billing_quotes", "request_timing_details", "compact_diagnostic_child", "request_capture_tasks", "request_capture_records"} {
 		require.Zero(t, count(target, "SELECT count(*) FROM "+pq.QuoteIdentifier(table)), table)
 	}
 	for _, table := range []string{"site_identity", "site_outbox", "site_receipts", "user_traffic_hourly"} {

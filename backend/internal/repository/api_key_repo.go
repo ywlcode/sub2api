@@ -418,7 +418,8 @@ func (r *apiKeyRepository) ListByUserID(ctx context.Context, userID int64, param
 		Offset(params.Offset()).
 		Limit(params.Limit())
 	orders := apiKeyListOrder(params)
-	if strings.EqualFold(strings.TrimSpace(params.SortBy), "usage") {
+	orderedByUsage := strings.EqualFold(strings.TrimSpace(params.SortBy), "usage")
+	if orderedByUsage {
 		orders = apiKeyUsageOrder(filters.UsageStartTime, filters.UsageEndTime, params.NormalizedSortOrder(pagination.SortOrderDesc))
 	}
 	for _, order := range orders {
@@ -432,7 +433,19 @@ func (r *apiKeyRepository) ListByUserID(ctx context.Context, userID int64, param
 
 	outKeys := make([]service.APIKey, 0, len(keys))
 	for i := range keys {
-		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
+		key := apiKeyEntityToService(keys[i])
+		if orderedByUsage {
+			value, err := keys[i].Value(apiKeyUsageAmountColumn)
+			if err != nil {
+				return nil, nil, err
+			}
+			var amount sql.NullFloat64
+			if err := amount.Scan(value); err != nil || !amount.Valid {
+				return nil, nil, fmt.Errorf("invalid usage sort amount for key %d: %v", key.ID, err)
+			}
+			key.UsageActualCost = &amount.Float64
+		}
+		outKeys = append(outKeys, *key)
 	}
 	if err := r.attachGroupIDs(ctx, outKeys); err != nil {
 		return nil, nil, err
@@ -611,6 +624,8 @@ func (r *apiKeyRepository) ListByGroupID(ctx context.Context, groupID int64, par
 	return outKeys, paginationResultFromTotal(int64(total), params), nil
 }
 
+const apiKeyUsageAmountColumn = "usage_actual_cost"
+
 // apiKeyUsageOrder sums actual cost for each owned, filtered key before LIMIT/OFFSET.
 // The per-key date lookup uses the existing (api_key_id, created_at) covering index.
 func apiKeyUsageOrder(start, end time.Time, sortOrder string) []func(*entsql.Selector) {
@@ -630,19 +645,14 @@ func apiKeyUsageOrder(start, end time.Time, sortOrder string) []func(*entsql.Sel
 				entsql.GTE(usage.C(usagelog.FieldCreatedAt), start),
 				entsql.LT(usage.C(usagelog.FieldCreatedAt), end),
 			))
-		s.OrderExpr(entsql.ExprFunc(func(b *entsql.Builder) {
+		s.AppendSelectExprAs(entsql.ExprFunc(func(b *entsql.Builder) {
 			b.WriteString("COALESCE((").Join(total).WriteString("), 0)")
-			if sortOrder == pagination.SortOrderAsc {
-				b.WriteString(" ASC")
-			} else {
-				b.WriteString(" DESC")
-			}
-		}))
+		}), apiKeyUsageAmountColumn)
 		// Stable ties prevent zero-usage keys from moving unpredictably across pages.
 		if sortOrder == pagination.SortOrderAsc {
-			s.OrderBy(entsql.Asc(s.C(apikey.FieldID)))
+			s.OrderBy(entsql.Asc(apiKeyUsageAmountColumn), entsql.Asc(s.C(apikey.FieldID)))
 		} else {
-			s.OrderBy(entsql.Desc(s.C(apikey.FieldID)))
+			s.OrderBy(entsql.Desc(apiKeyUsageAmountColumn), entsql.Desc(s.C(apikey.FieldID)))
 		}
 	}}
 }

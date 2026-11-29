@@ -71,6 +71,7 @@
     <div v-if="loading" class="flex h-48 items-center justify-center">
       <LoadingSpinner />
     </div>
+    <p v-else-if="failed" role="status" class="py-8 text-center text-sm text-gray-500">{{ t('usage.statsUnavailable') }}</p>
     <div v-else-if="displayEndpointStats.length > 0 && chartData" class="flex flex-col items-center gap-4 sm:flex-row sm:gap-6">
       <div class="h-48 w-48 shrink-0">
         <Doughnut :data="chartData" :options="doughnutOptions" />
@@ -111,7 +112,7 @@
                   ${{ formatCost(item.actual_cost) }}
                 </td>
                 <td v-if="showAccountCost" class="py-1.5 text-right text-orange-500 dark:text-orange-400">
-                  ${{ formatCost(item.account_cost ?? 0) }}
+                  ${{ formatCost(item.account_cost) }}
                 </td>
                 <td class="py-1.5 text-right text-gray-400 dark:text-gray-500">
                   ${{ formatCost(item.cost) }}
@@ -122,6 +123,7 @@
                   <UserBreakdownSubTable
                     :items="breakdownItems"
                     :loading="breakdownLoading"
+                    :failed="breakdownFailed"
                     :show-account-cost="showAccountCost"
                   />
                 </td>
@@ -159,6 +161,7 @@ const props = withDefaults(
     endpointStats: EndpointStat[]
     upstreamEndpointStats?: EndpointStat[]
     endpointPathStats?: EndpointStat[]
+    failed?: boolean
     loading?: boolean
     title?: string
     metric?: DistributionMetric
@@ -193,6 +196,7 @@ const emit = defineEmits<{
 const expandedKey = ref<string | null>(null)
 const breakdownItems = ref<UserBreakdownItem[]>([])
 const breakdownLoading = ref(false)
+const breakdownFailed = ref(false)
 let breakdownRequest = 0
 const clearBreakdown = () => {
   breakdownRequest++
@@ -212,6 +216,7 @@ const toggleBreakdown = async (endpoint: string) => {
   if (!props.enableBreakdown) return
   const request = ++breakdownRequest
   expandedKey.value = endpoint
+  breakdownFailed.value = false
   breakdownLoading.value = true
   breakdownItems.value = []
   try {
@@ -224,7 +229,7 @@ const toggleBreakdown = async (endpoint: string) => {
     })
     if (request === breakdownRequest) breakdownItems.value = res.users || []
   } catch {
-    if (request === breakdownRequest) breakdownItems.value = []
+    if (request === breakdownRequest) breakdownFailed.value = true
   } finally {
     if (request === breakdownRequest) breakdownLoading.value = false
   }
@@ -312,7 +317,8 @@ const formatNumber = (value: number): string => {
   return value.toLocaleString()
 }
 
-const formatCost = (value: number): string => {
+const formatCost = (value: number | undefined): string => {
+  if (value == null || !Number.isFinite(value)) return '—'
   if (value >= 1000) {
     return (value / 1000).toFixed(2) + 'K'
   } else if (value >= 1) {

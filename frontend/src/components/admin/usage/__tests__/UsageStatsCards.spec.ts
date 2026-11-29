@@ -58,6 +58,16 @@ describe('UsageStatsCards', () => {
     wrapper.unmount()
   })
 
+  it('distinguishes unknown amounts, zero and failed results', async () => {
+    const wrapper = mount(UsageStatsCards, { props: { stats: null }, global: { stubs: { Icon: true } } })
+    expect(wrapper.findAll('.card')[2].get('.text-xl').text()).toBe('—')
+    await wrapper.setProps({ stats: { ...stats, total_actual_cost: 0 } })
+    expect(wrapper.findAll('.card')[2].get('.text-xl').text()).toBe('$0.0000')
+    await wrapper.setProps({ failed: true })
+    expect(wrapper.get('[role=status]').text()).toBe('usage.statsUnavailable')
+    expect(wrapper.text()).not.toContain('$0.0000')
+  })
+
   it('shows cache token breakdown values', () => {
     const wrapper = mount(UsageStatsCards, {
       props: {

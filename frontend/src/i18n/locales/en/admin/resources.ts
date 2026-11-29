@@ -527,6 +527,21 @@ export default {
 
     // Usage Records
     usage: {
+      report: {
+        retentionNotice: 'Some usage records before {date} may no longer be available. The report includes all available data for the selected period.',
+        loading: 'Loading usage report…',
+        pending: 'Usage report queued',
+        running: 'Calculating usage report…',
+        failed: 'Usage report failed',
+        interrupted: 'Could not load the usage report',
+        expired: 'This usage report has expired.',
+        paused: 'Report updates paused',
+        invalid: 'The server returned an incomplete report.',
+        progress: '{completed} of {total} parts completed',
+        pause: 'Pause updates',
+        resume: 'Resume report',
+        recreate: 'Create new report',
+      },
       platform: 'Platform',
       allPlatforms: 'All platforms',
       unknownPlatform: 'Unknown (legacy)',

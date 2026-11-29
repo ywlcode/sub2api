@@ -1,9 +1,13 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
+      <AdminUsageReportRetentionNotice
+        v-if="activeTab !== 'traffic' && report?.retainedFrom.value"
+        :retained-from="report.retainedFrom.value"
+      />
       <UsageStatsCards
-        v-if="activeTab !== 'traffic'"
-        :stats="usageStats"
+        v-if="activeTab !== 'traffic' && (!report || report.ready.value)"
+        :stats="usageStats" :loading="endpointStatsLoading" :failed="statsFailed"
         show-rate
         show-request-phases
         :rate-window="usageStatsWindow"
@@ -25,56 +29,61 @@
             <div class="ml-auto flex items-center gap-2">
               <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.granularity') }}:</span>
               <div class="w-28">
-                <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
+                <Select v-model="granularity" :options="granularityOptions" @change="onGranularityChange" />
               </div>
             </div>
           </div>
         </div>
-        <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <AdminUsageReportStatus
+          v-if="report && !report.ready.value"
+          :state="report.state.value" :completed="report.completed.value" :total="report.total.value"
+          :error="report.error.value" @pause="report.pause" @resume="report.resume"
+        />
+        <div v-else class="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <ModelDistributionChart
             v-model:source="modelDistributionSource"
             v-model:metric="modelDistributionMetric"
             :model-stats="requestedModelStats"
             :upstream-model-stats="upstreamModelStats"
             :mapping-model-stats="mappingModelStats"
-            :loading="modelStatsLoading"
+            :loading="modelStatsLoading" :failed="modelStatsFailed"
             :show-source-toggle="true"
             :show-metric-toggle="true"
-            :start-date="startDate"
-            :end-date="endDate"
+            :start-date="appliedQuery.start_date"
+            :end-date="appliedQuery.end_date"
             :filters="breakdownFilters"
             :enable-breakdown="!props.observerMode && !filters.platform"
           />
           <GroupDistributionChart
             v-model:metric="groupDistributionMetric"
             :group-stats="groupStats"
-            :loading="chartsLoading"
+            :loading="chartsLoading" :failed="chartsFailed"
             :show-metric-toggle="true"
-            :start-date="startDate"
-            :end-date="endDate"
+            :start-date="appliedQuery.start_date"
+            :end-date="appliedQuery.end_date"
             :filters="breakdownFilters"
             :enable-breakdown="!props.observerMode && !filters.platform"
           />
         </div>
-        <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div v-if="!report || report.ready.value" class="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <EndpointDistributionChart
             v-model:source="endpointDistributionSource"
             v-model:metric="endpointDistributionMetric"
             :endpoint-stats="inboundEndpointStats"
             :upstream-endpoint-stats="upstreamEndpointStats"
             :endpoint-path-stats="endpointPathStats"
-            :loading="endpointStatsLoading"
+            :loading="endpointStatsLoading" :failed="statsFailed"
             :show-source-toggle="true"
             :show-metric-toggle="true"
             :title="t('usage.endpointDistribution')"
-            :start-date="startDate"
-            :end-date="endDate"
+            :start-date="appliedQuery.start_date"
+            :end-date="appliedQuery.end_date"
             :filters="breakdownFilters"
             :enable-breakdown="!props.observerMode && !filters.platform"
           />
           <TokenUsageTrend
             :trend-data="trendData"
-            :loading="chartsLoading"
+            :loading="chartsLoading" :failed="chartsFailed"
             show-rate
             :rate-context="trendRateContext"
             :notice-user-id="props.observerMode ? undefined : authStore.user?.id"
@@ -156,7 +165,7 @@
             @userClick="handleUserClick"
             @ipGeoBatchFailed="handleIpGeoBatchFailed"
           />
-          <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
+          <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :total-is-lower-bound="totalIsLowerBound" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
         </div>
         <div v-show="activeTab === 'errors'" class="overflow-hidden rounded-b-2xl">
           <OpsErrorLogTable
@@ -183,8 +192,8 @@
           v-if="!props.observerMode && activeTab === 'latency'"
           flat
           hide-title
-          :start-date="filters.start_date || startDate"
-          :end-date="filters.end_date || endDate"
+          :start-date="appliedQuery.start_date"
+          :end-date="appliedEndTime"
           :model="filters.model"
           :user-id="filters.user_id"
           :api-key-id="filters.api_key_id"
@@ -195,11 +204,11 @@
         <!-- 懒挂载：首次切到该 tab 才请求排行数据，之后随筛选自动刷新 -->
         <div v-if="!props.observerMode && rankingMounted" v-show="activeTab === 'ranking'" class="overflow-hidden rounded-b-2xl">
           <UserTokenRanking
-            ref="rankingRef"
-            :start-date="startDate"
-            :end-date="endDate"
+            :refresh-token="connectionRefreshKey"
+            :start-date="appliedQuery.start_date"
+            :end-date="appliedQuery.end_date"
             :filters="breakdownFilters"
-            :model="filters.model"
+            :model="appliedQuery.model"
             @select-user="handleRankingSelectUser"
           />
         </div>
@@ -207,7 +216,7 @@
       <OpsErrorDetailModal v-if="!props.observerMode" v-model:show="showErrorModal" :error-id="selectedErrorId" :error-type="'request'" />
     </div>
   </AppLayout>
-  <UsageExportProgress :show="exportProgress.show" :progress="exportProgress.progress" :current="exportProgress.current" :total="exportProgress.total" :estimated-time="exportProgress.estimatedTime" @cancel="cancelExport" />
+  <UsageExportProgress :show="exporting" :progress="exportProgress.progress" :current="exportProgress.current" :total="exportProgress.total" estimated-time="" @cancel="cancelExport" />
   <UsageCleanupDialog
     v-if="!props.observerMode && cleanupUsesCalendarDates"
     :show="cleanupDialogVisible"
@@ -228,7 +237,7 @@
 
 <script setup lang="ts">
 import { usageSessionText, usageRequestSourceText } from '@/utils/usageClientContext'
-import { getRollingRangeDates, getTodayRangeDates } from '@/utils/dateRange'
+import { alignedRangeNow, getRollingRangeDates, getTodayRangeDates } from '@/utils/dateRange'
 import { ref, reactive, computed, onMounted, onUnmounted, watch, provide } from 'vue'
 import { observerUsageAPI } from '@/api/observerUsage'
 import { observerUsageContext } from '@/components/admin/usage/observerUsageContext'
@@ -237,7 +246,11 @@ import { useAuthStore } from '@/stores/auth'
 import { saveAs } from 'file-saver'
 import { useRoute } from 'vue-router'
 import { useAppStore } from '@/stores/app'; import { adminAPI } from '@/api/admin'; import { adminUsageAPI } from '@/api/admin/usage'
-import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
+import { useUsagePagination } from '@/composables/useUsagePagination'
+import { readUsageExportPages, useUsageExportProgress } from '@/composables/useUsageExport'
+import { buildUsageReportQuery, readPendingReportCutoff, useAdminUsageReport } from '@/composables/useAdminUsageReport'
+import AdminUsageReportStatus from '@/components/admin/usage/AdminUsageReportStatus.vue'
+import AdminUsageReportRetentionNotice from '@/components/admin/usage/AdminUsageReportRetentionNotice.vue'
 import { formatReasoningEffort } from '@/utils/format'
 import { formatUsageCacheRate, showUsageCacheRate } from '@/utils/usageCacheRate'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
@@ -265,6 +278,7 @@ provide(observerUsageContext, props.observerMode)
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
+const report = props.observerMode ? null : useAdminUsageReport(() => authStore.user?.id)
 type DistributionMetric = 'tokens' | 'actual_cost'
 type EndpointSource = 'inbound' | 'upstream' | 'path'
 type ModelDistributionSource = 'requested' | 'upstream' | 'mapping'
@@ -296,24 +310,17 @@ let abortController: AbortController | null = null; let exportAbortController: A
 let chartReqSeq = 0
 let statsReqSeq = 0
 let modelStatsReqSeq = 0
-const exportProgress = reactive({ show: false, progress: 0, current: 0, total: 0, estimatedTime: '' })
+const exportProgress = useUsageExportProgress()
 const cleanupDialogVisible = ref(false)
 // Balance history modal state
 const showBalanceHistoryModal = ref(false)
 const balanceHistoryUser = ref<AdminUser | null>(null)
 
 const breakdownFilters = computed(() => {
-  const f: Record<string, any> = {}
-  if (filters.value.model) f.model = filters.value.model
-  if (filters.value.platform) f.platform = filters.value.platform
-  if (filters.value.user_id) f.user_id = filters.value.user_id
-  if (filters.value.api_key_id) f.api_key_id = filters.value.api_key_id
-  if (filters.value.account_id) f.account_id = filters.value.account_id
-  if (filters.value.group_id) f.group_id = filters.value.group_id
-  if (filters.value.request_type != null) f.request_type = filters.value.request_type
-  if (filters.value.native_compaction_v2 != null) f.native_compaction_v2 = filters.value.native_compaction_v2
-  if (filters.value.billing_type != null) f.billing_type = filters.value.billing_type
-  return f
+  const { model, platform, user_id, api_key_id, account_id, group_id, request_type, stream,
+    native_compaction_v2, billing_type, billing_mode, upstream_model_mismatch, request_id, as_of } = appliedQuery.value
+  return { model, platform, user_id, api_key_id, account_id, group_id, request_type, stream: request_type ? undefined : stream,
+    native_compaction_v2, billing_type, billing_mode, upstream_model_mismatch, request_id, as_of }
 })
 
 const modelNameOptions = computed(() =>
@@ -363,7 +370,10 @@ const cleanupUsesCalendarDates = computed(() =>
 )
 const datePreset = ref<string | null>('today')
 const filters = ref<AdminUsageQueryParams>({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, native_compaction_v2: null, billing_type: null, start_date: startDate.value, end_date: endDate.value })
-const pagination = reactive({ page: 1, page_size: getPersistedPageSize(), total: 0 })
+const { pagination, acceptPage, statsTotal, resetTotals, totalIsLowerBound, anchor } = useUsagePagination()
+const appliedQuery = ref<AdminUsageQueryParams & { start_date: string; end_date: string }>({
+  start_date: startDate.value, end_date: endDate.value,
+})
 const sortState = reactive({
   sort_by: 'created_at',
   sort_order: 'desc' as 'asc' | 'desc'
@@ -460,126 +470,101 @@ const refreshRollingRange = () => {
   filters.value = { ...filters.value, start_date: range.start, end_date: range.end }
 }
 
-const buildUsageListParams = (
-  page: number,
-  pageSize: number,
-  exactTotal: boolean
-): AdminUsageQueryParams => {
-  const requestType = filters.value.request_type
-  const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
-  return {
-    page,
-    page_size: pageSize,
-    exact_total: exactTotal,
-    ...filters.value,
-    stream: legacyStream === null ? undefined : legacyStream,
-    sort_by: sortState.sort_by,
-    sort_order: sortState.sort_order
+const buildUsageListParams = (page: number, pageSize: number): AdminUsageQueryParams => ({
+  ...appliedQuery.value,
+  page,
+  page_size: pageSize,
+  exact_total: false,
+  skip_total: true,
+  sort_by: sortState.sort_by,
+  sort_order: sortState.sort_order,
+})
+
+const loadLogs = async () => {
+  abortController?.abort()
+  const controller = new AbortController()
+  abortController = controller
+  loading.value = true
+  try {
+    const list = props.observerMode ? observerUsageAPI.list : adminAPI.usage.list
+    const params = anchor.request(buildUsageListParams(pagination.page, pagination.page_size))
+    const res = await list(params, { signal: controller.signal })
+    if (!controller.signal.aborted) {
+      usageLogs.value = res.items
+      anchor.remember(params, res.items)
+      acceptPage(res.total)
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      usageLogs.value = []
+      appStore.showError(t('usage.failedToLoad'))
+    }
+  } finally {
+    if (abortController === controller) loading.value = false
   }
 }
 
-const loadLogs = async () => {
-  abortController?.abort(); const c = new AbortController(); abortController = c; loading.value = true
-  try {
-    const res = await (props.observerMode ? observerUsageAPI.list : adminAPI.usage.list)(
-      buildUsageListParams(pagination.page, pagination.page_size, !props.observerMode && !!filters.value.platform),
-      { signal: c.signal }
-    )
-    if(!c.signal.aborted) { usageLogs.value = res.items; pagination.total = res.total }
-  } catch (error: any) { if(error?.name !== 'AbortError') console.error('Failed to load usage logs:', error) } finally { if(abortController === c) loading.value = false }
+const modelStatsFailed = ref(false)
+const chartsFailed = ref(false)
+const statsFailed = ref(false)
+
+const assignStats = (stats: AdminUsageStatsResponse, window: UsageRateWindow) => {
+  usageStats.value = stats
+  usageStatsWindow.value = window
+  statsTotal.value = stats.total_requests
+  inboundEndpointStats.value = stats.endpoints ?? []
+  upstreamEndpointStats.value = stats.upstream_endpoints ?? []
+  endpointPathStats.value = stats.endpoint_paths ?? []
 }
-const loadStats = async (force = false) => {
+
+if (report) {
+  watch(report.ready, ready => {
+    if (!ready) return
+    const { result, start, end, granularity } = ready
+    const window = { start, end, now: Date.parse(end) }
+    assignStats(result.stats, window)
+    requestedModelStats.value = result.models.requested
+    upstreamModelStats.value = result.models.upstream
+    mappingModelStats.value = result.models.mapping
+    groupStats.value = result.groups
+    trendData.value = result.trend
+    trendRateRequest.value = { window, granularity }
+  })
+}
+
+const loadStats = async () => {
   const seq = ++statsReqSeq
-  // Pin endpoint-specific defaults so the request and RPM/TPM share one range.
-  const rateWindow = resolveUsageStatsWindow(
-    { start: filters.value.start_date, end: filters.value.end_date, now: Date.now() },
-    props.observerMode ? 'observer' : 'admin'
-  )
+  const query = appliedQuery.value
+  const window = { start: query.start_date, end: query.end_date, now: Date.parse(query.as_of!) }
   endpointStatsLoading.value = true
+  statsFailed.value = false
   try {
-    const requestType = filters.value.request_type
-    const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
-    const s = await (props.observerMode ? observerUsageAPI.getStats : adminAPI.usage.getStats)({
-      ...filters.value,
-      start_date: rateWindow.start,
-      end_date: rateWindow.end,
-      stream: legacyStream === null ? undefined : legacyStream,
-      ...(force ? { nocache: 1 } : {}),
-    })
-    if (seq !== statsReqSeq) return
-    usageStats.value = s
-    usageStatsWindow.value = rateWindow
-    inboundEndpointStats.value = s.endpoints || []
-    upstreamEndpointStats.value = s.upstream_endpoints || []
-    endpointPathStats.value = s.endpoint_paths || []
+    const stats = await observerUsageAPI.getStats(query)
+    if (seq === statsReqSeq) assignStats(stats, window)
   } catch (error) {
     if (seq !== statsReqSeq) return
     console.error('Failed to load usage stats:', error)
-    inboundEndpointStats.value = []
-    upstreamEndpointStats.value = []
-    endpointPathStats.value = []
+    statsFailed.value = true
   } finally {
     if (seq === statsReqSeq) endpointStatsLoading.value = false
   }
 }
 
-// 失效模型统计缓存:仅标记需要重取,保留旧数据直到新数据到达(避免刷新时图表闪空)。
-const invalidateModelStatsCache = () => {
-  loadedModelSources.requested = false
-  loadedModelSources.upstream = false
-  loadedModelSources.mapping = false
-}
-
-const loadModelStats = async (source: ModelDistributionSource, force = false) => {
-  if (!force && loadedModelSources[source]) {
-    return
-  }
-
+const loadModelStats = async (source: ModelDistributionSource) => {
   const seq = ++modelStatsReqSeq
-  modelStatsLoading.value = true
+  modelStatsFailed.value = false
+  modelStatsLoading.value = !loadedModelSources[source]
+  if (loadedModelSources[source]) return
   try {
-    const requestType = filters.value.request_type
-    const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
-    const baseParams = {
-      start_date: filters.value.start_date || startDate.value,
-      end_date: filters.value.end_date || endDate.value,
-      user_id: filters.value.user_id,
-      model: filters.value.model,
-      api_key_id: filters.value.api_key_id,
-      account_id: filters.value.account_id,
-      group_id: filters.value.group_id,
-      platform: filters.value.platform,
-      request_type: requestType,
-      stream: legacyStream === null ? undefined : legacyStream,
-      native_compaction_v2: filters.value.native_compaction_v2,
-      billing_type: filters.value.billing_type,
-	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
-    }
-
-    const response = await (props.observerMode ? observerUsageAPI.getModelStats : adminAPI.dashboard.getModelStats)({ ...baseParams, model_source: source })
-
+    const { models } = await observerUsageAPI.getModelStats({ ...appliedQuery.value, model_source: source })
     if (seq !== modelStatsReqSeq) return
-
-    const models = response.models || []
-    if (source === 'requested') {
-      requestedModelStats.value = models
-    } else if (source === 'upstream') {
-      upstreamModelStats.value = models
-    } else {
-      mappingModelStats.value = models
-    }
+    const rows = { requested: requestedModelStats, upstream: upstreamModelStats, mapping: mappingModelStats }
+    rows[source].value = models ?? []
     loadedModelSources[source] = true
   } catch (error) {
     if (seq !== modelStatsReqSeq) return
     console.error('Failed to load model stats:', error)
-    if (source === 'requested') {
-      requestedModelStats.value = []
-    } else if (source === 'upstream') {
-      upstreamModelStats.value = []
-    } else {
-      mappingModelStats.value = []
-    }
-    loadedModelSources[source] = false
+    modelStatsFailed.value = true
   } finally {
     if (seq === modelStatsReqSeq) modelStatsLoading.value = false
   }
@@ -588,48 +573,82 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
 const loadChartData = async () => {
   const seq = ++chartReqSeq
   chartsLoading.value = true
+  chartsFailed.value = false
+  const query = appliedQuery.value
+  const step = granularity.value
   try {
-    const requestType = filters.value.request_type
-    const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
-    const trendStart = filters.value.start_date || startDate.value
-    const trendEnd = filters.value.end_date || endDate.value
-    // Pair the trend with the range, granularity and time it was requested for (tooltip RPM/TPM).
-    const rateRequest = { window: { start: trendStart, end: trendEnd, now: Date.now() }, granularity: granularity.value }
-    const snapshot = await (props.observerMode ? observerUsageAPI.getSnapshotV2 : adminAPI.dashboard.getSnapshotV2)({
-      start_date: trendStart,
-      end_date: trendEnd,
-      granularity: granularity.value,
-      user_id: filters.value.user_id,
-      model: filters.value.model,
-      api_key_id: filters.value.api_key_id,
-      account_id: filters.value.account_id,
-      group_id: filters.value.group_id,
-      platform: filters.value.platform,
-      request_type: requestType,
-      stream: legacyStream === null ? undefined : legacyStream,
-      native_compaction_v2: filters.value.native_compaction_v2,
-      billing_type: filters.value.billing_type,
-	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
-      include_stats: false,
-      include_trend: true,
-      include_model_stats: false,
-      include_group_stats: true,
-      include_users_trend: false
+    const snapshot = await observerUsageAPI.getSnapshotV2({
+      ...query, granularity: step, include_trend: true, include_model_stats: false, include_group_stats: true,
+      include_stats: false, include_users_trend: false,
     })
     if (seq !== chartReqSeq) return
-    trendData.value = snapshot.trend || []
-    trendRateRequest.value = rateRequest
-    groupStats.value = snapshot.groups || []
-  } catch (error) { console.error('Failed to load chart data:', error) } finally { if (seq === chartReqSeq) chartsLoading.value = false }
+    trendData.value = snapshot.trend ?? []
+    groupStats.value = snapshot.groups ?? []
+    trendRateRequest.value = {
+      window: { start: query.start_date, end: query.end_date, now: Date.parse(query.as_of!) },
+      granularity: step,
+    }
+  } catch (error) {
+    if (seq !== chartReqSeq) return
+    console.error('Failed to load chart data:', error)
+    chartsFailed.value = true
+  } finally {
+    if (seq === chartReqSeq) chartsLoading.value = false
+  }
+}
+
+const reportSelection = computed(() => JSON.stringify([
+  authStore.user?.id, buildUsageReportQuery({ ...filters.value, as_of: undefined }, granularity.value),
+]))
+let appliedReportSelection: string | undefined
+
+const loadUsage = (force = false) => {
+  if (force && report && reportSelection.value === appliedReportSelection &&
+      ['loading', 'pending', 'running'].includes(report.state.value)) {
+    // The existing POST or poll owns the cutoff, including before the first job ID arrives.
+    void loadLogs()
+    return
+  }
+  if (force) refreshRollingRange()
+  resetTotals()
+  const now = alignedRangeNow()
+  if (report) {
+    const { start, end } = resolveUsageStatsWindow({
+      start: filters.value.start_date, end: filters.value.end_date, now: now.getTime(),
+    }, 'admin')
+    const base = buildUsageReportQuery({ ...filters.value, start_date: start, end_date: end }, granularity.value)
+    const owner = authStore.user?.id
+    const restored = owner != null ? readPendingReportCutoff(owner, base) : undefined
+    const query = { ...base, as_of: restored ?? now.toISOString() }
+    appliedReportSelection = reportSelection.value
+    appliedQuery.value = query
+    if (force && !restored) void report.start(query, 'refresh')
+    else void report.start(query)
+  } else {
+    const { start, end } = resolveUsageStatsWindow({
+      start: filters.value.start_date, end: filters.value.end_date, now: now.getTime(),
+    }, 'observer')
+    const { request_type, stream } = filters.value
+    appliedQuery.value = {
+      ...filters.value, start_date: start, end_date: end, as_of: now.toISOString(),
+      stream: request_type ? requestTypeToLegacyStream(request_type) ?? undefined : stream,
+    }
+    loadedModelSources.requested = loadedModelSources.upstream = loadedModelSources.mapping = false
+    void loadStats()
+    void loadModelStats(modelDistributionSource.value)
+    void loadChartData()
+  }
+  void loadLogs()
+}
+
+const onGranularityChange = () => {
+  if (report) loadUsage()
+  else void loadChartData()
 }
 const applyFilters = () => {
   refreshRollingRange()
   pagination.page = 1
-  invalidateModelStatsCache()
-  loadLogs()
-  loadStats()
-  loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
+  loadUsage()
   errPage.value = 1
   if (activeTab.value === 'errors') {
     loadAdminErrors()
@@ -638,15 +657,9 @@ const applyFilters = () => {
   }
 }
 const refreshData = () => {
-  refreshRollingRange()
   connectionRefreshKey.value++
-  invalidateModelStatsCache()
-  loadLogs()
-  loadStats(true)
-  loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
+  loadUsage(true)
   if (activeTab.value === 'errors') loadAdminErrors()
-  if (rankingMounted.value) rankingRef.value?.reload()
 }
 const resetFilters = () => {
   datePreset.value = 'today'
@@ -658,8 +671,9 @@ const resetFilters = () => {
   applyFilters()
 }
 const handlePageChange = (p: number) => { pagination.page = p; loadLogs() }
-const handlePageSizeChange = (s: number) => { pagination.page_size = s; pagination.page = 1; loadLogs() }
+const handlePageSizeChange = (s: number) => { anchor.reset(); pagination.page_size = s; pagination.page = 1; loadLogs() }
 const handleSort = (key: string, order: 'asc' | 'desc') => {
+  anchor.reset()
   sortState.sort_by = key
   sortState.sort_order = order
   pagination.page = 1
@@ -693,12 +707,15 @@ const getRequestTypeLabel = (log: AdminUsageLog): string => {
 }
 
 const exportToExcel = async () => {
-  if (exporting.value) return; exporting.value = true; exportProgress.show = true
+  if (exporting.value) return
+  exporting.value = true
   const c = new AbortController(); exportAbortController = c
-  const exportParams = buildUsageListParams(1, 100, true)
+  const exportParams = buildUsageListParams(1, 100)
+  exportProgress.start(report ? report.ready.value?.result.stats.total_requests : statsTotal.value)
   try {
-    let p = 1; let total = pagination.total; let exportedCount = 0
+    const list = props.observerMode ? observerUsageAPI.list : adminUsageAPI.list
     const XLSX = await import('xlsx')
+    const withCacheRate = showUsageCacheRate(appStore.cachedPublicSettings, props.observerMode ? 'user' : 'admin')
     const headers = [
       t('usage.time'), t('admin.usage.user'), t('usage.apiKeyFilter'),
       t('admin.usage.account'), t('usage.requestedModel'), t('usage.sentUpstreamModel'), t('usage.upstreamResponseModel'), t('usage.upstreamModelMismatch'), t('usage.requestedReasoningEffort'), t('usage.reasoningEffort'), t('admin.usage.group'),
@@ -707,7 +724,7 @@ const exportToExcel = async () => {
       t('usage.type'),
       t('admin.usage.inputTokens'), t('admin.usage.outputTokens'),
       t('admin.usage.cacheReadTokens'), t('admin.usage.cacheCreationTokens'),
-      ...(showUsageCacheRate(appStore.cachedPublicSettings, props.observerMode ? 'user' : 'admin') ? [t('usage.latencyCacheRate')] : []),
+      ...(withCacheRate ? [t('usage.latencyCacheRate')] : []),
       t('admin.usage.inputCost'), t('admin.usage.outputCost'),
       t('admin.usage.cacheReadCost'), t('admin.usage.cacheCreationCost'),
       t('usage.rate'), t('usage.accountMultiplier'), t('usage.original'), t('usage.userBilled'), t('usage.accountBilled'),
@@ -715,33 +732,26 @@ const exportToExcel = async () => {
       t('admin.usage.requestId'), t('admin.usage.upstreamRequestId'), t('usage.userAgent'), t('admin.usage.ipAddress')
     ]
     const ws = XLSX.utils.aoa_to_sheet([headers])
-    while (true) {
-      const res = await (props.observerMode ? observerUsageAPI.list : adminUsageAPI.list)(
-        { ...exportParams, page: p },
-        { signal: c.signal }
-      )
-      if (c.signal.aborted) break; if (p === 1) { total = res.total; exportProgress.total = total }
-      const rows = (res.items || []).map((log: AdminUsageLog) => [
+    for await (const { items, hasMore } of readUsageExportPages(exportParams, params => list(params, { signal: c.signal }))) {
+      if (c.signal.aborted) break
+      const rows = items.map(log => [
         log.created_at, log.user?.email || '', log.api_key?.name || '', log.account?.name || '', log.model,
         log.upstream_model || log.model, log.upstream_response_model || '', log.upstream_model_mismatch == null ? '' : t(log.upstream_model_mismatch ? 'common.yes' : 'common.no'), formatReasoningEffort(log.reasoning_effort), formatReasoningEffort(log.upstream_reasoning_effort || log.reasoning_effort), log.group?.name || '',
         usageSessionText(log, t), usageRequestSourceText(log, t),
         log.inbound_endpoint || '', log.upstream_endpoint || '', getRequestTypeLabel(log),
         log.input_tokens, log.output_tokens, log.cache_read_tokens, log.cache_creation_tokens,
-        ...(showUsageCacheRate(appStore.cachedPublicSettings, props.observerMode ? 'user' : 'admin') ? [formatUsageCacheRate(log) ?? ''] : []),
-        log.input_cost?.toFixed(6) || '0.000000', log.output_cost?.toFixed(6) || '0.000000',
-        log.cache_read_cost?.toFixed(6) || '0.000000', log.cache_creation_cost?.toFixed(6) || '0.000000',
+        ...(withCacheRate ? [formatUsageCacheRate(log) ?? ''] : []),
+        log.input_cost?.toFixed(6) ?? '', log.output_cost?.toFixed(6) ?? '',
+        log.cache_read_cost?.toFixed(6) ?? '', log.cache_creation_cost?.toFixed(6) ?? '',
         log.rate_multiplier?.toPrecision(4) || '1.00', (log.account_rate_multiplier ?? 1).toPrecision(4),
-        log.total_cost?.toFixed(6) || '0.000000', log.actual_cost?.toFixed(6) || '0.000000',
-        ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6), log.first_token_ms ?? '', log.duration_ms,
+        log.total_cost?.toFixed(6) ?? '', log.actual_cost?.toFixed(6) ?? '',
+        (log.account_stats_cost ?? log.total_cost) == null ? '' : ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6), log.first_token_ms ?? '', log.duration_ms,
         log.request_id || '', log.upstream_request_id || '', log.user_agent || '', log.ip_address || ''
       ])
       if (rows.length) {
         XLSX.utils.sheet_add_aoa(ws, rows, { origin: -1 })
       }
-      exportedCount += rows.length
-      exportProgress.current = exportedCount
-      exportProgress.progress = total > 0 ? Math.min(100, Math.round(exportedCount / total * 100)) : 0
-      if (exportedCount >= total || res.items.length < 100) break; p++
+      exportProgress.add(rows.length, hasMore)
     }
     if(!c.signal.aborted) {
       const wb = XLSX.utils.book_new()
@@ -749,8 +759,8 @@ const exportToExcel = async () => {
       saveAs(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `usage_${exportParams.start_date}_to_${exportParams.end_date}.xlsx`)
       appStore.showSuccess(t('usage.exportSuccess'))
     }
-  } catch (error) { console.error('Failed to export:', error); appStore.showError('Export Failed') }
-  finally { if(exportAbortController === c) { exportAbortController = null; exporting.value = false; exportProgress.show = false } }
+  } catch (error) { if (!c.signal.aborted) { console.error('Failed to export:', error); appStore.showError(t('usage.exportFailed')) } }
+  finally { if(exportAbortController === c) { exportAbortController = null; exporting.value = false } }
 }
 
 // Column visibility
@@ -924,8 +934,8 @@ const detailTabs = computed(() => [
 const usageFiltersRef = ref<InstanceType<typeof UsageFilters> | null>(null)
 const connectionRefreshKey = ref(0)
 const connectionFilters = computed(() => ({
-  start_time: toRFC3339(filters.value.start_date),
-  end_time: toRFC3339(filters.value.end_date, true),
+  start_time: toRFC3339(appliedQuery.value.start_date),
+  end_time: appliedEndTime.value,
   user_id: filters.value.user_id ?? undefined,
   api_key_id: filters.value.api_key_id ?? undefined,
   account_id: filters.value.account_id ?? undefined,
@@ -933,7 +943,6 @@ const connectionFilters = computed(() => ({
   model: filters.value.model || undefined,
 }))
 const rankingMounted = ref(false)
-const rankingRef = ref<InstanceType<typeof UserTokenRanking> | null>(null)
 
 const switchTab = (tab: DetailTab) => {
   if (!detailTabs.value.some(item => item.key === tab)) return
@@ -941,7 +950,7 @@ const switchTab = (tab: DetailTab) => {
   if (clearPlatform) filters.value.platform = undefined
   activeTab.value = tab
   if (clearPlatform) applyFilters()
-  if (tab === 'errors' && errRows.value.length === 0) loadAdminErrors()
+  else if (tab === 'errors' && errRows.value.length === 0) loadAdminErrors()
   if (tab === 'ranking') rankingMounted.value = true
 }
 
@@ -964,17 +973,24 @@ const toRFC3339 = (value: string | undefined, endExclusive = false): string | un
   return date.toISOString()
 }
 
+// Diagnostics accept an exclusive timestamp; use the same instant as the applied report.
+const appliedEndTime = computed(() => {
+  const end = toRFC3339(appliedQuery.value.end_date, true)
+  const cutoff = appliedQuery.value.as_of
+  return cutoff && (!end || Date.parse(cutoff) < Date.parse(end)) ? cutoff : end
+})
+
 const loadAdminErrors = async () => {
   if (!canViewErrors.value) return
   errLoading.value = true
   try {
     const resp = await (props.observerMode ? observerUsageAPI.listErrors : listErrorLogs)({
-      ...(props.observerMode ? { start_date: filters.value.start_date, end_date: filters.value.end_date, status_code: filters.value.status_code } : {}),
+      ...(props.observerMode ? { start_date: appliedQuery.value.start_date, end_date: appliedQuery.value.end_date, as_of: appliedQuery.value.as_of, status_code: filters.value.status_code } : {}),
       page: errPage.value,
       page_size: errPageSize.value,
       view: 'all',
-      start_time: toRFC3339(filters.value.start_date),
-      end_time: toRFC3339(filters.value.end_date, true),
+      start_time: toRFC3339(appliedQuery.value.start_date),
+      end_time: appliedEndTime.value,
       user_id: filters.value.user_id ?? undefined,
       api_key_id: filters.value.api_key_id ?? undefined,
       account_id: filters.value.account_id ?? undefined,
@@ -1018,12 +1034,7 @@ const handleColumnClickOutside = (event: MouseEvent) => {
 onMounted(() => {
   applyRouteQueryFilters()
   void loadRouteUserFilterLabel()
-  loadLogs()
-  loadStats()
-  loadModelStats(modelDistributionSource.value, true)
-  window.setTimeout(() => {
-    void loadChartData()
-  }, 120)
+  loadUsage()
   loadSavedColumns()
   loadSavedErrColumns()
   document.addEventListener('click', handleColumnClickOutside)
@@ -1031,7 +1042,7 @@ onMounted(() => {
 onUnmounted(() => { abortController?.abort(); exportAbortController?.abort(); document.removeEventListener('click', handleColumnClickOutside) })
 
 watch(modelDistributionSource, (source) => {
-  void loadModelStats(source)
+  if (!report) void loadModelStats(source)
 })
 
 defineExpose({ requestedModelStats, refreshData })

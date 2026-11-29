@@ -3,6 +3,7 @@
     <div v-if="loading" class="flex items-center justify-center py-3">
       <LoadingSpinner />
     </div>
+    <p v-else-if="failed" role="status" class="py-8 text-center text-sm text-gray-500">{{ t('usage.statsUnavailable') }}</p>
     <div v-else-if="items.length === 0" class="py-2 text-center text-xs text-gray-400">
       {{ t('admin.dashboard.noDataAvailable') }}
     </div>
@@ -47,6 +48,7 @@ const { t } = useI18n()
 
 const props = withDefaults(defineProps<{
   items: UserBreakdownItem[]
+  failed?: boolean
   loading?: boolean
   showAccountCost?: boolean
 }>(), {
@@ -64,7 +66,7 @@ const formatTokens = (value: number): string => {
 }
 
 const formatCost = (value: number | undefined | null): string => {
-  if (value == null) return '0.0000'
+  if (value == null) return '—'
   if (value >= 1000) return (value / 1000).toFixed(2) + 'K'
   if (value >= 1) return value.toFixed(2)
   if (value >= 0.01) return value.toFixed(3)

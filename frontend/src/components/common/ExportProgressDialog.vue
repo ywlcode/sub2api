@@ -5,10 +5,10 @@
         {{ t('usage.exportingProgress') }}
       </div>
       <div class="flex items-center justify-between text-sm text-gray-700 dark:text-gray-300">
-        <span>{{ t('usage.exportedCount', { current, total }) }}</span>
-        <span class="font-medium text-gray-900 dark:text-white">{{ normalizedProgress }}%</span>
+        <span role="status">{{ t(total == null ? 'usage.exportedCountUnknown' : 'usage.exportedCount', { current, total }) }}</span>
+        <span v-if="total != null && total > 0" class="font-medium text-gray-900 dark:text-white">{{ normalizedProgress }}%</span>
       </div>
-      <div class="h-2 w-full rounded-full bg-gray-200 dark:bg-dark-700">
+      <div v-if="total != null && total > 0" class="h-2 w-full rounded-full bg-gray-200 dark:bg-dark-700">
         <div
           role="progressbar"
           :aria-valuenow="normalizedProgress"
@@ -45,7 +45,7 @@ interface Props {
   show: boolean
   progress: number
   current: number
-  total: number
+  total: number | null
   estimatedTime: string
 }
 

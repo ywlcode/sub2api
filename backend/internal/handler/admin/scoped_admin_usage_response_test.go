@@ -56,6 +56,20 @@ func TestScopedAdminUsageListDoesNotGrantNestedResourceRead(t *testing.T) {
 			require.Len(t, result.Data.Items, 1)
 			require.EqualValues(t, 1, result.Data.Total)
 			item := result.Data.Items[0]
+			// Fast and cursor pagination must use exactly the same authorized row
+			// projection as a legacy request for both kinds of admin principals.
+			for _, query := range []string{"?skip_total=true", "?skip_total=true&page=2&sort_by=id&after_id=13"} {
+				fast := httptest.NewRecorder()
+				r.ServeHTTP(fast, httptest.NewRequest("GET", "/api/v1/admin/usage"+query, nil))
+				require.Equal(t, 200, fast.Code, fast.Body.String())
+				var other struct {
+					Data struct {
+						Items []map[string]json.RawMessage
+					}
+				}
+				require.NoError(t, json.Unmarshal(fast.Body.Bytes(), &other))
+				require.Equal(t, result.Data.Items, other.Data.Items)
+			}
 			require.JSONEq(t, `123`, string(item["input_tokens"]))
 			require.JSONEq(t, `456`, string(item["output_tokens"]))
 			require.JSONEq(t, `1.25`, string(item["total_cost"]))

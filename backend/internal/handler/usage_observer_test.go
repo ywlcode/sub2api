@@ -88,6 +88,17 @@ func TestObserverUsageScopeAndProjection(t *testing.T) {
 				require.NotContains(t, w.Body.String(), "mapped-model")
 				require.Zero(t, r.listFilters.AccountID)
 			}
+			// An opt-in list changes pagination only, including when a forged owner is supplied.
+			fast := usageGET(router, "/usage?skip_total=true&user_id=999&as_of=2026-09-02T04:05:06Z")
+			require.Equal(t, 200, fast.Code)
+			require.True(t, r.listFilters.SkipTotal)
+			require.False(t, r.listFilters.ExactTotal)
+			require.Equal(t, int64(42), r.listFilters.UserID)
+			require.Equal(t, "2026-09-02T04:05:06Z", r.listFilters.EndTime.UTC().Format(time.RFC3339))
+			require.Equal(t, w.Body.String(), fast.Body.String())
+			require.Equal(t, 400, usageGET(router, "/usage?skip_total=bad").Code)
+			require.Equal(t, 400, usageGET(router, "/usage?as_of=bad").Code)
+
 			w = usageGET(router, "/usage/stats"+query)
 			require.Equal(t, 200, w.Code, w.Body.String())
 			require.Equal(t, int64(42), r.statsFilters.UserID)

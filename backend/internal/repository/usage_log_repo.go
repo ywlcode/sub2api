@@ -147,6 +147,7 @@ type usageLogRepository struct {
 	client          *dbent.Client
 	sql             sqlExecutor
 	db              *sql.DB
+	reportFacts     bool // the application has installed the versioned reporting schema
 
 	createBatchOnce     sync.Once
 	createBatchCh       chan usageLogCreateRequest
@@ -156,7 +157,9 @@ type usageLogRepository struct {
 }
 
 func NewUsageLogRepository(client *dbent.Client, sqlDB *sql.DB) service.UsageLogRepository {
-	return newUsageLogRepositoryWithSQL(client, sqlDB)
+	r := newUsageLogRepositoryWithSQL(client, sqlDB)
+	r.reportFacts = sqlDB != nil && isPostgresDriver(sqlDB)
+	return r
 }
 
 func newUsageLogRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor) *usageLogRepository {

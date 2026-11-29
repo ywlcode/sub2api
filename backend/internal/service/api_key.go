@@ -28,6 +28,9 @@ func IsWindowExpired(windowStart *time.Time, duration time.Duration) bool {
 }
 
 type APIKey struct {
+	// UsageActualCost is populated only when listing keys ordered by usage.
+	UsageActualCost *float64 `json:"-"`
+
 	ID          int64
 	UserID      int64
 	Key         string

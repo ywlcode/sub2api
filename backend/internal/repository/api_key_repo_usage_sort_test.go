@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,10 +26,11 @@ func TestAPIKeyUsageSortPostgresQuery(t *testing.T) {
 		order(query)
 	}
 	sql, args := query.Query()
-	require.Equal(t, []any{int64(42), start, end}, args)
+	require.Equal(t, []any{start, end, int64(42)}, args)
 	require.NotContains(t, sql, "`")
-	require.Contains(t, sql, `"usage_logs"."created_at" >= $2 AND "usage_logs"."created_at" < $3`)
-	require.Contains(t, sql, `), 0) DESC, "api_keys"."id" DESC LIMIT 2 OFFSET 2`)
+	require.Contains(t, sql, `"usage_logs"."created_at" >= $1 AND "usage_logs"."created_at" < $2`)
+	require.Equal(t, 1, strings.Count(sql, "SUM("))
+	require.Contains(t, sql, `ORDER BY "usage_actual_cost" DESC, "api_keys"."id" DESC LIMIT 2 OFFSET 2`)
 }
 
 func TestAPIKeyRepositoryListByUserIDSortByUsage(t *testing.T) {
@@ -101,6 +103,12 @@ func TestAPIKeyRepositoryListByUserIDSortByUsage(t *testing.T) {
 				require.EqualValues(t, len(tc.want), result.Total)
 				for _, key := range keys {
 					got = append(got, key.ID)
+					expected := map[int64]float64{high: 4, tied: 3, low: 3}
+					if tc.start.Equal(end) {
+						expected = map[int64]float64{high: 200, low: 100}
+					}
+					require.NotNil(t, key.UsageActualCost)
+					require.Equal(t, expected[key.ID], *key.UsageActualCost)
 					if key.GroupID != nil {
 						require.NotNil(t, key.Group)
 					}
@@ -109,4 +117,9 @@ func TestAPIKeyRepositoryListByUserIDSortByUsage(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+	ordinary, _, err := repo.ListByUserID(ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 2}, service.APIKeyListFilters{})
+	require.NoError(t, err)
+	require.NotEmpty(t, ordinary)
+	require.Nil(t, ordinary[0].UsageActualCost)
+
 }

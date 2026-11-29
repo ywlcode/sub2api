@@ -113,3 +113,31 @@ func TestDashboardPlatformModelCacheScope(t *testing.T) {
 		})
 	}
 }
+
+func TestDashboardSnapshotCohortCache(t *testing.T) {
+	resetDashboardReadCachesForTest()
+	t.Cleanup(resetDashboardReadCachesForTest)
+	repo := &dashboardUsageRepoCapture{}
+	router := newDashboardRequestTypeTestRouter(repo)
+	const url = "/admin/dashboard/snapshot?start_date=2026-11-01&end_date=2026-11-07&timezone=UTC&include_stats=false&include_group_stats=true&model=requested-a"
+	for _, tc := range []struct{ mode, request, cutoff string }{
+		{"image", "one", "2026-11-03T15:00:00.123456Z"},
+		{"video", "one", "2026-11-03T15:00:00.123456Z"},
+		{"video", "two", "2026-11-03T15:00:00.123456Z"},
+		{"video", "two", "2026-11-03T15:00:00.123457Z"},
+	} {
+		path := url + "&billing_mode=" + tc.mode + "&request_id=" + tc.request + "&as_of=" + tc.cutoff
+		for _, cache := range []string{"miss", "hit"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, cache, rec.Header().Get("X-Snapshot-Cache"))
+		}
+		for _, f := range []usagestats.UsageLogFilters{repo.trendFilters, repo.modelFilters, repo.groupFilters} {
+			require.Equal(t, tc.request, f.RequestID)
+			require.Equal(t, tc.mode, f.BillingMode)
+			require.Equal(t, "requested-a", f.Model)
+			require.Equal(t, usagestats.ModelSourceRequested, f.ModelFilterSource)
+		}
+	}
+}

@@ -58,6 +58,8 @@ type AdminUser struct {
 }
 
 type APIKey struct {
+	UsageActualCost *float64 `json:"usage_actual_cost,omitempty"`
+
 	ID          int64      `json:"id"`
 	UserID      int64      `json:"user_id"`
 	Key         string     `json:"key"`
