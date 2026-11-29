@@ -72,6 +72,9 @@ func TestCompactBackupPostgresRestore(t *testing.T) {
 	for _, state := range []string{"pending", "applied", "complete", "blocked", "legacy"} {
 		cmd := service.UsageBillingCommand{RequestID: "compact-" + state, UserID: userID, APIKeyID: keyID, AccountID: accountID, BalanceCost: 1, APIKeyQuotaCost: 1, QuotedActualCost: &quote}
 		usage := service.UsageLog{RequestID: cmd.RequestID, UserID: userID, APIKeyID: keyID, AccountID: accountID, Model: "test-模型\\literal\ttab\nline", InputTokens: 100, ActualCost: 1, TotalCost: 1, CreatedAt: time.Now().UTC()}
+		if state == "pending" || state == "complete" {
+			setCacheBillingTestUsage(&cmd, &usage)
+		}
 		require.NoError(t, repo.StageUsageBilling(ctx, &cmd, &usage))
 		if state == "applied" || state == "complete" {
 			_, err := repo.ApplyStagedUsageBilling(ctx, service.UsageBillingEventKey{RequestID: cmd.RequestID, APIKeyID: keyID})
@@ -214,6 +217,17 @@ func TestCompactBackupPostgresRestore(t *testing.T) {
 	require.EqualValues(t, 5, count(fullDB, "SELECT count(*) FROM usage_billing_events"))
 	require.EqualValues(t, 2, count(fullDB, "SELECT count(*) FROM request_timing_details"))
 	require.EqualValues(t, 3, count(fullDB, "SELECT count(*) FROM usage_billing_quotes"))
+	// Compact dumps omit completed journals, but retain the complete decision on
+	// the canonical usage row. A pending v2 journal must reproduce it after COPY.
+	for _, db := range []*sql.DB{target, fullDB} {
+		for _, state := range []string{"complete", "pending"} {
+			row, err := scanUsageLog(db.QueryRowContext(ctx, "SELECT "+usageLogSelectColumns+" FROM usage_logs WHERE request_id=$1 AND api_key_id=$2", commands[state].RequestID, keyID))
+			require.NoError(t, err)
+			require.Equal(t, usages[state].CacheBilling, row.CacheBilling)
+			require.Equal(t, 70, row.CacheReadTokens)
+			require.Equal(t, 20, row.CacheBilling.Upstream.CacheReadInputTokens)
+		}
+	}
 	// Any restore SQL error must fail and roll back earlier statements.
 	require.Error(t, restorer.Restore(ctx, strings.NewReader("UPDATE users SET balance=0; SELECT compact_test_missing_function();")))
 	require.Equal(t, "97.00000000", balance(target))

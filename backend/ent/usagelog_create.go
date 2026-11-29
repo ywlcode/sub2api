@@ -679,6 +679,12 @@ func (_c *UsageLogCreate) SetNillableCacheTTLOverridden(v *bool) *UsageLogCreate
 	return _c
 }
 
+// SetCacheBilling sets the "cache_billing" field.
+func (_c *UsageLogCreate) SetCacheBilling(v map[string]interface{}) *UsageLogCreate {
+	_c.mutation.SetCacheBilling(v)
+	return _c
+}
+
 // SetCustomerCostDetails sets the "customer_cost_details" field.
 func (_c *UsageLogCreate) SetCustomerCostDetails(v map[string]interface{}) *UsageLogCreate {
 	_c.mutation.SetCustomerCostDetails(v)
@@ -1233,6 +1239,10 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.CacheTTLOverridden(); ok {
 		_spec.SetField(usagelog.FieldCacheTTLOverridden, field.TypeBool, value)
 		_node.CacheTTLOverridden = value
+	}
+	if value, ok := _c.mutation.CacheBilling(); ok {
+		_spec.SetField(usagelog.FieldCacheBilling, field.TypeJSON, value)
+		_node.CacheBilling = value
 	}
 	if value, ok := _c.mutation.CustomerCostDetails(); ok {
 		_spec.SetField(usagelog.FieldCustomerCostDetails, field.TypeJSON, value)
@@ -2300,6 +2310,9 @@ func (u *UsageLogUpsert) ClearQueueTiming() *UsageLogUpsert {
 func (u *UsageLogUpsertOne) UpdateNewValues() *UsageLogUpsertOne {
 	u.create.conflict = append(u.create.conflict, sql.ResolveWithNewValues())
 	u.create.conflict = append(u.create.conflict, sql.ResolveWith(func(s *sql.UpdateSet) {
+		if _, exists := u.create.mutation.CacheBilling(); exists {
+			s.SetIgnore(usagelog.FieldCacheBilling)
+		}
 		if _, exists := u.create.mutation.CustomerCostDetails(); exists {
 			s.SetIgnore(usagelog.FieldCustomerCostDetails)
 		}
@@ -3570,6 +3583,9 @@ func (u *UsageLogUpsertBulk) UpdateNewValues() *UsageLogUpsertBulk {
 	u.create.conflict = append(u.create.conflict, sql.ResolveWithNewValues())
 	u.create.conflict = append(u.create.conflict, sql.ResolveWith(func(s *sql.UpdateSet) {
 		for _, b := range u.create.builders {
+			if _, exists := b.mutation.CacheBilling(); exists {
+				s.SetIgnore(usagelog.FieldCacheBilling)
+			}
 			if _, exists := b.mutation.CustomerCostDetails(); exists {
 				s.SetIgnore(usagelog.FieldCustomerCostDetails)
 			}

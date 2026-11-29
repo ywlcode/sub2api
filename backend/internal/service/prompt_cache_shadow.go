@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,11 +50,15 @@ type promptCacheShadowState struct {
 }
 
 func (s *promptCacheShadowState) get(cfg *config.Config, account *Account) *promptcache.Engine {
-	if cfg == nil || account == nil || account.Platform != PlatformOpenAI || cfg.IsSecondary() || !cfg.Gateway.PromptCacheShadow.Enabled || s.closed.Load() {
+	return s.getForPolicy(cfg, account, false)
+}
+
+func (s *promptCacheShadowState) getForPolicy(cfg *config.Config, account *Account, maxBilling bool) *promptcache.Engine {
+	if cfg == nil || account == nil || account.Platform != PlatformOpenAI || cfg.IsSecondary() || (!cfg.Gateway.PromptCacheShadow.Enabled && !maxBilling) || s.closed.Load() {
 		return nil
 	}
 	settings := cfg.Gateway.PromptCacheShadow
-	if len(settings.AccountIDs) > 0 {
+	if !maxBilling && len(settings.AccountIDs) > 0 {
 		selected := false
 		for _, id := range settings.AccountIDs {
 			selected = selected || id == account.ID
@@ -61,12 +67,16 @@ func (s *promptCacheShadowState) get(cfg *config.Config, account *Account) *prom
 			return nil
 		}
 	}
-	s.init(cfg)
+	s.initForPolicy(cfg, maxBilling)
 	return s.engine
 }
 
 func (s *promptCacheShadowState) init(cfg *config.Config) {
-	if cfg == nil || cfg.IsSecondary() || !cfg.Gateway.PromptCacheShadow.Enabled {
+	s.initForPolicy(cfg, false)
+}
+
+func (s *promptCacheShadowState) initForPolicy(cfg *config.Config, maxBilling bool) {
+	if cfg == nil || cfg.IsSecondary() || (!cfg.Gateway.PromptCacheShadow.Enabled && !maxBilling) {
 		return
 	}
 	s.once.Do(func() {
@@ -95,7 +105,7 @@ func (s *promptCacheShadowState) init(cfg *config.Config) {
 			logger.L().Warn("prompt_cache.shadow_disabled", zap.String("reason", "random_source_unavailable"))
 			return
 		}
-		if s.emit != nil {
+		if s.emit != nil || !settings.Enabled {
 			return
 		}
 		dir := settings.LogDir
@@ -114,8 +124,9 @@ func (s *promptCacheShadowState) init(cfg *config.Config) {
 			},
 		})
 		if err != nil {
-			s.engine = nil
-			logger.L().Warn("prompt_cache.shadow_disabled", zap.String("reason", "log_initialization_failed"), zap.Error(err), zap.Bool(logger.OpsSystemLogSkipField, true))
+			// Never tie an already available billing prediction to the log
+			// filesystem. Do not write shared state without the writer lock.
+			logger.L().Warn("prompt_cache.shadow_log_unavailable", zap.String("reason", "log_initialization_failed"), zap.Error(err), zap.Bool(logger.OpsSystemLogSkipField, true))
 			return
 		}
 		s.startState(dir)
@@ -213,10 +224,13 @@ type promptCacheShadowAttempt struct {
 	mu       sync.Mutex // protects only handoffs; the background worker never takes this lock
 	job      *shadowLookupJob
 	finished bool
+	billing  *cacheBillingAttempt
 	promptCacheShadowSample
 }
 
 type promptCacheShadowSample struct {
+	suppressLog         bool
+	policy              string
 	state               *promptCacheShadowState
 	engine              *promptcache.Engine
 	scope               promptcache.Scope
@@ -235,12 +249,30 @@ func (s *OpenAIGatewayService) beginPromptCacheShadow(ctx context.Context, c *gi
 		return ctx, nil
 	}
 	prior, _ := ctx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
-	e := s.promptCacheShadow.get(s.cfg, account)
-	var upstreamChannelID int64
-	if e != nil {
-		upstreamChannelID = s.channelService.PromptCacheShadowChannelForAccount(ctx, account.ID)
+	if prior != nil && account != nil && prior.state == &s.promptCacheShadow && prior.scope.AccountID == account.ID && account.Platform == PlatformOpenAI {
+		prior.mu.Lock()
+		live := !prior.finished
+		prior.mu.Unlock()
+		if live {
+			return ctx, nil
+		} // A nested converter belongs to the already admitted attempt.
 	}
-	if e == nil || upstreamChannelID == 0 {
+	var channelID, revision int64
+	var observe bool
+	var mode string
+	if s.cfg != nil && !s.cfg.IsSecondary() && account != nil && account.Platform == PlatformOpenAI {
+		channelID, observe, mode, revision = s.channelService.PromptCachePolicyForAccount(ctx, account.ID)
+	}
+	var key *APIKey
+	if mode == PromptCacheBillingModeMaxCache && revision > 0 && c != nil {
+		key = getAPIKeyFromContext(c)
+	}
+	eligible := key != nil && key.ID > 0 && key.UserID > 0
+	var e *promptcache.Engine
+	if channelID > 0 && (observe || eligible) {
+		e = s.promptCacheShadow.getForPolicy(s.cfg, account, eligible)
+	}
+	if e == nil || channelID == 0 || !eligible && s.promptCacheShadow.emit == nil && s.promptCacheShadow.log == nil {
 		// A failover to an unobserved account must not capture through an old
 		// request context retained by metering or encrypted-history recovery.
 		if prior != nil {
@@ -248,16 +280,18 @@ func (s *OpenAIGatewayService) beginPromptCacheShadow(ctx context.Context, c *gi
 		}
 		return ctx, nil
 	}
-	if prior != nil {
-		prior.mu.Lock()
-		reuse := !prior.finished && prior.state == &s.promptCacheShadow && prior.scope.AccountID == account.ID && prior.upstreamChannelID == upstreamChannelID
-		prior.mu.Unlock()
-		if reuse {
-			return ctx, nil
-		}
-	}
 	a := newPromptCacheShadowAttempt(&s.promptCacheShadow, e, c, account)
-	a.upstreamChannelID = upstreamChannelID
+	a.upstreamChannelID = channelID
+	a.suppressLog = !observe || !s.cfg.Gateway.PromptCacheShadow.Enabled || (len(s.cfg.Gateway.PromptCacheShadow.AccountIDs) > 0 && !slices.Contains(s.cfg.Gateway.PromptCacheShadow.AccountIDs, account.ID))
+	if eligible {
+		a.policy = mode
+		a.billing = &cacheBillingAttempt{service: s, revision: revision, price: func(ctx context.Context, r *OpenAIForwardResult, d *CacheBillingDecision) string {
+			if reason := s.freezeCacheBillingQuote(ctx, c, account, r, d); reason != "" {
+				return reason
+			}
+			return s.stageCacheBillingDiscount(ctx, account, r, d)
+		}}
+	}
 	return context.WithValue(ctx, promptCacheShadowContextKey{}, a), a
 }
 
@@ -371,6 +405,13 @@ func preparePromptCacheShadowHTTP(request *http.Request) (*http.Request, func())
 }
 
 func (a *promptCacheShadowSample) record(u shadowReceipt) {
+	canCommit := u.complete && u.available && !u.excludeHistory && validCacheBillingBuckets(u.usage) && a.attempt != nil && a.attempt.SkipReason == ""
+	if a.suppressLog || a.state.emit == nil && a.state.log == nil {
+		if canCommit {
+			a.attempt.CommitUsage(u.usage.InputTokens, u.usage.OutputTokens, time.Now())
+		}
+		return
+	}
 	settings := a.engine.Options()
 	accountCapacity, sharedCapacity, warmCapacity := a.engine.CacheCapacities()
 	anchorCapacity, opaqueCapacity := a.engine.AnchorCapacities()
@@ -381,7 +422,7 @@ func (a *promptCacheShadowSample) record(u shadowReceipt) {
 		zap.String("simulation_algorithm", promptCacheShadowSimulationAlgorithm),
 		zap.String("prediction_basis", promptCacheShadowSimulationAlgorithm),
 		zap.String("legacy_prediction_basis", "local_prefix_anchors_v3"),
-		zap.String("mode", "observe_only"),
+		zap.String("mode", cmp.Or(a.policy, "observe_only")),
 		zap.String("lookup_timing", "async_at_submission"),
 		zap.Int("compute_slots", cap(a.state.workers)),
 		zap.String("instance_id", a.engine.InstanceID()),
@@ -422,12 +463,14 @@ func (a *promptCacheShadowSample) record(u shadowReceipt) {
 		reason = a.attempt.SkipReason
 	case !usageAvailable:
 		reason = "upstream_usage_unavailable"
-	case input <= 0 || cached < 0 || cached > input:
+	case !validCacheBillingBuckets(u.usage):
 		reason = "invalid_upstream_usage"
 	case !known:
 		reason = "upstream_cache_unknown"
 	case !complete:
 		reason = "incomplete_request"
+	case u.excludeHistory:
+		reason = "ineligible_result"
 	}
 	fields = append(fields,
 		zap.Bool("request_complete", complete),
@@ -476,8 +519,8 @@ func (a *promptCacheShadowSample) record(u shadowReceipt) {
 			zap.Bool("expired", p.Expired),
 			zap.Int64("duration_us", p.ComputedIn.Microseconds()),
 		)
-		if complete && usageAvailable && input > 0 && cached >= 0 && cached <= input {
-			committed = p.CommitUsage(input, max(0, u.usage.OutputTokens), time.Now())
+		if canCommit {
+			committed = p.CommitUsage(input, u.usage.OutputTokens, time.Now())
 		}
 	}
 	fields = append(fields, zap.String("decision", decision), zap.String("legacy_decision", decision), zap.Bool("committed", committed))
@@ -561,8 +604,7 @@ func appendPromptCacheShadowComparison(fields []zap.Field, p *promptcache.Attemp
 }
 
 func (s *OpenAIGatewayService) wrapPromptCacheShadowHooks(c *gin.Context, account *Account, hooks *OpenAIWSIngressHooks) (*OpenAIWSIngressHooks, func()) {
-	e := s.promptCacheShadow.get(s.cfg, account)
-	if e == nil {
+	if s == nil || s.cfg == nil || s.cfg.IsSecondary() || account == nil || account.Platform != PlatformOpenAI {
 		return hooks, func() {}
 	}
 	wrapped := OpenAIWSIngressHooks{}
@@ -572,6 +614,56 @@ func (s *OpenAIGatewayService) wrapPromptCacheShadowHooks(c *gin.Context, accoun
 	var mu sync.Mutex
 	var active *promptCacheShadowAttempt
 	activeTurn := -1
+	var activeCtx context.Context
+	base := context.Background()
+	if c != nil && c.Request != nil {
+		base = c.Request.Context()
+	}
+	// The common case is strictly sequential. If a relay observes the next
+	// send before the previous AfterTurn, keep its published price for that
+	// exact callback without retaining a prompt, worker or unbounded history.
+	var pending map[int]*CacheBillingDecision
+	priorPricing := wrapped.CacheBillingContext
+	// Called only for an admitted send. Bridged turns enter here before
+	// building their HTTP request; native WS observes its own outgoing frame.
+	bind := func(ctx context.Context, turn int) context.Context {
+		mu.Lock()
+		defer mu.Unlock()
+		if turn < activeTurn || turn == activeTurn && activeCtx == nil {
+			return context.WithValue(ctx, promptCacheShadowContextKey{}, (*promptCacheShadowAttempt)(nil))
+		}
+		if activeCtx != nil && activeTurn == turn {
+			if p, ok := cacheBillingPricingFromContext(activeCtx); ok {
+				ctx = WithCacheBillingPricing(ctx, p)
+			}
+			return context.WithValue(ctx, promptCacheShadowContextKey{}, active)
+		}
+		if active != nil && active.billing != nil {
+			b := active.billing
+			b.mu.Lock()
+			if b.decision != nil && b.decision.Applied {
+				if pending == nil {
+					pending = make(map[int]*CacheBillingDecision)
+				}
+				pending[activeTurn] = b.decision
+			}
+			b.mu.Unlock()
+		}
+		active.finish(nil, context.Canceled)
+		if priorPricing != nil {
+			if p := priorPricing(ctx, turn); p != nil {
+				ctx = p
+			}
+		}
+		ctx = context.WithValue(ctx, promptCacheShadowContextKey{}, (*promptCacheShadowAttempt)(nil))
+		activeCtx, active = s.beginPromptCacheShadow(ctx, c, account)
+		if active != nil && active.billing != nil && len(pending) >= 4 {
+			active.billing.disabled = "prior_turn_unsettled"
+		}
+		activeTurn = turn
+		return activeCtx
+	}
+	wrapped.CacheBillingContext = bind
 	priorObserve, priorAfter := wrapped.ObserveUpstreamRequest, wrapped.AfterTurn
 	priorOutput := wrapped.ObserveUpstreamResponse
 	wrapped.ObserveUpstreamResponse = func(turn int, payload []byte) {
@@ -590,39 +682,27 @@ func (s *OpenAIGatewayService) wrapPromptCacheShadowHooks(c *gin.Context, accoun
 		if priorObserve != nil {
 			priorObserve(turn, body, routingHeaders...)
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		if turn != activeTurn {
-			// A new frame can replace a turn before its terminal callback arrives.
-			// Finish the old owner before losing its in-flight fingerprints.
-			active.finish(nil, context.Canceled)
-			active = nil
-			activeTurn = turn
-			ctx := context.Background()
-			if c != nil && c.Request != nil {
-				ctx = c.Request.Context()
-			}
-			if channelID := s.channelService.PromptCacheShadowChannelForAccount(ctx, account.ID); channelID > 0 {
-				active = newPromptCacheShadowAttempt(&s.promptCacheShadow, e, c, account)
-				active.upstreamChannelID = channelID
-			}
-		}
-		if active == nil {
+		a, _ := bind(base, turn).Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt)
+		if a == nil {
 			return
 		}
 		var headers http.Header
 		if len(routingHeaders) > 0 {
 			headers = routingHeaders[0]
 		}
-		active.captureWire(body, "ws", "upstream_wire", promptcache.ProtocolResponses, headers)
+		a.captureWire(body, "ws", "upstream_wire", promptcache.ProtocolResponses, headers)
 	}
 	wrapped.AfterTurn = func(turn int, result *OpenAIForwardResult, err error) {
 		mu.Lock()
 		a := active
 		if turn == activeTurn {
-			active = nil
+			active, activeCtx = nil, nil
 		} else {
 			a = nil
+			if result != nil && pending[turn] != nil {
+				result.CacheBilling = pending[turn]
+			}
+			delete(pending, turn)
 		}
 		mu.Unlock()
 		a.finish(result, err)
@@ -630,7 +710,13 @@ func (s *OpenAIGatewayService) wrapPromptCacheShadowHooks(c *gin.Context, accoun
 			priorAfter(turn, result, err)
 		}
 	}
-	return &wrapped, func() { mu.Lock(); a := active; active = nil; mu.Unlock(); a.finish(nil, context.Canceled) }
+	return &wrapped, func() {
+		mu.Lock()
+		a := active
+		active, activeCtx, pending = nil, nil, nil
+		mu.Unlock()
+		a.finish(nil, context.Canceled)
+	}
 }
 
 // Keep diagnostic presence evidence separate from CacheReadKnown, which also

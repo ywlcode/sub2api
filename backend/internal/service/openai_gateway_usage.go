@@ -165,6 +165,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result == nil {
 		return errors.New("openai usage result is nil")
 	}
+	preparing := stagingCacheBilling(ctx) != nil
 	if s.cfg.IsSecondary() && (result.UsageUnavailable || (result.Usage.InputTokens == 0 && result.Usage.OutputTokens == 0 && result.Usage.CacheReadInputTokens == 0 && result.Usage.CacheCreationInputTokens == 0 && result.ImageCount == 0 && result.VideoCount == 0 && result.AudioUsage == nil && result.SearchCount == 0 && result.WebSearchCalls == 0 && result.MiniMaxH3BaseCost == nil)) {
 		return recordSiteUsageIssue(ctx, s.usageBillingRepo, input.APIKey, input.Account, result.RequestID, result.Model, "upstream_usage_unavailable")
 	}
@@ -177,202 +178,25 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result.UsageUnavailable {
 		return errors.New("upstream usage unavailable; token usage was not recorded and request was not billed")
 	}
-	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
+	if !preparing && s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
 		s.rateLimitService.ResetOpenAI403Counter(ctx, input.Account.ID)
 	}
+	if d := result.CacheBilling; !preparing && d != nil && d.Applied && d.prepared != nil {
+		return s.settlePreparedCacheBilling(ctx, input, d.prepared)
+	}
 
-	apiKey := input.APIKey
-	user := input.User
-	account := input.Account
-	subscription := input.Subscription
-	billingAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	settlement, recordInput, err := s.openAIUsageForSettlement(ctx, input)
 	if err != nil {
+		if s.cfg.IsSecondary() && isUsagePricingUnavailableError(err) {
+			return recordSiteUsageIssue(ctx, s.usageBillingRepo, input.APIKey, input.Account, result.RequestID, result.Model, "pricing_unavailable")
+		}
 		return err
 	}
-	if !isGrokVideoUsageResult(result, nil) {
-		ApplyOpenAIImageBillingResolution(result)
-	}
-	logServiceTierBillingDowngrade("service.openai_gateway", account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(billingAccount, result))
-
-	// OpenAI input_tokens 是总输入，包含缓存读取和缓存写入明细。
-	// 将三类 token 拆成互斥桶，避免缓存写入同时按普通输入和 cache_write 重复计费。
-	billingUsage := result.Usage
-	if excelBPSCacheCreationBilledAsInput(account, result) {
-		// BPS bills cache creation as ordinary input; preserve raw upstream usage.
-		billingUsage.CacheCreationInputTokens = 0
-		billingUsage.CacheCreation5mTokens, billingUsage.CacheCreation1hTokens = 0, 0
-		billingUsage.CacheCreation30mInputTokens, billingUsage.CacheCreation12hInputTokens = 0, 0
-	}
-	tokens := billingUsage.billingUsageTokens()
-	actualInputTokens := tokens.InputTokens
-
-	// Keep candidate fallback, response-model selection and Free Fast on one policy snapshot.
-	ctx = withModelBillingConfig(ctx, s.settingService)
-	// Get rate multiplier
-	multiplier := 1.0
-	if s.cfg != nil {
-		multiplier = s.cfg.DefaultUsageRateMultiplier()
-	}
-	if apiKey.GroupID != nil && apiKey.Group != nil {
-		multiplier = s.ResolveUserGroupRateMultiplier(ctx, user.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
-	}
-	// Account-side group multiplier is independent from RateMultiplier (which
-	// only changes account cost statistics). A value of 5 offsets a 0.2x group
-	// for this account and restores a 1.0x user charge.
-	multiplier *= account.UserGroupRateMultiplier()
-	// token 倍率叠加高峰因子（token 计费含图片 token，图片按次倍率不受影响）。
-	// 高峰因子按请求级 PricingAt 现算（与利润门 D 同源同刻，跨峰谷请求不中途
-	// 变价）；未装配 PricingAt 的路径回退记录时刻，保持既有行为。不并入上面的
-	// Resolve，以免污染 user:group 倍率缓存。
-	baseMultiplier := multiplier
-	pricingAt := openAIUsagePricingAt(input)
-	multiplier, imageMultiplier := computePeakAwareMultipliers(apiKey, baseMultiplier, pricingAt)
-	videoMultiplier := resolveVideoRateMultiplier(apiKey, baseMultiplier)
-	if result.MiniMaxH3BaseCost != nil && apiKey.Group != nil {
-		videoMultiplier = math.Max(0, apiKey.Group.RateMultiplier)
-	}
-
-	var cost *CostBreakdown
-	// Use the rewrite captured during forwarding, never current key settings:
-	// skipped endpoints and policy changes after admission retain their price.
-	requestedBillingModel := input.OriginalModel
-	if input.APIKeyMappedModel != "" {
-		requestedBillingModel = input.APIKeyMappedModel
-	}
-	channelBillingModel := input.ChannelMappedModel
-	if !input.ChannelMappingApplied && channelBillingModel == input.OriginalModel {
-		// An unchanged channel field is the audit alias, not an explicit price
-		// override. Do not resurrect its price when the key target is unpriced.
-		channelBillingModel = requestedBillingModel
-	}
-	resultBillingModel := result.Model
-	if !input.ChannelMappingApplied && result.Model == input.OriginalModel {
-		resultBillingModel = requestedBillingModel
-	}
-	billingModel := forwardResultBillingModel(resultBillingModel, result.UpstreamModel)
-	if result.BillingModel != "" {
-		billingModel = strings.TrimSpace(result.BillingModel)
-	}
-	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" &&
-		((input.APIKeyMappedModel != "" && input.ChannelMappingApplied) || input.ChannelMappedModel != input.OriginalModel) {
-		billingModel = input.ChannelMappedModel
-	}
-	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
-		billingModel = requestedBillingModel
-	}
-	billingModels := usageBillingModelCandidates(
-		billingModel,
-		result.BillingModel,
-		channelBillingModel,
-		requestedBillingModel,
-		result.UpstreamModel,
-		resultBillingModel,
-	)
-	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
-	serviceTier := ""
-	if result.ServiceTier != nil {
-		serviceTier = strings.TrimSpace(*result.ServiceTier)
-	}
-	longContextBillingGate := openAILongContextBillingGate(billingAccount)
-	modelLongContextExempt := openAISubscriptionLongContextExempt(billingAccount, result)
-	cost, err = s.calculateOpenAIRecordUsageCost(
-		ctx,
-		result,
-		apiKey,
-		billingModels,
-		multiplier,
-		imageMultiplier,
-		videoMultiplier,
-		baseMultiplier,
-		tokens,
-		serviceTier,
-		longContextBillingGate,
-		modelLongContextExempt,
-		pricingAt,
-	)
-	if err != nil {
-		if !isUsagePricingUnavailableError(err) {
-			return err
-		}
-		if s.cfg.IsSecondary() {
-			return recordSiteUsageIssue(ctx, s.usageBillingRepo, apiKey, account, result.RequestID, result.Model, "pricing_unavailable")
-		}
-		logger.L().With(
-			zap.String("component", "service.openai_gateway"),
-			zap.Strings("billing_models", billingModels),
-			zap.String("requested_model", input.OriginalModel),
-			zap.String("mapped_model", input.ChannelMappedModel),
-			zap.String("upstream_model", result.UpstreamModel),
-			zap.Int64("api_key_id", apiKey.ID),
-			zap.Int64("account_id", account.ID),
-		).Warn("openai_usage.pricing_missing_record_zero_cost", zap.Error(err))
-		cost = &CostBreakdown{BillingMode: string(BillingModeToken)}
-	}
-	// response_model：按上游成功响应自报的模型计费（渠道显式开启才生效）。
-	// 采纳条件见 responseModelBillingDeclaration + hasIdentifiedOpenAIResponsePricing
-	// + responseModelBillingAdoptable。任一条件不满足都静默回落基线，即开启本模式前的
-	// 既有行为。响应模型与基线同名时直接跳过：重算必然同价，白跑一次定价解析。
-	baselineBillingModel := firstUsageBillingModel(billingModels)
-	if responseModel := responseModelBillingDeclaration(
-		input.BillingModelSource,
-		result.UpstreamResponseModel,
-		result.UpstreamResponseModelConflict,
-		result.ImageCount > 0 || result.VideoCount > 0 || result.WebSearchCalls > 0 ||
-			result.AudioUsage != nil || result.SearchCount > 0,
-	); responseModel != "" && !strings.EqualFold(responseModel, baselineBillingModel) {
-		if identified, responseChannelPriced := s.hasIdentifiedOpenAIResponsePricing(ctx, responseModel, apiKey); identified {
-			responseModels := s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, usageBillingModelCandidates(responseModel))
-			responseCost, responseErr := s.calculateOpenAIRecordUsageCost(
-				ctx, result, apiKey, responseModels, multiplier, imageMultiplier,
-				videoMultiplier, baseMultiplier, tokens, serviceTier, longContextBillingGate, modelLongContextExempt, pricingAt,
-			)
-			// 基线定价源以 baselineBillingModel 为准：它正是 calculateOpenAIRecordUsageCost
-			// 内部做渠道定价判断时使用的模型，且"首候选有渠道价"必然意味着首候选就是实际
-			// 定价基准（有渠道价就一定能算出价，循环不会落到后续候选）。
-			baselineChannelPriced := s.resolveOpenAIChannelPricing(ctx, baselineBillingModel, apiKey) != nil
-			if responseErr == nil && responseModelBillingAdoptable(cost, responseCost, baselineChannelPriced, responseChannelPriced) {
-				logResponseModelBillingApplied("service.openai_gateway", account, result.RequestID,
-					baselineBillingModel, responseModel, cost, responseCost)
-				billingModels = responseModels
-				cost = responseCost
-			}
-		}
-	}
-
-	// Free Fast/UltraFast changes only the customer charge. Keep actual-tier TotalCost and
-	// service_tier for upstream accounting, but evaluate ActualCost once more at
-	// the Standard tier using the same channel, peak, and long-context policy.
-	var customerCostDetails *CustomerCostDetails
-	if groupBillsOpenAIFastAtStandard(apiKey, billingAccount, serviceTier) {
-		standardCost, standardErr := s.calculateOpenAIRecordUsageCost(
-			ctx,
-			result,
-			apiKey,
-			billingModels,
-			multiplier,
-			imageMultiplier,
-			videoMultiplier,
-			baseMultiplier,
-			tokens,
-			"",
-			longContextBillingGate,
-			modelLongContextExempt,
-			pricingAt,
-		)
-		if standardErr != nil && !isUsagePricingUnavailableError(standardErr) {
-			return standardErr
-		}
-		// Missing pricing already fell back to a zero-cost log above; keep that
-		// usage row instead of dropping it on the Standard re-evaluation.
-		if standardErr == nil && cost != nil && standardCost != nil {
-			cost.ActualCost = standardCost.ActualCost
-			customerCostDetails = newFreeFastCustomerCostDetails(standardCost, multiplier*costModelBillingMultiplier(standardCost))
-			if customerCostDetails != nil && normalizeBillingServiceTier(serviceTier) == "ultrafast" {
-				customerCostDetails.FreeFast = false
-				customerCostDetails.FreeUltrafast = true
-			}
-		}
-	}
+	input = recordInput
+	result = input.Result
+	apiKey, user, account, subscription := input.APIKey, input.User, input.Account, input.Subscription
+	billingUsage := settlement.usage
+	cost := settlement.cost
 
 	// Determine billing type
 	isSubscriptionBilling := subscription != nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
@@ -381,14 +205,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		billingType = BillingTypeSubscription
 	}
 
-	// Preserve protocol-specific legacy timers and the TPS denominator.
-	// QueueTiming supplies separately sampled server/forward observations.
-	queueWaitMs := 0
-	if result.QueueWait > 0 {
-		queueWaitMs = int(min(result.QueueWait, maxOpenAIQueueWait).Milliseconds())
-	}
-	durationMs := int(result.Duration.Milliseconds())
-	accountRateMultiplier := account.BillingRateMultiplier()
+	accountRateMultiplier := settlement.accountRateMultiplier
 	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
 	if result.OpenAIWSMode {
 		if upstreamRequestID := strings.TrimSpace(result.RequestID); upstreamRequestID != "" {
@@ -432,11 +249,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		// Keep the image cache split in the existing usage_logs JSONB payload.
 		imageSizeBreakdown["image_cache_read_tokens"] = result.Usage.ImageCacheReadTokens
 	}
-	if result.AuthConnectionID != "" && s.excelOAuthReauth != nil {
+	if !preparing && result.AuthConnectionID != "" && s.excelOAuthReauth != nil {
 		s.excelOAuthReauth.recordConnectionUsage(ctx, account.ID, apiKey.ID, result.AuthConnectionID, requestID)
 	}
 	usageLog := &UsageLog{
-		CustomerCostDetails:      customerCostDetails,
+		CustomerCostDetails:      settlement.customerCostDetails,
+		CacheBilling:             result.CacheBilling,
+		AccountStatsCost:         settlement.accountStatsCost,
 		Platform:                 account.Platform,
 		UserID:                   user.ID,
 		APIKeyID:                 apiKey.ID,
@@ -453,14 +272,14 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		RequestedReasoningEffort: coalesceRequestedReasoningEffort(result.RequestedReasoningEffort, result.ReasoningEffort),
 		InboundEndpoint:          optionalTrimmedStringPtr(input.InboundEndpoint),
 		UpstreamEndpoint:         optionalTrimmedStringPtr(input.UpstreamEndpoint),
-		InputTokens:              actualInputTokens,
+		InputTokens:              billingUsage.billingUsageTokens().InputTokens,
 		OutputTokens:             result.Usage.OutputTokens,
 		CacheCreationTokens:      billingUsage.CacheCreationInputTokens,
 		CacheCreation5mTokens:    billingUsage.CacheCreation5mTokens,
 		CacheCreation1hTokens:    billingUsage.CacheCreation1hTokens,
 		CacheCreation30mTokens:   billingUsage.CacheCreation30mInputTokens,
 		CacheCreation12hTokens:   billingUsage.CacheCreation12hInputTokens,
-		CacheReadTokens:          result.Usage.CacheReadInputTokens,
+		CacheReadTokens:          billingUsage.CacheReadInputTokens,
 		ImageInputTokens:         result.Usage.ImageInputTokens,
 		ImageOutputTokens:        result.Usage.ImageOutputTokens,
 		ImageCount:               result.ImageCount,
@@ -471,7 +290,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		ImageSizeBreakdown:       imageSizeBreakdown,
 		NativeCompactionV2:       input.NativeCompactionV2,
 	}
-	isVideoUsage := isGrokVideoUsageResult(result, billingModels)
+	isVideoUsage := isGrokVideoUsageResult(result, nil)
 	if isVideoUsage {
 		usageLog.VideoCount = result.VideoCount
 		usageLog.VideoResolution = optionalTrimmedStringPtr(NormalizeVideoBillingResolutionOrDefault(result.VideoResolution))
@@ -480,18 +299,6 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 		videoDurationSeconds := NormalizeVideoBillingDurationSecondsOrDefault(result.VideoDurationSeconds)
 		usageLog.VideoDurationSeconds = &videoDurationSeconds
-	}
-	if cost != nil && result.HeaderTimeoutRetries > 0 {
-		// A submitted header-timeout attempt may already have been billed by the
-		// upstream. Charge the caller one successful-request unit per retry and
-		// include the same amount in the account cost statistics.
-		factor := float64(1 + result.HeaderTimeoutRetries)
-		cost.TotalCost *= factor
-		cost.ActualCost *= factor
-		if customerCostDetails != nil {
-			customerCostDetails.Multiplier *= factor
-			customerCostDetails.ActualCost *= factor
-		}
 	}
 	if cost != nil {
 		usageLog.InputCost = cost.InputCost
@@ -504,14 +311,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.ActualCost = cost.ActualCost
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
 	}
-	if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
-		usageLog.RateMultiplier = videoMultiplier
-	} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
-		usageLog.RateMultiplier = imageMultiplier
-	} else {
-		usageLog.RateMultiplier = multiplier
-	}
-	usageLog.RateMultiplier *= costModelBillingMultiplier(cost)
+	usageLog.RateMultiplier = settlement.rateMultiplier
 	usageLog.AccountRateMultiplier = &accountRateMultiplier
 	usageLog.BillingType = billingType
 	usageLog.Stream = result.Stream
@@ -519,11 +319,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.RequestType = RequestTypeCyberBlocked
 	}
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
-	usageLog.DurationMs = &durationMs
-	usageLog.FirstTokenMs = result.FirstTokenMs
-	usageLog.QueueTiming = result.QueueTiming
-	if result.QueueWaitMeasured {
-		usageLog.QueueWaitMs = &queueWaitMs
+	// A client-visible terminal can precede the gateway's final timing sample.
+	// Preserve unknown timing until the completed forward result is available.
+	if !preparing {
+		setOpenAIUsageTiming(usageLog, result)
 	}
 	usageLog.CreatedAt = time.Now()
 	// 设置渠道信息
@@ -564,15 +363,6 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.SubscriptionID = &subscription.ID
 	}
 
-	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
-	if apiKey.GroupID != nil {
-		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
-			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
-			tokens, cost.TotalCost, pricingAt,
-			accountStatsLongContextPricingEnabled(longContextBillingGate) && !modelLongContextExempt, 1,
-		)
-	}
-
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
@@ -590,6 +380,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	_, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
 		Cost:                       cost,
+		CacheBilling:               result.CacheBilling,
 		User:                       user,
 		APIKey:                     apiKey,
 		Account:                    account,
@@ -605,6 +396,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if billingErr != nil {
 		return billingErr
 	}
+	if preparing {
+		return nil
+	}
 	if !s.DurableUsageBillingEnabled() {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
 	} else {
@@ -612,6 +406,277 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	return nil
+}
+
+func setOpenAIUsageTiming(usage *UsageLog, result *OpenAIForwardResult) {
+	durationMs := int(result.Duration.Milliseconds())
+	usage.DurationMs = &durationMs
+	usage.FirstTokenMs = result.FirstTokenMs
+	usage.QueueTiming = result.QueueTiming
+	if result.QueueWaitMeasured {
+		wait := max(0, int(min(result.QueueWait, maxOpenAIQueueWait).Milliseconds()))
+		usage.QueueWaitMs = &wait
+	}
+}
+
+// The request pricer resolves the model candidates, tier and multipliers once.
+// Only the completed monetary amounts are kept by a cache billing decision.
+type openAIUsagePricer struct {
+	service *OpenAIGatewayService
+	input   *OpenAIRecordUsageInput
+	ctx     context.Context
+
+	models                []string
+	responseModels        []string
+	baselineChannelPriced bool
+	responseChannelPriced bool
+
+	pricingAt       time.Time
+	serviceTier     string
+	multiplier      float64
+	baseMultiplier  float64
+	imageMultiplier float64
+	videoMultiplier float64
+	longContextGate *bool
+	modelExempt     bool
+	freeFast        bool
+}
+
+type openAIUsageSettlement struct {
+	usage                                 OpenAIUsage
+	cost                                  *CostBreakdown
+	priced                                bool
+	customerCostDetails                   *CustomerCostDetails
+	rateMultiplier, accountRateMultiplier float64
+	accountStatsCost                      *float64
+}
+
+func (s *OpenAIGatewayService) openAIUsageBillingModels(ctx context.Context, input *OpenAIRecordUsageInput) []string {
+	result := input.Result
+	// Use the rewrite captured during forwarding, never current key settings:
+	// skipped endpoints and policy changes after admission retain their price.
+	requestedBillingModel := input.OriginalModel
+	if input.APIKeyMappedModel != "" {
+		requestedBillingModel = input.APIKeyMappedModel
+	}
+	channelBillingModel := input.ChannelMappedModel
+	if !input.ChannelMappingApplied && channelBillingModel == input.OriginalModel {
+		// An unchanged channel field is the audit alias, not an explicit price
+		// override. Do not resurrect its price when the key target is unpriced.
+		channelBillingModel = requestedBillingModel
+	}
+	resultBillingModel := result.Model
+	if !input.ChannelMappingApplied && result.Model == input.OriginalModel {
+		resultBillingModel = requestedBillingModel
+	}
+	billingModel := forwardResultBillingModel(resultBillingModel, result.UpstreamModel)
+	if result.BillingModel != "" {
+		billingModel = strings.TrimSpace(result.BillingModel)
+	}
+	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" &&
+		((input.APIKeyMappedModel != "" && input.ChannelMappingApplied) || input.ChannelMappedModel != input.OriginalModel) {
+		billingModel = input.ChannelMappedModel
+	}
+	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
+		billingModel = requestedBillingModel
+	}
+	billingModels := usageBillingModelCandidates(
+		billingModel,
+		result.BillingModel,
+		channelBillingModel,
+		requestedBillingModel,
+		result.UpstreamModel,
+		resultBillingModel,
+	)
+	return s.filterCNProviderBillingModelCandidates(ctx, input.Account, input.APIKey, billingModels)
+}
+
+func (s *OpenAIGatewayService) newOpenAIUsagePricer(ctx context.Context, input *OpenAIRecordUsageInput, billingAccount *Account) *openAIUsagePricer {
+	ctx = withModelBillingConfig(ctx, s.settingService)
+	apiKey, result := input.APIKey, input.Result
+	// Get rate multiplier
+	multiplier := 1.0
+	if s.cfg != nil {
+		multiplier = s.cfg.DefaultUsageRateMultiplier()
+	}
+	if apiKey.GroupID != nil && apiKey.Group != nil {
+		multiplier = s.ResolveUserGroupRateMultiplier(ctx, input.User.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
+	}
+	// Account-side group multiplier is independent from RateMultiplier (which
+	// only changes account cost statistics). A value of 5 offsets a 0.2x group
+	// for this account and restores a 1.0x user charge.
+	multiplier *= input.Account.UserGroupRateMultiplier()
+	// token 倍率叠加高峰因子（token 计费含图片 token，图片按次倍率不受影响）。
+	// 高峰因子按请求级 PricingAt 现算（与利润门 D 同源同刻，跨峰谷请求不中途
+	// 变价）；未装配 PricingAt 的路径回退记录时刻，保持既有行为。不并入上面的
+	// Resolve，以免污染 user:group 倍率缓存。
+	baseMultiplier := multiplier
+	pricingAt := openAIUsagePricingAt(input)
+	multiplier, imageMultiplier := computePeakAwareMultipliers(apiKey, baseMultiplier, pricingAt)
+	videoMultiplier := resolveVideoRateMultiplier(apiKey, baseMultiplier)
+	if result.MiniMaxH3BaseCost != nil && apiKey.Group != nil {
+		videoMultiplier = math.Max(0, apiKey.Group.RateMultiplier)
+	}
+
+	models := s.openAIUsageBillingModels(ctx, input)
+	tier := strings.TrimSpace(optionalStringValue(result.ServiceTier))
+	p := &openAIUsagePricer{
+		service: s, input: input, ctx: ctx, models: models, pricingAt: pricingAt,
+		serviceTier: tier, baseMultiplier: baseMultiplier, multiplier: multiplier,
+		imageMultiplier: imageMultiplier, videoMultiplier: videoMultiplier,
+		longContextGate: openAILongContextBillingGate(billingAccount),
+		modelExempt:     openAISubscriptionLongContextExempt(billingAccount, result),
+		freeFast:        groupBillsOpenAIFastAtStandard(apiKey, billingAccount, tier),
+	}
+	baseline := firstUsageBillingModel(models)
+	response := responseModelBillingDeclaration(input.BillingModelSource, result.UpstreamResponseModel,
+		result.UpstreamResponseModelConflict, result.ImageCount > 0 || result.VideoCount > 0 ||
+			result.WebSearchCalls > 0 || result.AudioUsage != nil || result.SearchCount > 0)
+	if response != "" && !strings.EqualFold(response, baseline) {
+		if identified, configured := s.hasIdentifiedOpenAIResponsePricing(ctx, response, apiKey); identified {
+			p.responseModels = s.filterCNProviderBillingModelCandidates(ctx, input.Account, apiKey, usageBillingModelCandidates(response))
+			p.responseChannelPriced = configured
+			p.baselineChannelPriced = s.resolveOpenAIChannelPricing(ctx, baseline, apiKey) != nil
+		}
+	}
+	return p
+}
+
+func (p *openAIUsagePricer) cost(models []string, tokens UsageTokens, tier string) (*CostBreakdown, error) {
+	return p.service.calculateOpenAIRecordUsageCost(p.ctx, p.input.Result, p.input.APIKey, models,
+		p.multiplier, p.imageMultiplier, p.videoMultiplier, p.baseMultiplier, tokens, tier,
+		p.longContextGate, p.modelExempt, p.pricingAt)
+}
+
+func (p *openAIUsagePricer) quote(usage OpenAIUsage, certify bool) (*openAIUsageSettlement, error) {
+	input := p.input
+	result := input.Result
+	models := p.models
+	tokens := usage.billingUsageTokens()
+	cost, err := p.cost(models, tokens, p.serviceTier)
+	priced := err == nil && cost != nil && !cost.missingTokenRates
+	if err != nil {
+		if certify || !isUsagePricingUnavailableError(err) || p.service.cfg.IsSecondary() {
+			return nil, err
+		}
+		logger.L().With(
+			zap.String("component", "service.openai_gateway"),
+			zap.Strings("billing_models", models),
+			zap.String("requested_model", input.OriginalModel),
+			zap.String("mapped_model", input.ChannelMappedModel),
+			zap.String("upstream_model", result.UpstreamModel),
+			zap.Int64("api_key_id", input.APIKey.ID),
+			zap.Int64("account_id", input.Account.ID),
+		).Warn("openai_usage.pricing_missing_record_zero_cost", zap.Error(err))
+		cost = &CostBreakdown{BillingMode: string(BillingModeToken)}
+	}
+	if certify && !certifiedCacheTokenCost(cost) {
+		return nil, errCacheBillingTariff
+	}
+	if len(p.responseModels) > 0 {
+		candidate, candidateErr := p.cost(p.responseModels, tokens, p.serviceTier)
+		if candidateErr == nil && responseModelBillingAdoptable(cost, candidate, p.baselineChannelPriced, p.responseChannelPriced) {
+			if certify && !certifiedCacheTokenCost(candidate) {
+				return nil, errCacheBillingTariff
+			}
+			if !certify {
+				logResponseModelBillingApplied("service.openai_gateway", input.Account, result.RequestID,
+					firstUsageBillingModel(models), firstUsageBillingModel(p.responseModels), cost, candidate)
+			}
+			models, cost = p.responseModels, candidate
+			priced = !candidate.missingTokenRates
+		}
+	}
+
+	// Preserve the served tier's base and the Standard customer charge separately.
+	var customerCostDetails *CustomerCostDetails
+	if p.freeFast {
+		standard, standardErr := p.cost(models, tokens, "")
+		if standardErr != nil && (certify || !isUsagePricingUnavailableError(standardErr)) {
+			return nil, standardErr
+		}
+		if certify && !certifiedCacheTokenCost(standard) {
+			return nil, errCacheBillingTariff
+		}
+		if standardErr == nil && cost != nil && standard != nil {
+			cost.ActualCost = standard.ActualCost
+			customerCostDetails = newFreeFastCustomerCostDetails(standard, p.multiplier*costModelBillingMultiplier(standard))
+			if customerCostDetails != nil && normalizeBillingServiceTier(p.serviceTier) == "ultrafast" {
+				customerCostDetails.FreeFast = false
+				customerCostDetails.FreeUltrafast = true
+			}
+		}
+	}
+	if cost != nil && result.HeaderTimeoutRetries > 0 {
+		// A submitted header-timeout attempt may already have been billed by the
+		// upstream. Charge the caller one successful-request unit per retry and
+		// include the same amount in the account cost statistics.
+		factor := 1 + float64(result.HeaderTimeoutRetries)
+		cost.TotalCost *= factor
+		cost.ActualCost *= factor
+		if customerCostDetails != nil {
+			customerCostDetails.Multiplier *= factor
+			customerCostDetails.ActualCost *= factor
+		}
+	}
+	rate := p.multiplier
+	if cost == nil || cost.BillingMode != string(BillingModeToken) {
+		if isGrokVideoUsageResult(result, models) {
+			rate = p.videoMultiplier
+		} else if result.ImageCount > 0 {
+			rate = p.imageMultiplier
+		}
+	}
+	return &openAIUsageSettlement{usage: usage, cost: cost, priced: priced, customerCostDetails: customerCostDetails,
+		rateMultiplier: rate * costModelBillingMultiplier(cost), accountRateMultiplier: input.Account.BillingRateMultiplier()}, nil
+}
+
+func (s *OpenAIGatewayService) openAIUsageForSettlement(ctx context.Context, input *OpenAIRecordUsageInput) (*openAIUsageSettlement, *OpenAIRecordUsageInput, error) {
+	result := input.Result
+	// A definite staging fallback may already own both complete quotes. Use
+	// its original quote for the raw buckets emitted to the client.
+	if d := result.CacheBilling; d != nil && (d.Applied || d.quote.matchesUsage(result.Usage, d)) {
+		return d.quote.forSettlement(input, d)
+	}
+	account, err := resolveCredentialAccount(ctx, s.accountRepo, input.Account)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isGrokVideoUsageResult(result, nil) {
+		ApplyOpenAIImageBillingResolution(result)
+	}
+	logServiceTierBillingDowngrade("service.openai_gateway", input.Account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(account, result))
+	usage := result.Usage
+	if excelBPSCacheCreationBilledAsInput(input.Account, result) {
+		usage.CacheCreationInputTokens = 0
+		usage.CacheCreation5mTokens, usage.CacheCreation1hTokens = 0, 0
+		usage.CacheCreation30mInputTokens, usage.CacheCreation12hInputTokens = 0, 0
+	}
+	p := s.newOpenAIUsagePricer(ctx, input, account)
+	charge, err := p.quote(usage, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	// For an unchanged/fallback decision the ordinary upstream calculation
+	// just ran here. Enrich only the persistence copy, and only with a real
+	// price; the legacy missing-price zero row is not an upstream estimate.
+	if d := result.CacheBilling; d != nil {
+		stored := *d
+		stored.UpstreamBaseCost = nil
+		if provenCacheBillingRaw(d, result.Usage) {
+			charge.accountStatsCost = p.accountStatsCost(usage.billingUsageTokens(), charge, true)
+			if charge.priced && validCacheBillingAmount(charge.cost.TotalCost) {
+				base := charge.cost.TotalCost
+				stored.UpstreamBaseCost = &base
+			}
+		}
+		record, recordedResult := *input, *result
+		recordedResult.CacheBilling = &stored
+		record.Result = &recordedResult
+		return charge, &record, nil
+	}
+	charge.accountStatsCost = p.accountStatsCost(usage.billingUsageTokens(), charge, false)
+	return charge, input, nil
 }
 
 // hasIdentifiedOpenAIResponsePricing 判断上游自报的响应模型是否可以作为计费基准，
@@ -826,6 +891,16 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCost(
 		input.Group = apiKey.Group
 		input.ReasoningEffort = reasoningEffort
 		input.Resolver = s.resolver
+	}
+	if book, ok := ctx.Value(cacheBillingPriceBookKey{}).(cacheBillingPriceBook); ok {
+		price := book.get(ctx, s, apiKey, billingModel, pricingAt)
+		if price.err != nil {
+			return nil, price.err
+		}
+		if input.Resolver == nil {
+			return s.billingService.directTokenCost(input, price.direct), nil
+		}
+		input.Resolved = price.resolved
 	}
 	return s.billingService.CalculateCostUnified(input)
 }
@@ -1047,8 +1122,13 @@ func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, 
 	if s.resolver == nil || apiKey == nil || apiKey.Group == nil {
 		return nil
 	}
-	gid := apiKey.Group.ID
-	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, Group: apiKey.Group})
+	var resolved *ResolvedPricing
+	if book, ok := ctx.Value(cacheBillingPriceBookKey{}).(cacheBillingPriceBook); ok {
+		resolved = book.get(ctx, s, apiKey, billingModel, time.Time{}).resolved
+	} else {
+		gid := apiKey.Group.ID
+		resolved = s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, Group: apiKey.Group})
+	}
 	if resolved.Source == PricingSourceGroup || resolved.Source == PricingSourceChannel {
 		return resolved
 	}

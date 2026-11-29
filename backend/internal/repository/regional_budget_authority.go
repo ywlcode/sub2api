@@ -7,6 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/regional"
 	"github.com/Wei-Shaw/sub2api/internal/regional/ledger"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // NewRegionalFundsAuthorities installs mandatory authoritative scope checks.
@@ -28,9 +29,9 @@ func NewRegionalFundsAuthorities(db *sql.DB, guard func(context.Context, *sql.Tx
 	primary.CloseScope = func(ctx context.Context, tx *sql.Tx, l regional.Lease, spent regional.Amount) error {
 		return scope.Close(ctx, tx, "grant:"+l.LeaseID, spent)
 	}
-	verify := regionalScopedPricingVerifier("grant:", func(ctx context.Context, tx *sql.Tx, e ledger.Event) error {
+	verify := regionalScopedPricingVerifier("grant:", ledger.PricingVerifier(func(ctx context.Context, tx *sql.Tx, e ledger.Event) error {
 		return scope.Charge(ctx, tx, "grant:"+e.Usage.LeaseID, e)
-	})
+	}))
 	holds := &ledger.PrimaryRequests{DB: db}
 	holds.Funding = regionalBalanceFunding
 	holds.Authorize = func(ctx context.Context, tx *sql.Tx, r ledger.Reservation) error {
@@ -40,15 +41,17 @@ func NewRegionalFundsAuthorities(db *sql.DB, guard func(context.Context, *sql.Tx
 		if err := guard(ctx, tx); err != nil {
 			return err
 		}
-		return scope.Reserve(ctx, tx, "request:"+r.RequestID, r.UserID, r.APIKeyID, r.AccountID, r.Maximum, r.AdmittedAt)
+		return scope.reserve(ctx, tx, "request:"+r.RequestID, r.UserID, r.APIKeyID, r.AccountID, r.Maximum, r.AdmittedAt, r.CachePolicy)
 	}
-	holds.SettleScope = regionalScopedPricingVerifier("request:", func(ctx context.Context, tx *sql.Tx, e ledger.Event) error {
+	settleRequest := func(ctx context.Context, tx *sql.Tx, e ledger.Event) error {
 		id := "request:" + e.Usage.EventID
 		if err := scope.Charge(ctx, tx, id, e); err != nil {
 			return err
 		}
 		return scope.Close(ctx, tx, id, e.Usage.Charge)
-	})
+	}
+	holds.SettleScope = regionalScopedPricingVerifier("request:", ledger.PricingVerifier(settleRequest))
+	holds.SettleCacheScope = regionalScopedPricingVerifier("request:", ledger.PrimaryCachePricingVerifier(settleRequest))
 	holds.CancelScope = func(ctx context.Context, tx *sql.Tx, r ledger.Reservation) error {
 		return scope.Close(ctx, tx, "request:"+r.RequestID, 0)
 	}
@@ -71,8 +74,7 @@ func regionalBalanceFunding(ctx context.Context, tx *sql.Tx, user, key int64) (b
 
 // Platform and billing metadata come from the durable allocation, never from a key's group
 // after an administrator moved it or a subscription expired during the request.
-func regionalScopedPricingVerifier(prefix string, scope ledger.VerifyEvent) ledger.VerifyEvent {
-	verify := ledger.PricingVerifier(scope)
+func regionalScopedPricingVerifier(prefix string, verify ledger.VerifyEvent) ledger.VerifyEvent {
 	return func(ctx context.Context, tx *sql.Tx, event ledger.Event) error {
 		if err := verify(ctx, tx, event); err != nil {
 			return err
@@ -92,6 +94,46 @@ func regionalScopedPricingVerifier(prefix string, scope ledger.VerifyEvent) ledg
 		if n != 1 {
 			return ledger.ErrConflict
 		}
+		if event.CacheBilling != nil {
+			return recordRegionalCacheDecision(ctx, tx, event)
+		}
 		return nil
 	}
+}
+
+// Store the same snapshot format as ordinary usage logs. Money in the event
+// and in SQL always uses the exact regional price quantum.
+func recordRegionalCacheDecision(ctx context.Context, tx *sql.Tx, e ledger.Event) error {
+	d := e.CacheBilling
+	raw := service.OpenAIUsage{
+		InputTokens: int(e.InputTokens + e.CacheReadTokens + e.CacheCreationTokens), OutputTokens: int(e.OutputTokens),
+		CacheReadKnown: d.CacheReadKnown, CacheReadInputTokens: int(e.CacheReadTokens), CacheCreationInputTokens: int(e.CacheCreationTokens),
+		CacheCreation30mInputTokens: int(d.CacheCreation30mTokens), CacheCreation12hInputTokens: int(d.CacheCreation12hTokens),
+	}
+	effective := raw
+	effective.CacheReadInputTokens = int(d.EffectiveCacheReadTokens)
+	simulated := int(d.SimulatedCacheReadTokens)
+	basis := float64(d.UpstreamCharge) / 1e9
+	log := service.UsageLog{CacheBilling: &service.CacheBillingDecision{
+		Version: d.Version, Policy: d.Policy, ChannelID: d.ChannelID, ChannelRevision: d.ChannelRevision, AccountID: e.Usage.AccountID, Algorithm: d.Algorithm,
+		Upstream: raw, Effective: effective, SimulatedCacheReadTokens: &simulated, Applied: true, UpstreamBaseCost: &basis,
+	}}
+	snapshot, err := log.MarshalCacheBilling()
+	if err != nil {
+		return err
+	}
+	amount, err := ledger.USD(d.UpstreamCharge)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE usage_logs SET cache_billing=jsonb_set($3::jsonb,'{upstream_base_cost}',to_jsonb($4::numeric)),account_stats_cost=$4::numeric,
+		cache_creation_30m_tokens=$5,cache_creation_12h_tokens=$6 WHERE request_id=$1 AND api_key_id=$2`, e.Usage.EventID, e.Usage.APIKeyID, string(snapshot), amount, d.CacheCreation30mTokens, d.CacheCreation12hTokens)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return ledger.ErrConflict
+	}
+	return err
 }

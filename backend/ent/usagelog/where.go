@@ -2685,6 +2685,16 @@ func CacheTTLOverriddenNEQ(v bool) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldNEQ(FieldCacheTTLOverridden, v))
 }
 
+// CacheBillingIsNil applies the IsNil predicate on the "cache_billing" field.
+func CacheBillingIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldCacheBilling))
+}
+
+// CacheBillingNotNil applies the NotNil predicate on the "cache_billing" field.
+func CacheBillingNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldCacheBilling))
+}
+
 // CustomerCostDetailsIsNil applies the IsNil predicate on the "customer_cost_details" field.
 func CustomerCostDetailsIsNil() predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldIsNull(FieldCustomerCostDetails))

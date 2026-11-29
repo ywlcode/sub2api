@@ -14,16 +14,15 @@ const (
 )
 
 type upstreamPromptCacheShadowSnapshot struct {
-	loadedAt          time.Time
-	channelsByAccount map[int64]int64
+	loadedAt time.Time
+	accounts map[int64]UpstreamChannelPromptCacheShadowAccount
 }
 
 func (v *upstreamPromptCacheShadowSnapshot) fresh() bool {
 	return v != nil && time.Since(v.loadedAt) < upstreamPromptCacheShadowPolicyTTL
 }
 
-// This is independent of model pricing and gateway scheduling. An unavailable
-// policy disables diagnostics only; it must never reject a user's request.
+// An unavailable policy falls back to upstream usage and skips observation.
 type upstreamPromptCacheShadowPolicy struct {
 	snapshot  atomic.Pointer[upstreamPromptCacheShadowSnapshot]
 	refreshMu sync.Mutex
@@ -34,15 +33,29 @@ func (p *upstreamPromptCacheShadowPolicy) invalidate() {
 	p.snapshot.Store(&upstreamPromptCacheShadowSnapshot{})
 }
 
-// PromptCacheShadowChannelForAccount skips observation for this request unless
-// a fresh snapshot already enables the account.
-func (s *ChannelService) PromptCacheShadowChannelForAccount(ctx context.Context, accountID int64) int64 {
+// PromptCacheBillingSupported reports whether this node can resolve local
+// upstream channel policies. Replicas forward eligible requests to the primary.
+func (s *ChannelService) PromptCacheBillingSupported() bool {
+	if s == nil || s.siteReplica.Load() {
+		return false
+	}
+	_, ok := s.repo.(UpstreamChannelPromptCacheShadowRepository)
+	return ok
+}
+
+// PromptCachePolicyForAccount snapshots the selected upstream attempt's policy.
+// max_cache requires prediction even when observe is false. A missing or expired
+// snapshot returns the upstream default immediately while one refresh runs.
+func (s *ChannelService) PromptCachePolicyForAccount(ctx context.Context, accountID int64) (channelID int64, observe bool, mode string, revision int64) {
 	if s == nil || accountID < 1 || s.siteReplica.Load() {
-		return 0
+		return 0, false, PromptCacheBillingModeUpstream, 0
 	}
 	p := &s.promptCacheShadowPolicy
 	if v := p.snapshot.Load(); v.fresh() {
-		return v.channelsByAccount[accountID]
+		if a, ok := v.accounts[accountID]; ok {
+			return a.ChannelID, a.Observe, a.Mode, a.Revision
+		}
+		return 0, false, PromptCacheBillingModeUpstream, 0
 	}
 	if r, ok := s.repo.(UpstreamChannelPromptCacheShadowRepository); ok && p.refreshMu.TryLock() {
 		// Claim the refresh before starting a goroutine so misses never queue.
@@ -50,6 +63,15 @@ func (s *ChannelService) PromptCacheShadowChannelForAccount(ctx context.Context,
 			defer p.refreshMu.Unlock()
 			p.refreshLocked(ctx, r)
 		}()
+	}
+	return 0, false, PromptCacheBillingModeUpstream, 0
+}
+
+// PromptCacheShadowChannelForAccount serves callers that only log observations.
+func (s *ChannelService) PromptCacheShadowChannelForAccount(ctx context.Context, accountID int64) int64 {
+	id, observe, _, _ := s.PromptCachePolicyForAccount(ctx, accountID)
+	if observe {
+		return id
 	}
 	return 0
 }
@@ -84,17 +106,25 @@ func (p *upstreamPromptCacheShadowPolicy) refreshLocked(ctx context.Context, r U
 		err = context.DeadlineExceeded
 	}
 	if err == nil {
-		next.channelsByAccount = make(map[int64]int64, len(accounts))
+		next.accounts = make(map[int64]UpstreamChannelPromptCacheShadowAccount, len(accounts))
 		for _, a := range accounts {
-			if a.AccountID > 0 && a.ChannelID > 0 {
-				next.channelsByAccount[a.AccountID] = a.ChannelID
+			if a.AccountID <= 0 || a.ChannelID <= 0 {
+				continue
 			}
+			if a.Mode == "" && a.Revision == 0 {
+				// Legacy observation loaders supplied only the two IDs.
+				a.Observe = true
+				a.Mode = PromptCacheBillingModeUpstream
+			} else if !validPromptCacheBillingMode(a.Mode) || a.Revision < 1 {
+				continue
+			}
+			next.accounts[a.AccountID] = a
 		}
 	}
 	// Cache failures as empty snapshots for the same TTL. Invalidation discards
 	// either result if the policy changed while the query was running.
 	if p.snapshot.CompareAndSwap(before, next) && err != nil {
-		slog.Warn("prompt cache channel policy unavailable; observation skipped", "error", err)
+		slog.Warn("prompt cache channel policy unavailable; using upstream usage", "error", err)
 	}
 }
 

@@ -180,6 +180,8 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
 	var finalResp *apicompat.AnthropicResponse
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/messages", false, convertedBillingRequest{reasoningEffort: reasoningEffort})
+	var evidence convertedAnthropicEvidence
 	var usage ClaudeUsage
 	resultWithUsage := func() *OpenAIForwardResult {
 		result := &OpenAIForwardResult{RequestID: requestID, UpstreamHeaders: resp.Header,
@@ -240,12 +242,14 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		observeAnthropicUpstreamResponseModel(c, []byte(payload))
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			wire.reject("invalid_upstream_event")
 			continue
 		}
 		capturePromptCacheShadowResponseUsage(resp, event.Type, payload)
 		if event.Type == "error" {
 			return resultWithUsage(), writeNativeAnthropicSemanticFailure(c, []byte(payload), originalModel)
 		}
+		evidence.observe(wire, event.Type, payload, &usage)
 		streamStatus.observe(&event, payload)
 		terminalSeen = terminalSeen || event.Type == "message_stop"
 
@@ -279,6 +283,9 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		}
 	}
 
+	if !terminalSeen {
+		wire.reject("missing_upstream_terminal")
+	}
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		writeChatCompletionsError(c, http.StatusBadGateway, failure.errType, failure.message)
@@ -302,7 +309,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if respBytes, err := json.Marshal(ccResp); err == nil {
 		respBytes = reverseToolNamesIfPresent(c, respBytes)
-		c.Data(http.StatusOK, "application/json; charset=utf-8", respBytes)
+		c.Data(http.StatusOK, "application/json; charset=utf-8", wire.json(respBytes, APIProtocolChatCompletions))
 	} else {
 		c.JSON(http.StatusOK, ccResp)
 	}
@@ -345,6 +352,7 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
+	c.Writer.Header().Del("Content-Length")
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
 	c.Writer.Header().Set("Connection", "keep-alive")
@@ -356,6 +364,8 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
 
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/messages", true, convertedBillingRequest{reasoningEffort: reasoningEffort})
+	var evidence convertedAnthropicEvidence
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	firstChunk := true
@@ -426,6 +436,9 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 		sse, err := apicompat.ChatChunkToSSE(chunk)
 		if err != nil {
 			return false
+		}
+		if chunk.Usage != nil {
+			sse = wire.sse(sse, APIProtocolChatCompletions)
 		}
 		out := reverseToolNamesIfPresentString(c, sse)
 		if _, err := fmt.Fprint(c.Writer, out); err != nil {
@@ -499,6 +512,7 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 		observeAnthropicUpstreamResponseModel(c, []byte(payload))
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			wire.reject("invalid_upstream_event")
 			continue
 		}
 		capturePromptCacheShadowResponseUsage(resp, event.Type, payload)
@@ -509,6 +523,7 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 			return resultWithUsage(), writeNativeAnthropicSemanticFailure(c, []byte(payload), originalModel)
 		}
 		terminalSeen = terminalSeen || event.Type == "message_stop"
+		evidence.observe(wire, event.Type, payload, &usage)
 		streamStatus.observe(&event, payload)
 
 		// Forward received usage regardless of the client stream_options.
@@ -521,6 +536,9 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	}
 
 	streamStatus.clientDisconnected = clientDisconnected
+	if !terminalSeen {
+		wire.reject("missing_upstream_terminal")
+	}
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		if !clientDisconnected {

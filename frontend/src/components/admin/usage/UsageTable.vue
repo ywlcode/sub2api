@@ -553,6 +553,11 @@
             <span class="text-gray-400">{{ t('usage.userBilled') }}</span>
             <span class="font-semibold text-green-400">${{ tooltipData?.actual_cost?.toFixed(8) || '0.00000000' }}</span>
           </div>
+          <UsageCacheBillingDetail
+            v-if="showCacheBilling && !observerMode && tooltipData"
+            :decision="tooltipData.cache_billing"
+            :show-cache-rate="showCacheRate"
+          />
           <!-- Account billing (separated from user billing) -->
           <template v-if="showAccountBilling">
             <div class="flex items-center justify-between gap-6 border-t border-gray-700 pt-1.5">
@@ -579,6 +584,7 @@
 <script setup lang="ts">
 import { computed, ref, inject, onUnmounted } from 'vue'
 import { useWindowSize } from '@vueuse/core'
+import UsageCacheBillingDetail from './UsageCacheBillingDetail.vue'
 import UsageDetailPopover from './UsageDetailPopover.vue'
 import UsageApiKeyName from './UsageApiKeyName.vue'
 import UsageTimingDialog from './UsageTimingDialog.vue'
@@ -643,17 +649,18 @@ import IpGeoCell from '@/components/common/IpGeoCell.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { fetchBatch, getEntry } from '@/utils/ipGeoLookup'
 import { userVisibleUpstreamResponseModel } from '@/utils/upstreamResponseModel'
-import type { AdminUsageLog, CustomerCacheCostKind } from '@/types'
+import type { AdminUsageLog, FullAdminUsageLog, CustomerCacheCostKind } from '@/types'
 import { customerCostSnapshot, customerCostsUnknown, customerCachePrices, type CostComponent } from '@/utils/customerCostDetails'
 import type { Column } from '@/components/common/types'
 
 interface Props {
-  data: AdminUsageLog[]
+  data: FullAdminUsageLog[]
   loading?: boolean
   columns: Column[]
   serverSideSort?: boolean
   defaultSortKey?: string
   defaultSortOrder?: 'asc' | 'desc'
+  showCacheBilling?: boolean
   showAccountBilling?: boolean
   enableTimingDetails?: boolean
   /** Current admin ID for the shared feature notice; omitted on user/observer pages. */
@@ -774,7 +781,7 @@ const copyUpstreamRequestId = (upstreamRequestId: string) =>
 // Tooltip state - cost
 const tooltipVisible = ref(false)
 const tooltipAnchor = ref<DOMRect | null>(null)
-const tooltipData = ref<AdminUsageLog | null>(null)
+const tooltipData = ref<FullAdminUsageLog | null>(null)
 const customerSnapshot = computed(() => customerCostSnapshot(tooltipData.value))
 const customerCostsUnavailable = computed(() => customerCostsUnknown(tooltipData.value))
 const cachePrices = computed(() => customerCachePrices(tooltipData.value))
@@ -903,7 +910,7 @@ onUnmounted(cancelHide)
 
 const hideTooltip = () => { tooltipVisible.value = false; tooltipData.value = null }
 const hideTokenTooltip = () => { tokenTooltipVisible.value = false; tokenTooltipData.value = null }
-const showTooltip = (event: Event, row: AdminUsageLog) => {
+const showTooltip = (event: Event, row: FullAdminUsageLog) => {
   cancelHide()
   hideTokenTooltip()
   tooltipAnchor.value = (event.currentTarget as HTMLElement).getBoundingClientRect()

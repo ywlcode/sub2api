@@ -72,6 +72,7 @@ func (s *OpenAIGatewayService) newStreamHeaderWriter(c *gin.Context, upstream ht
 		if s.responseHeaderFilter != nil {
 			responseheaders.WriteFilteredHeaders(c.Writer.Header(), upstream, s.responseHeaderFilter)
 		}
+		c.Writer.Header().Del("Content-Length")
 		c.Writer.Header().Set("Content-Type", "text/event-stream")
 		c.Writer.Header().Set("Cache-Control", "no-cache")
 		c.Writer.Header().Set("Connection", "keep-alive")
@@ -340,8 +341,13 @@ func (s *OpenAIGatewayService) scanCCStream(
 	startTime time.Time,
 	emit func(*apicompat.ChatCompletionsChunk),
 	writePassthroughError func([]byte, int),
+	wires ...*convertedCacheWire,
 ) ccStreamScanState {
 	var st ccStreamScanState
+	var wire *convertedCacheWire
+	if len(wires) > 0 {
+		wire = wires[0]
+	}
 	var pendingData strings.Builder
 	stagingEvent := false
 	eventBytes := 0
@@ -411,6 +417,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			continue
 		}
 		if payload == "[DONE]" {
+			wire.chatTerminal("[DONE]")
 			st.SawDone = true
 			break
 		}
@@ -424,6 +431,28 @@ func (s *OpenAIGatewayService) scanCCStream(
 		if u := extractCCStreamUsage(payload); u != nil {
 			mergeOpenAIProtectionUsageEvidence(st.Usage, u)
 			st.Usage = *u
+		}
+		if wire != nil && !wire.rejected {
+			if gjson.Get(payload, "error").IsObject() {
+				wire.reject("unsuccessful_terminal")
+			}
+			choices := gjson.Get(payload, "choices").Array()
+			wire.observeID(gjson.Get(payload, "id").String())
+			wire.chatChoices(choices)
+			node := gjson.Get(payload, "usage")
+			if node.Exists() && node.Type != gjson.Null && !node.IsObject() {
+				wire.reject("invalid_upstream_usage")
+			}
+			if node.IsObject() {
+				// A progressive count in a content chunk can be superseded.
+				// Only a finish chunk or the final usage-only chunk proves usage.
+				if len(choices) == 0 || choices[0].Get("finish_reason").String() != "" {
+					wire.check([]byte(payload), APIProtocolChatCompletions, "chat.completion.chunk", st.Usage)
+				}
+			}
+			if wire.hasUsage && len(choices) > 0 && choices[0].Get("finish_reason").String() == "" {
+				wire.reject("nonterminal_chat_usage")
+			}
 		}
 		markOpenAICyberPolicyEvent(c, []byte(payload), resp.StatusCode, &st.Usage)
 		if clientPayload, status, matched := rewriteOpenAIForbiddenErrorForClient(c, account, []byte(payload), 0); matched {
@@ -470,6 +499,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 			st.Err = resetErr
 		}
 	}
+	if !st.SawDone {
+		wire.reject("missing_upstream_terminal")
+	}
 	return st
 }
 
@@ -487,6 +519,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	resp *http.Response,
 	account *Account,
 	writeError compatErrorWriter,
+	wires ...*convertedCacheWire,
 ) (*apicompat.ChatCompletionsResponse, OpenAIUsage, error) {
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
@@ -508,6 +541,16 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		MarkResponseCommitted(c)
 		writeError(c, status, gjson.GetBytes(clientBody, "error.type").String(), gjson.GetBytes(clientBody, "error.message").String())
 		return nil, usage, errOpenAIErrorPassthroughForwarded
+	}
+	if len(wires) > 0 && wires[0] != nil {
+		wire := wires[0]
+		if gjson.GetBytes(respBody, "error").IsObject() {
+			wire.reject("unsuccessful_terminal")
+		}
+		wire.observeID(gjson.GetBytes(respBody, "id").String())
+		wire.check(respBody, APIProtocolChatCompletions, "json", usage)
+		wire.chatChoices(gjson.GetBytes(respBody, "choices").Array())
+		wire.chatTerminal("json")
 	}
 	respBody, err = normalizeMistralChatResponse(account, respBody, true)
 	if err != nil {
@@ -537,4 +580,213 @@ func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, 
 			"message": message,
 		},
 	})
+}
+
+// convertedCacheWire carries the original usage evidence to the one converted
+// frame that exposes it. The gateway's observed usage and the billing decision
+// have independent lifetimes.
+type convertedCacheWire struct {
+	ctx          context.Context
+	c            *gin.Context
+	result       OpenAIForwardResult
+	raw          OpenAIUsage
+	terminal     string
+	rejected     bool
+	hasUsage     bool
+	chatFinish   bool
+	messageStart bool
+	sourceModels upstreamResponseModelObserver
+}
+
+type convertedBillingRequest struct {
+	serviceTier     *string
+	reasoningEffort *string
+}
+
+func newConvertedCacheWire(c *gin.Context, resp *http.Response, model, billingModel, upstreamModel, endpoint string, stream bool, meta ...convertedBillingRequest) *convertedCacheWire {
+	ctx := cacheBillingResponseContext(c, resp)
+	if !cacheBillingProjectionEnabled(ctx) {
+		return nil
+	}
+	w := &convertedCacheWire{
+		ctx: ctx,
+		c:   c,
+		result: OpenAIForwardResult{
+			Model: model, BillingModel: billingModel, UpstreamModel: upstreamModel,
+			UpstreamEndpoint: endpoint, Stream: stream,
+			UpstreamHeaders: resp.Header, RequestID: resp.Header.Get("x-request-id"),
+		},
+	}
+	if len(meta) > 0 {
+		w.result.ServiceTier = meta[0].serviceTier
+		w.result.ReasoningEffort = meta[0].reasoningEffort
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		w.reject("upstream_status")
+	}
+	return w
+}
+
+func (w *convertedCacheWire) reject(reason string) {
+	if w != nil && !w.rejected {
+		w.rejected = true
+		disableCacheBilling(w.ctx, reason)
+	}
+}
+
+func (w *convertedCacheWire) check(body []byte, protocol, event string, raw OpenAIUsage) {
+	if w == nil || w.rejected {
+		return
+	}
+	if w.hasUsage && w.raw != raw {
+		w.reject("conflicting_upstream_usage")
+		return
+	}
+	if !checkCacheBillingWireUsage(w.ctx, body, protocol, event, raw) {
+		w.reject("invalid_upstream_usage")
+		return
+	}
+	w.raw, w.hasUsage = raw, true
+}
+
+func (w *convertedCacheWire) observeID(id string) {
+	if id == "" {
+		return
+	}
+	if w.result.ResponseID != "" && w.result.ResponseID != id {
+		w.reject("conflicting_response_identity")
+		return
+	}
+	w.result.ResponseID = id
+}
+
+// Hosted tools and media can have charges outside the converted token counts.
+func (w *convertedCacheWire) observeResponses(event *apicompat.ResponsesStreamEvent) {
+	if w == nil || w.rejected {
+		return
+	}
+	observe := func(item *apicompat.ResponsesOutput) {
+		switch item.Type {
+		case "web_search_call", "x_search_call", "image_generation_call":
+			w.reject("ineligible_result")
+		}
+	}
+	if event.Item != nil {
+		observe(event.Item)
+	}
+	if event.Response != nil {
+		w.observeID(event.Response.ID)
+		w.sourceModels.Observe(event.Response.Model, isOpenAICompatResponsesTerminalEvent(event.Type))
+		for i := range event.Response.Output {
+			observe(&event.Response.Output[i])
+		}
+	}
+}
+
+func (w *convertedCacheWire) responsesTerminal(body []byte, event string, raw OpenAIUsage) {
+	if w == nil || w.rejected {
+		return
+	}
+	if !openAIProtectionSuccessfulTerminal(body, event) || gjson.GetBytes(body, "response.error").IsObject() {
+		w.reject("unsuccessful_terminal")
+		return
+	}
+	w.check(body, APIProtocolResponses, event, raw)
+	w.terminal = event
+}
+
+// A finish reason proves that the choices actually ended successfully. A bare
+// [DONE] or a converter's default stop reason cannot supply this evidence.
+func (w *convertedCacheWire) chatChoices(choices []gjson.Result) {
+	// Both downstream converters deliver one choice. An aggregate usage for
+	// multiple alternatives cannot be attributed to the one exposed result.
+	if len(choices) > 1 {
+		w.reject("ambiguous_chat_choices")
+		return
+	}
+	for _, choice := range choices {
+		switch choice.Get("finish_reason").String() {
+		case "":
+		case "stop", "tool_calls", "function_call":
+			if !cacheWireUniqueObject(choice) {
+				w.reject("invalid_upstream_event")
+			}
+			w.chatFinish = true
+		default:
+			w.reject("unsuccessful_terminal")
+		}
+	}
+}
+
+func (w *convertedCacheWire) chatTerminal(event string) {
+	if w == nil || w.rejected {
+		return
+	}
+	if !w.hasUsage || !w.chatFinish {
+		w.reject("missing_terminal_usage")
+		return
+	}
+	w.terminal = event
+}
+
+func (w *convertedCacheWire) wireResult() *OpenAIForwardResult {
+	if w == nil || w.rejected || !w.hasUsage || w.terminal == "" {
+		return nil
+	}
+	w.result.ClientDisconnect = OpenAIHeaderWaitDisconnected(w.c) || w.c.Request != nil && w.c.Request.Context().Err() != nil
+	w.result.Usage = w.raw
+	w.result.UpstreamTerminalEvent = w.terminal
+	applyObservedUpstreamResponseModel(w.c, &w.result)
+	w.result.UpstreamResponseModelConflict = w.result.UpstreamResponseModelConflict || w.sourceModels.Conflict()
+	w.result.UpstreamResponseServiceTier = observedUpstreamResponseServiceTier(w.c)
+	return &w.result
+}
+
+func (w *convertedCacheWire) json(body []byte, protocol string) []byte {
+	if result := w.wireResult(); result != nil {
+		projected := rewriteCacheBillingClientUsage(w.ctx, body, protocol, w.raw, result)
+		if !bytes.Equal(body, projected) {
+			w.c.Writer.Header().Del("Content-Length")
+		}
+		return projected
+	}
+	return body
+}
+
+func (w *convertedCacheWire) writeJSON(c *gin.Context, body any, protocol string) {
+	if w != nil && w.terminal != "" && !w.rejected {
+		if encoded, err := json.Marshal(body); err == nil {
+			c.Data(http.StatusOK, "application/json; charset=utf-8", w.json(encoded, protocol))
+			return
+		}
+	}
+	c.JSON(http.StatusOK, body)
+}
+
+func (w *convertedCacheWire) sse(sse, protocol string) string {
+	if result := w.wireResult(); result != nil {
+		return rewriteCacheBillingClientSSE(w.ctx, sse, protocol, w.raw, result)
+	}
+	return sse
+}
+
+func (w *convertedCacheWire) messagesSSE(sse string, event apicompat.AnthropicStreamEvent) string {
+	if w == nil || w.rejected {
+		return sse
+	}
+	switch event.Type {
+	case "message_start":
+		if w.messageStart || event.Message == nil || event.Message.Usage.InputTokens != 0 ||
+			event.Message.Usage.CacheReadInputTokens != 0 || event.Message.Usage.CacheCreationInputTokens != 0 || event.Message.Usage.OutputTokens != 0 {
+			w.reject("conflicting_message_start_usage")
+		}
+		w.messageStart = true
+	case "message_delta":
+		if !w.messageStart || event.Usage == nil {
+			w.reject("missing_cumulative_message_usage")
+			return sse
+		}
+		return w.sse(sse, APIProtocolAnthropic)
+	}
+	return sse
 }

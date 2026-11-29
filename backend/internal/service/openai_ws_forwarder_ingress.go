@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
+	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -597,6 +598,27 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 	hooks, finishShadow := s.wrapPromptCacheShadowHooks(c, account, hooks)
 	defer finishShadow()
+	return s.proxyResponsesWebSocketTurns(ctx, c, clientConn, account, token, firstClientMessage, hooks)
+}
+
+func checkOpenAIWSCacheBillingUsage(ctx context.Context, frame []byte, event, responseID string, raw OpenAIUsage, earlyUsage bool) bool {
+	if !cacheBillingProjectionEnabled(ctx) {
+		return false
+	}
+	if earlyUsage {
+		disableCacheBilling(ctx, "nonterminal_client_usage")
+		return false
+	}
+	wireID, unambiguous := openaiwsv2.FrameResponseID(frame, true)
+	if id := gjson.GetBytes(frame, "response.id"); !unambiguous || wireID != responseID || id.Type != gjson.String || id.Str == "" || id.Str != responseID {
+		disableCacheBilling(ctx, "conflicting_or_missing_response_identity")
+		return false
+	}
+	return checkCacheBillingWireUsage(ctx, frame, APIProtocolResponses, event, raw)
+}
+
+// proxyResponsesWebSocketTurns runs the session with its admitted turn hooks.
+func (s *OpenAIGatewayService) proxyResponsesWebSocketTurns(ctx context.Context, c *gin.Context, clientConn *coderws.Conn, account *Account, token string, firstClientMessage []byte, hooks *OpenAIWSIngressHooks) (returnErr error) {
 	agentRecovery := newOpenAIWSAgentRecovery(s, ctx, c)
 	ctx = context.WithValue(ctx, openAIWSAgentRecoveryKey{}, agentRecovery)
 	defer agentRecovery.abort()
@@ -1521,6 +1543,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					grokCacheIdentity,
 					turn,
 					writeClientMessage,
+					hooks,
 				)
 			}
 			if bridgeErr != nil && isOpenAIWSSessionPreempted(ctx) {
@@ -1969,6 +1992,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		responseID := ""
 		usage := OpenAIUsage{}
 		usageObserved := false
+		billingCtx := hooks.cacheBillingContext(ctx, turn)
+		billingEnabled := cacheBillingProjectionEnabled(billingCtx)
+		earlyUsage := false
+		var cacheDecision *CacheBillingDecision
 		imageCounter := newOpenAIImageOutputCounter()
 		var firstTokenMs *int
 		var firstEventMs *int
@@ -2000,6 +2027,33 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				mappedModelBytes = []byte(mappedModel)
 			}
 		}
+		terminalResult := func(terminalEvent string) *OpenAIForwardResult {
+			return &OpenAIForwardResult{
+				RequestID:                     responseID,
+				Usage:                         usage,
+				CacheBilling:                  cacheDecision,
+				UsageUnavailable:              smartStrict && !usageObserved,
+				ImageCount:                    imageCounter.Count(),
+				Model:                         originalModel,
+				UpstreamModel:                 mappedModel,
+				UpstreamResponseModel:         responseModelObserver.Model(),
+				UpstreamResponseModelConflict: responseModelObserver.Conflict(),
+				UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
+				ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(payload)),
+				ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(payload, mappedModel, originalModel), payload, mappedModel),
+				RequestedReasoningEffort:      requestedReasoningEffort,
+				Stream:                        reqStream,
+				OpenAIWSMode:                  true,
+				UpstreamTerminalEvent:         terminalEvent,
+				ResponseHeaders:               lease.HandshakeHeaders(),
+				Duration:                      requesttiming.Now(ctx).Sub(turnStart),
+				FirstTokenMs:                  firstTokenMs,
+				FirstUpstreamEventMs:          firstEventMs,
+				FirstActualContentMs:          firstActualContentMs,
+				FirstActualContentKind:        firstActualContentKind,
+				UpstreamProtocol:              "ws",
+			}
+		}
 		defer func() {
 			if smartStrict && forwardErr != nil && forwardResult == nil {
 				forwardResult = &OpenAIForwardResult{
@@ -2027,6 +2081,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					wroteDownstream,
 				)
 			}
+			rawFrame := upstreamMessage
 			if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 				upstreamMessage = normalized
 			}
@@ -2034,7 +2089,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 			if hooks != nil && hooks.ObserveUpstreamResponse != nil && (eventType == "response.completed" || eventType == "response.done") {
-				hooks.ObserveUpstreamResponse(turn, upstreamMessage)
+				hooks.ObserveUpstreamResponse(turn, rawFrame)
 			}
 			if responseID == "" && eventResponseID != "" {
 				responseID = eventResponseID
@@ -2200,6 +2255,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			isTerminalEvent := isOpenAIWSTerminalEvent(eventType)
 			if isTerminalEvent {
+				lease.conn.settledResponses.rememberTerminal(rawFrame)
 				terminalEventCount++
 			}
 			if firstTokenMs == nil && openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx))(eventType, upstreamMessage) {
@@ -2230,6 +2286,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				// 仍要按未改写的原始 payload 判定账号状态，这正是
 				// sanitizeOpenAICapacityShedErrorCodeForClient 注释里写明的前提。
 				clientMessage := upstreamMessage
+				if billingEnabled && (eventType == "response.completed" || eventType == "response.done") {
+					if checkOpenAIWSCacheBillingUsage(billingCtx, rawFrame, eventType, responseID, usage, earlyUsage) {
+						metadata := terminalResult(eventType)
+						clientMessage = rewriteCacheBillingClientUsage(billingCtx, clientMessage, APIProtocolResponses, usage, metadata)
+						cacheDecision = metadata.CacheBilling
+					}
+				}
 				if eventType == "error" || eventType == "response.failed" {
 					if clientRuleMatched {
 						clientMessage = ruleClientMessage
@@ -2260,6 +2323,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					}
 				} else {
 					wroteDownstream = true
+					if billingEnabled && !earlyUsage {
+						earlyUsage = cacheWireEarlyResponsesUsage(clientMessage, eventType)
+					}
 					markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
 				}
 			}
@@ -2299,31 +2365,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						clientDisconnected,
 					)
 				}
-				imageCount := imageCounter.Count()
-				result := &OpenAIForwardResult{
-					RequestID:                     responseID,
-					Usage:                         usage,
-					UsageUnavailable:              smartStrict && !usageObserved,
-					ObservedUsageOnError:          smartStrict && usageObserved,
-					Model:                         originalModel,
-					UpstreamModel:                 mappedModel,
-					UpstreamResponseModel:         responseModelObserver.Model(),
-					UpstreamResponseModelConflict: responseModelObserver.Conflict(),
-					UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
-					ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(payload)),
-					ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(payload, mappedModel, originalModel), payload, mappedModel),
-					RequestedReasoningEffort:      requestedReasoningEffort,
-					Stream:                        reqStream,
-					OpenAIWSMode:                  true,
-					UpstreamTerminalEvent:         terminalEvent,
-					ResponseHeaders:               lease.HandshakeHeaders(),
-					Duration:                      requesttiming.Now(ctx).Sub(turnStart),
-					FirstTokenMs:                  firstTokenMs,
-					FirstUpstreamEventMs:          firstEventMs,
-					FirstActualContentMs:          firstActualContentMs,
-					FirstActualContentKind:        firstActualContentKind,
-					UpstreamProtocol:              "ws",
-				}
+				result := terminalResult(terminalEvent)
+				result.ObservedUsageOnError = smartStrict && usageObserved
 				applyOpenAIQueueTiming(result, turnArrivedAt, turnStart, turnStart, "ws_frame_ctx_pool", "pre_final_forward")
 				replayInput := replayCollector.Items()
 				if account.IsOpenAIOAuthLike() && lease.initializedWithoutWebSearch() {
@@ -2334,8 +2377,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					result.wsReplayInput = replayInput
 					result.wsReplayInputExists = true
 				}
-				if imageCount > 0 {
-					result.ImageCount = imageCount
+				if result.ImageCount > 0 {
 					result.ImageSize = imageSizeTier
 					result.ImageInputSize = imageInputSize
 					result.ImageOutputSizes = imageCounter.Sizes()
@@ -2824,6 +2866,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				return err
 			}
 			forcePreferredConn = true
+		}
+		if sessionLease != nil && !sessionLease.conn.settledResponses.reusable() {
+			if forcePreferredConn {
+				return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "please reconnect with complete context", errOpenAIWSResponseHistoryFull)
+			}
+			resetSessionLease(true)
 		}
 		if sessionLease == nil {
 			acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, turnRetry > 0)

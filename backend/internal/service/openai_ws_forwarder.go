@@ -258,6 +258,8 @@ type OpenAIWSIngressHooks struct {
 	// is immutable and can be read after the callback, including on a later turn.
 	ObserveUpstreamRequest  func(turn int, payload []byte, routingHeaders ...http.Header)
 	ObserveUpstreamResponse func(turn int, payload []byte)
+	// CacheBillingContext binds only the specified upstream turn's billing attempt.
+	CacheBillingContext func(ctx context.Context, turn int) context.Context
 	// ClientLifecycleContext is the request context before an ingress lease
 	// adds its independent cancellation signal. Downstream writes bind to it
 	// so shutdown and disconnect cancellation remain direct during lease loss.
@@ -302,6 +304,13 @@ type OpenAIWSIngressHooks struct {
 	// that must be written into the upstream response.create frame.
 	MapRequestModel func(turn int, originalModel string) (string, error)
 	AfterTurn       func(turn int, result *OpenAIForwardResult, turnErr error)
+}
+
+func (h *OpenAIWSIngressHooks) cacheBillingContext(ctx context.Context, turn int) context.Context {
+	if h == nil || h.CacheBillingContext == nil || turn < 1 {
+		return nil
+	}
+	return h.CacheBillingContext(ctx, turn)
 }
 
 func (h *OpenAIWSIngressHooks) forcedReasoningEffort() string {

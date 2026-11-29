@@ -16,6 +16,10 @@ import (
 type RegionalBudgetScope struct{}
 
 func (s RegionalBudgetScope) Reserve(ctx context.Context, tx *sql.Tx, id string, user, key, account int64, maximum regional.Amount, admitted time.Time) error {
+	return s.reserve(ctx, tx, id, user, key, account, maximum, admitted, nil)
+}
+
+func (s RegionalBudgetScope) reserve(ctx context.Context, tx *sql.Tx, id string, user, key, account int64, maximum regional.Amount, admitted time.Time, policy *ledger.CachePolicy) error {
 	amount, err := ledger.USD(maximum)
 	if err != nil {
 		return err
@@ -26,7 +30,7 @@ func (s RegionalBudgetScope) Reserve(ctx context.Context, tx *sql.Tx, id string,
 	var oldUser, oldKey, oldAccount, oldMaximum int64
 	err = tx.QueryRowContext(ctx, "SELECT user_id,api_key_id,account_id,maximum FROM regional_budget_allocations WHERE allocation_id=$1 FOR UPDATE", id).Scan(&oldUser, &oldKey, &oldAccount, &oldMaximum)
 	if err == nil {
-		if oldUser != user || oldKey != key || oldAccount != account || oldMaximum != int64(maximum) {
+		if oldUser != user || oldKey != key || oldAccount != account || oldMaximum != int64(maximum) || policy != nil {
 			return ledger.ErrConflict
 		}
 		return nil
@@ -68,7 +72,18 @@ func (s RegionalBudgetScope) Reserve(ctx context.Context, tx *sql.Tx, id string,
 	}
 	var platform, accountType string
 	var accountUnitRates bool
-	if err = tx.QueryRowContext(ctx, `SELECT platform,type,COALESCE(rate_multiplier,1)=1 AND COALESCE(group_rate_multiplier,1)=1 FROM accounts WHERE id=$1 AND status='active' AND schedulable AND deleted_at IS NULL FOR UPDATE`, account).Scan(&platform, &accountType, &accountUnitRates); err != nil {
+	accountQuery := `SELECT platform,type,COALESCE(rate_multiplier,1)=1 AND COALESCE(group_rate_multiplier,1)=1 FROM accounts WHERE id=$1 AND status='active' AND schedulable AND deleted_at IS NULL`
+	accountArgs := []any{account}
+	if policy != nil {
+		// Confirm the producer's frozen policy in the existing account-lock
+		// query. Completion never looks up the channel's current settings.
+		accountQuery += ` AND platform='openai' AND EXISTS(SELECT 1 FROM upstream_channel_bindings b JOIN upstream_channels c ON c.id=b.channel_id WHERE b.account_id=$1 AND c.id=$2 AND c.revision=$3 AND c.prompt_cache_billing_mode=$4)`
+		accountArgs = append(accountArgs, policy.ChannelID, policy.ChannelRevision, policy.Policy)
+	}
+	if err = tx.QueryRowContext(ctx, accountQuery+" FOR UPDATE", accountArgs...).Scan(&platform, &accountType, &accountUnitRates); err != nil {
+		if policy != nil && errors.Is(err, sql.ErrNoRows) {
+			return ledger.ErrCachePolicyUnavailable
+		}
 		return err
 	}
 	if !accountUnitRates {
@@ -173,6 +188,19 @@ func (s RegionalBudgetScope) Charge(ctx context.Context, tx *sql.Tx, id string, 
 	if err != nil {
 		return err
 	}
+	accountAmount := amount
+	if d := e.CacheBilling; d != nil {
+		// Dual events are exclusive to one primary request allocation, closed
+		// atomically below settlement. The upstream quota consumes the raw
+		// quote inside the original maximum, even if the customer pays less.
+		if id != "request:"+e.Usage.EventID || d.UpstreamCharge < e.Usage.Charge || d.UpstreamCharge > regional.Amount(maximum-spent) {
+			return ledger.ErrConflict
+		}
+		accountAmount, err = ledger.USD(d.UpstreamCharge)
+		if err != nil {
+			return err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, "UPDATE api_keys SET quota_used=quota_used+$2::numeric,usage_5h=usage_5h+CASE WHEN window_5h_start<=$3 THEN $2::numeric ELSE 0 END,usage_1d=usage_1d+CASE WHEN window_1d_start<=$3 THEN $2::numeric ELSE 0 END,usage_7d=usage_7d+CASE WHEN window_7d_start<=$3 THEN $2::numeric ELSE 0 END,updated_at=NOW() WHERE id=$1", key, amount, admitted); err != nil {
 		return err
 	}
@@ -181,7 +209,7 @@ func (s RegionalBudgetScope) Charge(ctx context.Context, tx *sql.Tx, id string, 
 			return err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE accounts SET extra=COALESCE(extra,'{}'::jsonb)||jsonb_build_object('quota_used',COALESCE((extra->>'quota_used')::numeric,0)+$2::numeric,'quota_daily_used',COALESCE((extra->>'quota_daily_used')::numeric,0)+CASE WHEN (extra->>'quota_daily_start')::timestamptz<=$3 THEN $2::numeric ELSE 0 END,'quota_weekly_used',COALESCE((extra->>'quota_weekly_used')::numeric,0)+CASE WHEN (extra->>'quota_weekly_start')::timestamptz<=$3 THEN $2::numeric ELSE 0 END),updated_at=NOW() WHERE id=$1 AND type IN ('apikey','bedrock')`, account, amount, admitted); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE accounts SET extra=COALESCE(extra,'{}'::jsonb)||jsonb_build_object('quota_used',COALESCE((extra->>'quota_used')::numeric,0)+$2::numeric,'quota_daily_used',COALESCE((extra->>'quota_daily_used')::numeric,0)+CASE WHEN (extra->>'quota_daily_start')::timestamptz<=$3 THEN $2::numeric ELSE 0 END,'quota_weekly_used',COALESCE((extra->>'quota_weekly_used')::numeric,0)+CASE WHEN (extra->>'quota_weekly_start')::timestamptz<=$3 THEN $2::numeric ELSE 0 END),updated_at=NOW() WHERE id=$1 AND type IN ('apikey','bedrock')`, account, accountAmount, admitted); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE user_platform_quotas SET daily_usage_usd=daily_usage_usd+CASE WHEN daily_window_start<=$4 THEN $3::numeric ELSE 0 END,weekly_usage_usd=weekly_usage_usd+CASE WHEN weekly_window_start<=$4 THEN $3::numeric ELSE 0 END,monthly_usage_usd=monthly_usage_usd+CASE WHEN monthly_window_start<=$4 THEN $3::numeric ELSE 0 END,updated_at=NOW() WHERE user_id=$1 AND platform=$2 AND deleted_at IS NULL", user, platform, amount, admitted); err != nil {

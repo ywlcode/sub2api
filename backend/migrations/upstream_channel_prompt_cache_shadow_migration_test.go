@@ -28,7 +28,8 @@ func TestUpstreamChannelPromptCacheShadowMigration(t *testing.T) {
 
 // This uses only session-local temporary tables on an explicitly supplied test
 // server. It never starts Docker or modifies an application schema.
-func TestUpstreamChannelPromptCacheShadowMigrationPostgres(t *testing.T) {
+func channelMigrationTestDB(t *testing.T) (context.Context, *sql.DB) {
+	t.Helper()
 	dsn := os.Getenv("UPSTREAM_CHANNEL_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		dsn = os.Getenv("SUB2API_TEST_POSTGRES_DSN")
@@ -37,13 +38,18 @@ func TestUpstreamChannelPromptCacheShadowMigrationPostgres(t *testing.T) {
 		t.Skip("set UPSTREAM_CHANNEL_TEST_POSTGRES_DSN to a disposable PostgreSQL fixture")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	_, err = db.ExecContext(ctx, `CREATE TEMP TABLE accounts(id BIGINT PRIMARY KEY);
+	return ctx, db
+}
+
+func TestUpstreamChannelPromptCacheShadowMigrationPostgres(t *testing.T) {
+	ctx, db := channelMigrationTestDB(t)
+	_, err := db.ExecContext(ctx, `CREATE TEMP TABLE accounts(id BIGINT PRIMARY KEY);
 SET search_path TO pg_temp;
 CREATE TEMP TABLE usage_logs(id BIGINT PRIMARY KEY, actual_cost NUMERIC, input_tokens BIGINT);
 INSERT INTO usage_logs VALUES(1, 0.123456, 1234)`)
@@ -111,4 +117,47 @@ INSERT INTO usage_logs VALUES(1, 0.123456, 1234)`)
 	var usageAfter string
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT jsonb_agg(to_jsonb(u) ORDER BY id)::text FROM usage_logs u`).Scan(&usageAfter))
 	require.Equal(t, usageBefore, usageAfter)
+}
+
+func TestUpstreamChannelPromptCacheBillingMigrationPostgres(t *testing.T) {
+	ctx, db := channelMigrationTestDB(t)
+	_, err := db.ExecContext(ctx, `CREATE TEMP TABLE upstream_channels(
+		id bigint PRIMARY KEY, prompt_cache_shadow_enabled boolean NOT NULL DEFAULT false,
+		revision bigint NOT NULL DEFAULT 1);
+		SET search_path TO pg_temp;
+		INSERT INTO upstream_channels VALUES (1,true,4),(2,false,9)`)
+	require.NoError(t, err)
+	content, err := FS.ReadFile("397_upstream_channel_prompt_cache_billing_mode.sql")
+	require.NoError(t, err)
+	apply := func() {
+		t.Helper()
+		_, err := db.ExecContext(ctx, string(content))
+		require.NoError(t, err)
+	}
+	check := func(id, revision int64, observe bool, mode string) {
+		t.Helper()
+		var rev int64
+		var logging bool
+		var policy string
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT revision,prompt_cache_shadow_enabled,prompt_cache_billing_mode FROM upstream_channels WHERE id=$1`, id).Scan(&rev, &logging, &policy))
+		require.Equal(t, revision, rev)
+		require.Equal(t, observe, logging)
+		require.Equal(t, mode, policy)
+	}
+	apply()
+	check(1, 4, true, "upstream")
+	check(2, 9, false, "upstream")
+	_, err = db.ExecContext(ctx, `INSERT INTO upstream_channels(id) VALUES(3);
+		UPDATE upstream_channels SET prompt_cache_billing_mode='max_cache',revision=revision+1 WHERE id=2;
+		UPDATE upstream_channels SET prompt_cache_shadow_enabled=true,revision=revision+1 WHERE id=2`)
+	require.NoError(t, err)
+	apply()
+	check(1, 4, true, "upstream")
+	check(2, 11, true, "max_cache")
+	check(3, 1, false, "upstream")
+	for _, invalid := range []any{nil, "", "MAX_CACHE", "discount"} {
+		_, err := db.ExecContext(ctx, `UPDATE upstream_channels SET prompt_cache_billing_mode=$1 WHERE id=2`, invalid)
+		require.Error(t, err, "invalid billing mode %v", invalid)
+	}
+	check(2, 11, true, "max_cache")
 }

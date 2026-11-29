@@ -74,9 +74,15 @@ const upstreamOperationsCohort = `accounts_config AS (
 ), cohort AS (
  SELECT * FROM accounts_config WHERE ($4='' OR key=$4) AND ($5::bigint=0 OR id=$5)
 )`
-const upstreamOperationsBase = `WITH ` + upstreamOperationsCohort + `, scoped AS (
+
+var upstreamOperationsBase = `WITH ` + upstreamOperationsCohort + `, scoped AS (
  SELECT u.*,COALESCE(c.key,'unknown:account_missing') AS upstream_key,
  COALESCE(c.attribution,'account_missing') AS attribution,c.name AS account_name,c.updated_at AS config_updated_at,c.deleted,
+ ` + usageLogUpstreamInputTokensSQL("u") + ` AS upstream_input_tokens,
+ ` + usageLogUpstreamOutputTokensSQL("u") + ` AS upstream_output_tokens,
+ ` + usageLogUpstreamCacheReadTokensSQL("u") + ` AS upstream_cache_read_tokens,
+ ` + usageLogUpstreamCacheReadKnownSQL("u") + ` AS upstream_cache_read_known,
+ ` + usageLogUpstreamCacheCreationTokensSQL("u") + ` AS upstream_cache_creation_tokens,
  COALESCE(NULLIF(u.requested_model,''),u.model) AS public_model
  FROM usage_logs u LEFT JOIN accounts_config c ON c.id=u.account_id
  WHERE u.created_at >= $1 AND u.created_at < $2 AND ($5::bigint=0 OR u.account_id=$5)
@@ -84,19 +90,26 @@ const upstreamOperationsBase = `WITH ` + upstreamOperationsCohort + `, scoped AS
  AND ($7='' OR CASE $8 WHEN 'public' THEN COALESCE(NULLIF(u.requested_model,''),u.model) WHEN 'recorded' THEN u.model WHEN 'upstream' THEN u.upstream_model END=$7)
 ), priced AS (
  SELECT *,
- CASE WHEN stream AND first_token_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR input_tokens>0 OR output_tokens>0 OR cache_read_tokens>0 OR cache_creation_tokens>0) THEN first_token_ms END AS ttft,
- CASE WHEN duration_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR input_tokens>0 OR output_tokens>0 OR cache_read_tokens>0 OR cache_creation_tokens>0) THEN duration_ms END AS measured_duration
+ CASE WHEN stream AND first_token_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR upstream_input_tokens>0 OR upstream_output_tokens>0 OR upstream_cache_read_tokens>0 OR upstream_cache_creation_tokens>0) THEN first_token_ms END AS ttft,
+ CASE WHEN duration_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR upstream_input_tokens>0 OR upstream_output_tokens>0 OR upstream_cache_read_tokens>0 OR upstream_cache_creation_tokens>0) THEN duration_ms END AS measured_duration
  FROM scoped
 )`
 
 var upstreamOperationsAggregate = `count(*) AS requests,
+ COALESCE(sum(upstream_input_tokens),0) AS input_tokens,
+ COALESCE(sum(upstream_output_tokens),0) AS output_tokens,
+ COALESCE(sum(upstream_cache_creation_tokens),0) AS cache_creation_tokens,
+ COALESCE(sum(upstream_cache_read_tokens) FILTER(WHERE upstream_cache_read_known),0) AS cache_read_tokens,
+ COALESCE(sum(upstream_input_tokens+upstream_output_tokens),0) AS total_tokens,
+ count(*) FILTER(WHERE upstream_cache_read_known) AS cache_read_known_requests,
+ count(*) FILTER(WHERE NOT upstream_cache_read_known) AS cache_read_unknown_requests,
  count(*) FILTER(WHERE attribution='current_config') AS attributed_requests,
  count(*) FILTER(WHERE attribution<>'current_config') AS unknown_upstream_requests,
  count(*) FILTER(WHERE billing_type=1) AS subscription_requests,
  count(*) FILTER(WHERE deleted) AS deleted_account_requests,
  count(*) FILTER(WHERE ttft IS NOT NULL) AS samples,
  count(*) FILTER(WHERE stream AND ttft IS NULL) AS unknown_samples,
- count(*) FILTER(WHERE actual_cost=0 AND total_cost=0 AND COALESCE(account_stats_cost,0)=0 AND input_tokens=0 AND output_tokens=0 AND cache_read_tokens=0 AND cache_creation_tokens=0) AS unmetered_zero_records,
+ count(*) FILTER(WHERE actual_cost=0 AND total_cost=0 AND COALESCE(account_stats_cost,0)=0 AND upstream_input_tokens=0 AND upstream_output_tokens=0 AND COALESCE(upstream_cache_read_tokens,0)=0 AND upstream_cache_creation_tokens=0) AS unmetered_zero_records,
  percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) AS p50_ms,
  percentile_cont(.9) WITHIN GROUP(ORDER BY ttft) AS p90_ms,
  percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) AS p95_ms,

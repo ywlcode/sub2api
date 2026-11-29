@@ -1,10 +1,12 @@
 package service
 
 import (
+	"encoding/json"
 	"fmt"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 )
 
 const (
@@ -103,6 +105,8 @@ func ApplyLegacyRequestFields(requestType RequestType, fallbackStream bool, fall
 }
 
 type UsageLog struct {
+	// CacheBilling is private billing evidence. Only the durable event and full admin DTO serialize it.
+	CacheBilling        *CacheBillingDecision `json:"-"`
 	CustomerCostDetails *CustomerCostDetails
 	// Platform snapshots the concrete upstream provider at request time. Empty is unknown legacy data.
 	Platform      string
@@ -227,6 +231,37 @@ type UsageLog struct {
 	Account      *Account
 	Group        *Group
 	Subscription *UserSubscription
+}
+
+// MarshalCacheBilling returns nil for historical/upstream-only rows. The decision
+// owns its versioned encoding, including counter presence and raw cost precision.
+func (u *UsageLog) MarshalCacheBilling() ([]byte, error) {
+	if u.CacheBilling == nil {
+		return nil, nil
+	}
+	if u.CacheBilling.Version != 1 || u.CacheBilling.Policy != PromptCacheBillingModeMaxCache {
+		return nil, ErrUsageBillingEventVersion
+	}
+	if err := u.CacheBilling.validateSnapshot(); err != nil {
+		return nil, err
+	}
+	return json.Marshal(u.CacheBilling)
+}
+
+func (u *UsageLog) UnmarshalCacheBilling(raw []byte) error {
+	if raw == nil {
+		u.CacheBilling = nil
+		return nil
+	}
+	var decision CacheBillingDecision
+	if err := json.Unmarshal(raw, &decision); err != nil {
+		return err
+	}
+	if decision.Version != 1 {
+		return ErrUsageBillingEventVersion
+	}
+	u.CacheBilling = &decision
+	return nil
 }
 
 func (u *UsageLog) TotalTokens() int {

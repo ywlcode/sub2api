@@ -67,6 +67,9 @@ func (s *SiteStore) importEvent(ctx context.Context, tx *sql.Tx, p site.Peer, ev
 		if err = json.Unmarshal(event.Payload, &e); err != nil {
 			return nil, invalidSiteEvent(err)
 		}
+		if e.Version != service.UsageBillingEventLegacy || e.Usage.CacheBilling != nil {
+			return nil, invalidSiteEvent(service.ErrUsageBillingEventVersion)
+		}
 		c, u := &e.Command, &e.Usage
 		sourceRequestID := c.RequestID
 		if err = validateUsageBillingEvent(&e, service.UsageBillingEventKey{RequestID: c.RequestID, APIKeyID: c.APIKeyID}, c.RequestFingerprint); err != nil {
@@ -202,9 +205,27 @@ func validateSiteBillingFields(raw []byte) error {
 			return fmt.Errorf("missing site billing %s", name)
 		}
 	}
+	var version int
+	if err := json.Unmarshal(envelope["version"], &version); err != nil || version != service.UsageBillingEventLegacy {
+		return service.ErrUsageBillingEventVersion
+	}
 	var command map[string]json.RawMessage
 	if err := json.Unmarshal(envelope["command"], &command); err != nil {
 		return err
+	}
+	// A secondary can submit its ordinary local bill. Only the primary can
+	// authorize a cache discount. Reject a decision even in a v1 envelope or
+	// at a location an older decoder would silently ignore.
+	var usage map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["usage"], &usage); err != nil {
+		return err
+	}
+	for _, obj := range []map[string]json.RawMessage{envelope, command, usage} {
+		for name, value := range obj {
+			if (strings.EqualFold(name, "cache_billing") || strings.EqualFold(name, "CacheBilling")) && string(value) != "null" {
+				return service.ErrUsageBillingEventVersion
+			}
+		}
 	}
 	for _, name := range []string{"RequestID", "RequestFingerprint", "APIKeyID", "UserID", "AccountID", "BalanceCost", "SubscriptionCost", "APIKeyQuotaCost", "APIKeyRateLimitCost", "AccountQuotaCost", "PlatformQuotaCost"} {
 		if len(command[name]) == 0 || string(command[name]) == "null" {
@@ -218,6 +239,10 @@ func validateSiteBillingFields(raw []byte) error {
 // bill on the primary. It never creates auto-credit on a replica and does not
 // reset historical usage to the period in which delivery happened.
 func replaySiteDebit(ctx context.Context, tx *sql.Tx, e *service.UsageBillingEvent) error {
+	// Also protect the secondary's local overlay when reinstalling configuration.
+	if e.Version != service.UsageBillingEventLegacy || e.Usage.CacheBilling != nil {
+		return service.ErrUsageBillingEventVersion
+	}
 	c := &e.Command
 	if c.BalanceCost > 0 {
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET balance=balance-$1 WHERE id=$2`, c.BalanceCost, c.UserID); err != nil {

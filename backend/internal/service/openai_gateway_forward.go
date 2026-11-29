@@ -1687,15 +1687,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		defer func() { _ = resp.Body.Close() }()
 
+		responseCtx := ctx
 		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.RequestGateway().MaxLineSize > 0 {
 				maxLineSize = s.cfg.RequestGateway().MaxLineSize
 			}
+			responseCtx = captureResponsesToolBillingSource(ctx, resp, maxLineSize)
 			resp.Body = newResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize, requesttiming.ResponseContext(ctx, resp))
 		}
 
 		serviceTier := extractOpenAIServiceTierFromBody(body)
+		responseCtx = withResponsesBillingModels(responseCtx, billingModel, upstreamModel, serviceTier, reasoningEffort)
 		// 上游接受后只保留计费需要的标量，避免响应处理期间继续保活完整 input/tools map。
 		reqBody = nil
 
@@ -1712,9 +1715,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if reqStream {
 			c.Set(openAIStreamEncryptedRejectionContextKey, []byte(nil))
 			_ = takeOpenAIStreamInvalidEncryptedContent(c)
-			streamCtx := ctx
+			streamCtx := responseCtx
 			if account.Platform == PlatformOpenAI && !isControlledExperiment(ctx) {
-				streamCtx = context.WithValue(ctx, openAIEncryptedContentRecoveryContextKey{}, openAIEncryptedContentRecoveryPolicy{body: body, preciseRetryUsed: httpInvalidEncryptedContentRetryTried})
+				streamCtx = context.WithValue(responseCtx, openAIEncryptedContentRecoveryContextKey{}, openAIEncryptedContentRecoveryPolicy{body: body, preciseRetryUsed: httpInvalidEncryptedContentRetryTried})
 			}
 			streamResult, err := s.handleStreamingResponseWithReasoning(streamCtx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if phaseErr := openAIHTTPPhaseError(resp); phaseErr != nil {
@@ -1825,7 +1828,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageOutputSizes = streamResult.imageOutputSizes
 			searchCount = streamResult.searchCount
 		} else {
-			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+			nonStreamResult, err := s.handleNonStreamingResponse(responseCtx, resp, c, account, originalModel, upstreamModel)
 			if phaseErr := openAIHTTPPhaseError(resp); phaseErr != nil {
 				return nil, handleOpenAIHTTPPhaseError(c, account, phaseErr)
 			}

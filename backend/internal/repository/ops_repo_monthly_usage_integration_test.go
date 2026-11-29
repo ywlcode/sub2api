@@ -53,7 +53,7 @@ CREATE VIEW user_attribute_values AS SELECT id AS user_id, 1 AS attribute_id,
     END AS value FROM users;
 CREATE TABLE usage_logs AS SELECT id AS user_id, ' '::text AS requested_model, 'fixture-model' AS model,
     9 AS group_id, 21 AS input_tokens, 3 AS output_tokens, 5 AS cache_creation_tokens, 7 AS cache_read_tokens,
-    0.1000000001::numeric AS actual_cost, ts AS created_at, NULL::text AS platform
+    0.1000000001::numeric AS actual_cost, ts AS created_at, NULL::text AS platform, NULL::jsonb AS cache_billing
     FROM (VALUES ('2024-01-31 16:00Z'::timestamptz), ('2024-02-29 16:00Z'::timestamptz),
                  ('2024-04-30 16:00Z'::timestamptz)) days(ts) CROSS JOIN users;`)
 	require.NoError(t, err)
@@ -79,7 +79,12 @@ INSERT INTO usage_logs (user_id, model, created_at, platform, input_tokens, outp
     (1, 'fixture-model', '2024-02-29 16:00Z', 'openai',    3, 4, 5, 6, 9000000000.0000000001),
     (1, 'fixture-model', '2024-02-29 16:00Z', E'\tOpenAI ', 1, 2, 3, 4, 0.0000000002),
     (1, 'fixture-model', '2024-02-29 16:00Z', 'deepseek',  0, 0, 0, 0, 0),
-    (1, 'fixture-model', '2024-02-29 16:00Z', 'Lab-X/42', 1, 1, 1, 1, 1)`)
+    (1, 'fixture-model', '2024-02-29 16:00Z', 'Lab-X/42', 1, 1, 1, 1, 1);
+-- The provider read one cached token and the customer was billed for six.
+-- Both the detail and the department's OpenAI subtotal must use customer usage and cost.
+UPDATE usage_logs SET cache_billing = '{"upstream":{"total_input_tokens":14,"cache_read_tokens":1,
+    "cache_read_known":true,"cache_creation_tokens":5,"output_tokens":4},"upstream_base_cost":9000000007}'::jsonb
+WHERE user_id = 1 AND platform = 'openai'`)
 		require.NoError(t, err)
 		var spool bytes.Buffer
 		_, err = repo.snapshotMonthlyUsage(ctx, "2024-03-01", 0, &spool)

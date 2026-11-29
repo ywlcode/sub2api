@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -248,7 +249,7 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 }
 
 // handleNativeAnthropicBufferedResponse 处理非流式原生 Anthropic 响应：
-// 校验 JSON、解析 usage、透传响应头后原样回写（仅工具名反向还原）。
+// 从上游原文解析 usage，再处理客户端的工具名和计费展示。
 func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	ctx context.Context,
 	resp *http.Response,
@@ -287,14 +288,21 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	defer toolUsage.log(ctx, account, resp.Header.Get("x-request-id"))
 	usageNode := gjson.GetBytes(body, "usage")
 	usage := parseClaudeUsageNode(usageNode)
-	if shadow, _ := ctx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt); shadow != nil {
+	shadowCtx := ctx
+	if resp.Request != nil {
+		shadowCtx = resp.Request.Context()
+	}
+	if shadow, _ := shadowCtx.Value(promptCacheShadowContextKey{}).(*promptCacheShadowAttempt); shadow != nil {
 		shadow.captureNativeUsage(usageNode)
 	}
 	cyberUsage := claudeUsageToOpenAIUsage(usage)
 	if writeNativeCyberPolicyError(c, APIProtocolAnthropic, body, resp.StatusCode, &cyberUsage) {
 		return nil, errOpenAIErrorPassthroughForwarded
 	}
+	original := body
+	billing := newNativeMessagesCacheBilling(c, resp)
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
+		billing.reject("forced_cache_billing")
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)
 		if err != nil {
 			return nil, err
@@ -306,8 +314,6 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	body = reverseToolNamesIfPresent(c, body)
-	c.Data(resp.StatusCode, contentType, body)
 
 	result := &OpenAIForwardResult{
 		RequestID:                   resp.Header.Get("x-request-id"),
@@ -324,6 +330,9 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	}
 	result.Usage.NativeToolUsage = toolUsage.snapshot()
 	applyObservedUpstreamResponseModel(c, result)
+	body = billing.json(c, original, reverseToolNamesIfPresent(c, body), result)
+	c.Writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	c.Data(resp.StatusCode, contentType, body)
 	return result, nil
 }
 
@@ -342,6 +351,11 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	startTime time.Time,
 ) (result *OpenAIForwardResult, finalErr error) {
 	ctx = requesttiming.ResponseContext(ctx, resp)
+	billing := newNativeMessagesCacheBilling(c, resp)
+	shadowCtx := ctx
+	if resp.Request != nil {
+		shadowCtx = resp.Request.Context()
+	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -356,6 +370,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	if contentType == "" {
 		contentType = "text/event-stream"
 	}
+	c.Writer.Header().Del("Content-Length")
 	c.Header("Content-Type", contentType)
 	if c.Writer.Header().Get("Cache-Control") == "" {
 		c.Header("Cache-Control", "no-cache")
@@ -401,6 +416,17 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	}()
 
 	scanner := bufio.NewScanner(resp.Body)
+	// Keep each original delimiter for the client. The parser below still
+	// observes the same LF/CRLF-stripped data as bufio.ScanLines.
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			return i + 1, data[:i+1], nil
+		}
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	})
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.RequestGateway().MaxLineSize > 0 {
 		maxLineSize = s.cfg.RequestGateway().MaxLineSize
@@ -479,6 +505,40 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 		}
 		keepaliveTimer.Reset(keepaliveInterval)
 	}
+	writeFrame := func(frame string, terminal bool) {
+		if clientDisconnected {
+			return
+		}
+		if _, err := io.WriteString(w, frame); err != nil {
+			clientDisconnected = true
+			billing.reject("client_disconnected")
+			logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+			return
+		}
+		flusher.Flush()
+		requesttiming.OutputFlushed(ctx)
+		requesttiming.SSEEventFlushed(ctx)
+		if terminal {
+			requesttiming.TerminalFlushed(ctx, "message_stop")
+		}
+		lastDataAt = time.Now()
+		resetKeepaliveTimer()
+	}
+	flushPending := func() {
+		if billing != nil && billing.pending != "" {
+			writeFrame(billing.pending, false)
+			billing.pending = ""
+		}
+	}
+	defer func() {
+		if finalErr != nil {
+			billing.reject("incomplete_stream")
+			flushPending()
+			if result != nil {
+				result.ClientDisconnect = clientDisconnected
+			}
+		}
+	}()
 	inPartialEvent := false
 
 	for {
@@ -495,6 +555,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), nil
 			}
 			if ev.err != nil {
+				// A reset handler can write its own terminal error.
+				flushPending()
 				if sawTerminalEvent {
 					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), nil
 				}
@@ -517,7 +579,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					fmt.Errorf("stream read error: %w", ev.err)
 			}
 
-			line := ev.line
+			line, terminated := strings.CutSuffix(ev.line, "\n")
+			line = strings.TrimSuffix(line, "\r")
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				if !nativeArk {
@@ -537,14 +600,14 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 			// Relay only complete SSE events. A trailing event name or even
 			// valid JSON without its delimiter cannot establish completion or
 			// leave a partial frame in front of a locally generated reset error.
-			pendingLines = append(pendingLines, line)
+			pendingLines = append(pendingLines, ev.line)
 			pendingBytes += len(line) + 1
 			if pendingBytes > maxLineSize {
 				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 					fmt.Errorf("stream event exceeds size limit")
 			}
-			inPartialEvent = line != ""
-			if line != "" {
+			inPartialEvent = line != "" || !terminated
+			if inPartialEvent {
 				continue
 			}
 			payload := strings.Join(pendingData, "\n")
@@ -564,10 +627,16 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					}
 				}
 			}
+			billing.observe(pendingLines, pendingData, pendingEventName, payload, usage)
+			if billing != nil && billing.rejected {
+				flushPending()
+			}
 			// Classify complete multiline payloads before writing any original
 			// error frame. Audit retains the upstream evidence; clients see
 			// only the fixed Cyber message, regardless of platform.
 			if isCyberPolicyRejection([]byte(payload)) {
+				billing.reject("unsuccessful_terminal")
+				flushPending()
 				requesttiming.Output(ctx, false, false, "failed")
 				upstreamFailed = true
 				cyberUsage := claudeUsageToOpenAIUsage(usage)
@@ -582,7 +651,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					fmt.Errorf("upstream Anthropic stream returned a cyber policy error")
 			}
 			eventType := gjson.Get(payload, "type").String()
-			capturePromptCacheShadowNativeEvent(ctx, eventType, payload)
+			capturePromptCacheShadowNativeEvent(shadowCtx, eventType, payload)
 			validTerminal := gjson.Valid(payload) && eventType == "message_stop" && (pendingEventName == "" || pendingEventName == "message_stop")
 			if nativeArk && validTerminal && !volcengineAnthropicStopReasonKnown(stopReason) {
 				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
@@ -612,20 +681,28 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 			}
 
 			if !clientDisconnected {
-				restored := reverseToolNamesIfPresentString(c, strings.Join(pendingLines, "\n")+"\n")
-				if _, err := io.WriteString(w, restored); err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
-				} else {
-					// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
-					flusher.Flush()
-					requesttiming.OutputFlushed(ctx)
-					requesttiming.SSEEventFlushed(ctx)
-					if validTerminal {
-						requesttiming.TerminalFlushed(ctx, "message_stop")
+				frame := reverseToolNamesIfPresentString(c, strings.Join(pendingLines, ""))
+				switch {
+				case billing != nil && !billing.rejected && eventType == "message_delta":
+					billing.pending = frame
+				case billing != nil && !billing.rejected && validTerminal:
+					receipt := s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, false, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
+					receipt.Usage.NativeToolUsage = toolUsage.snapshot()
+					// Keep terminal metadata private to the quote. The shadow
+					// observer still receives its original result and counters.
+					raw := billing.raw
+					raw.NativeToolUsage = receipt.Usage.NativeToolUsage
+					meta := billing.metadata(c, receipt, "message_stop")
+					writeFrame(rewriteCacheBillingClientSSE(billing.ctx, billing.pending, APIProtocolAnthropic, raw, meta), false)
+					billing.pending = ""
+					writeFrame(frame, true)
+					receipt.ClientDisconnect = clientDisconnected
+					if meta.CacheBilling != nil && meta.CacheBilling.Applied {
+						return receipt, nil
 					}
-					lastDataAt = time.Now()
-					resetKeepaliveTimer()
+					billing.reject("client_usage_not_projected")
+				default:
+					writeFrame(frame, validTerminal)
 				}
 			}
 			pendingLines, pendingData, pendingEventName, pendingBytes = nil, nil, "", 0
@@ -661,8 +738,16 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				resetKeepaliveTimer()
 				continue
 			}
+			if billing != nil && billing.pending != "" {
+				billing.reject("nonfinal_message_delta")
+				flushPending()
+				if clientDisconnected {
+					continue
+				}
+			}
 			if _, err := fmt.Fprint(w, "event: ping\ndata: {\"type\": \"ping\"}\n\n"); err != nil {
 				clientDisconnected = true
+				billing.reject("client_disconnected")
 				logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during keepalive ping, continue draining upstream for usage: account=%d", account.ID)
 				continue
 			}

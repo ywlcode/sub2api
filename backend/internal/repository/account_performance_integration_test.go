@@ -30,17 +30,18 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 	since := now.Add(-60 * time.Minute)
 
 	type sample struct {
-		name        string
-		event       time.Time
-		recorded    time.Time
-		input       int
-		read        int
-		write       int
-		output      int
-		duration    int
-		ttft        int
-		traces      int
-		mutateTrace func(map[string]any)
+		name         string
+		event        time.Time
+		recorded     time.Time
+		input        int
+		read         int
+		write        int
+		output       int
+		duration     int
+		ttft         int
+		traces       int
+		cacheBilling string
+		mutateTrace  func(map[string]any)
 	}
 	add := func(s sample) {
 		t.Helper()
@@ -55,6 +56,10 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 		inserted, err := usage.Create(ctx, row)
 		require.NoError(t, err)
 		require.True(t, inserted)
+		if s.cacheBilling != "" {
+			_, err = tx.ExecContext(ctx, `UPDATE usage_logs SET cache_billing=$2::jsonb WHERE id=$1`, row.ID, s.cacheBilling)
+			require.NoError(t, err)
+		}
 		trace := map[string]any{
 			"version": 1, "started_at": s.event.Format(time.RFC3339Nano),
 			"outcome": "success", "status": 200, "body_complete": true,
@@ -75,6 +80,12 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 	add(sample{name: "inclusive-start-z", input: 25, read: 50, write: 25, event: since, recorded: since.Add(2 * time.Second), output: 100, duration: 2000, ttft: 500, traces: 1})
 	// RFC3339Nano and explicit timezone offset must work on PostgreSQL 14-18.
 	add(sample{name: "nanoseconds-offset", input: 100, read: 900, event: now.Add(-5 * time.Minute).Add(123456789 * time.Nanosecond).In(time.FixedZone("fixture", 9*3600)), recorded: now.Add(-4 * time.Minute), output: 400, duration: 4000, ttft: 1500, traces: 1})
+	// A known zero read count is a valid sample even when OpenAIUsage omitted
+	// its zero-valued cache_read_tokens field. Unknown snapshot reads are excluded.
+	add(sample{name: "snapshot-known-zero", input: 100, event: now.Add(-3 * time.Minute), recorded: now.Add(-2 * time.Minute), traces: 1,
+		cacheBilling: `{"upstream":{"total_input_tokens":100,"cache_read_known":true}}`})
+	add(sample{name: "snapshot-read-unknown", input: 100, event: now.Add(-2 * time.Minute), recorded: now.Add(-time.Minute), traces: 1,
+		cacheBilling: `{"upstream":{"total_input_tokens":100,"cache_read_known":false}}`})
 
 	for _, s := range []sample{
 		// Delayed insertion cannot pull an older event into the window.
@@ -116,9 +127,9 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 	metrics, err := readAccountPerformance(ctx, tx, []int64{account.ID, empty.ID}, now)
 	require.NoError(t, err, "execute production metrics SQL against migrated PostgreSQL")
 	got := metrics[account.ID]
-	require.Equal(t, 2, got.CacheSamples)
+	require.Equal(t, 3, got.CacheSamples)
 	require.NotNil(t, got.AvgCachePercent)
-	require.InDelta(t, 70, *got.AvgCachePercent, 0.00001, "request average of 50%% and 90%%, not token-weighted; includes cache writes")
+	require.InDelta(t, 140.0/3, *got.AvgCachePercent, 0.00001, "request average includes the known zero and cache writes, while excluding the unknown snapshot")
 	require.Equal(t, 2, got.TPSSamples)
 	require.Equal(t, 2, got.TTFTSamples)
 	require.NotNil(t, got.AvgTPS)
@@ -157,16 +168,16 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 	require.Equal(t, 1, got.TTFTSamples)
 	require.InDelta(t, 100, *got.AvgTPS, 0.00001)
 	require.InDelta(t, 1500, *got.AvgTTFTMs, 0.00001)
-	require.Equal(t, 1, got.CacheSamples)
-	require.InDelta(t, 90, *got.AvgCachePercent, 0.00001)
+	require.Equal(t, 2, got.CacheSamples)
+	require.InDelta(t, 45, *got.AvgCachePercent, 0.00001)
 
 	// Measured zero is included even without TPS output; all-cache is valid 100%.
 	add(sample{name: "measured-zero", input: 100, event: now, recorded: now, traces: 1})
 	add(sample{name: "all-cache", read: 200, event: now, recorded: now, traces: 1})
 	metrics, err = readAccountPerformance(ctx, tx, []int64{account.ID}, now)
 	require.NoError(t, err)
-	require.Equal(t, 3, metrics[account.ID].CacheSamples)
-	require.InDelta(t, (90.0+0+100)/3, *metrics[account.ID].AvgCachePercent, 0.00001)
+	require.Equal(t, 4, metrics[account.ID].CacheSamples)
+	require.InDelta(t, (90.0+0+0+100)/4, *metrics[account.ID].AvgCachePercent, 0.00001)
 }
 
 func TestAccountPerformancePostgresCompletedQualityProbeRounds(t *testing.T) {

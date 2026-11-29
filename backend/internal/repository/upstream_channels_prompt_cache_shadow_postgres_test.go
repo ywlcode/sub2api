@@ -49,7 +49,7 @@ INSERT INTO accounts(id,name,platform,type) VALUES
 UPDATE accounts SET deleted_at=CURRENT_TIMESTAMP WHERE id=3;
 UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 	require.NoError(t, err)
-	for _, filename := range []string{"312_upstream_channel_entities.sql", "396_upstream_channel_prompt_cache_shadow.sql"} {
+	for _, filename := range []string{"312_upstream_channel_entities.sql", "396_upstream_channel_prompt_cache_shadow.sql", "397_upstream_channel_prompt_cache_billing_mode.sql"} {
 		content, err := migrations.FS.ReadFile(filename)
 		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, strings.ReplaceAll(string(content), "CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE IF NOT EXISTS"))
@@ -98,10 +98,18 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 	enabled, disabled := true, false
 	defaultChannel := create("default", nil)
 	require.False(t, defaultChannel.PromptCacheShadowEnabled)
+	require.Equal(t, "upstream", defaultChannel.PromptCacheBillingMode)
 	require.EqualValues(t, 1, defaultChannel.Revision)
 	defaultChannel = update(defaultChannel, nil)
 	require.False(t, defaultChannel.PromptCacheShadowEnabled)
 	a, b, off := create("enabled-a", &enabled), create("enabled-b", &enabled), create("disabled", &disabled)
+	off, err = repo.UpdateUpstreamChannel(ctx, off.ID, service.UpstreamChannelMutation{
+		Name: off.Name, Revision: &off.Revision, Confirm: true, PromptCacheBillingMode: new("max_cache"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "max_cache", off.PromptCacheBillingMode)
+	off = update(off, nil)
+	require.Equal(t, "max_cache", off.PromptCacheBillingMode, "old clients can still edit a max channel")
 	require.True(t, a.PromptCacheShadowEnabled)
 	require.True(t, b.PromptCacheShadowEnabled)
 	require.False(t, off.PromptCacheShadowEnabled)
@@ -127,6 +135,11 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 	require.Len(t, page.Items, 4)
 	for _, item := range page.Items {
 		require.Equal(t, item.ID == a.ID || item.ID == b.ID, item.PromptCacheShadowEnabled)
+		if item.ID == off.ID {
+			require.Equal(t, "max_cache", item.PromptCacheBillingMode)
+		} else {
+			require.Equal(t, "upstream", item.PromptCacheBillingMode)
+		}
 	}
 	bindings := func(ids ...int64) []service.UpstreamChannelBinding {
 		t.Helper()
@@ -146,7 +159,10 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 				require.Nil(t, binding.Channel)
 			} else {
 				require.NotNil(t, binding.Channel)
-				require.Equal(t, get(channelID).PromptCacheShadowEnabled, binding.Channel.PromptCacheShadowEnabled)
+				current := get(channelID)
+				require.Equal(t, current.Revision, binding.Channel.Revision)
+				require.Equal(t, current.PromptCacheShadowEnabled, binding.Channel.PromptCacheShadowEnabled)
+				require.Equal(t, current.PromptCacheBillingMode, binding.Channel.PromptCacheBillingMode)
 			}
 		}
 		return out
@@ -159,7 +175,9 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 		require.Equal(t, append([]service.UpstreamChannelPromptCacheShadowAccount{}, want...), got)
 	}
 	account := func(id, channelID int64) service.UpstreamChannelPromptCacheShadowAccount {
-		return service.UpstreamChannelPromptCacheShadowAccount{AccountID: id, ChannelID: channelID}
+		t.Helper()
+		c := get(channelID)
+		return service.UpstreamChannelPromptCacheShadowAccount{AccountID: id, ChannelID: channelID, Observe: c.PromptCacheShadowEnabled, Mode: c.PromptCacheBillingMode, Revision: c.Revision}
 	}
 	assertAccounts()
 	// Deleted accounts retain analytics ownership, but are excluded from shadow
@@ -172,32 +190,34 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 	bind(a.ID, 8)
 	tombstone := bind(0, 8)[0]
 	require.Positive(t, tombstone.Revision)
-	assertAccounts(account(1, a.ID), account(2, b.ID), account(10, a.ID))
+	assertAccounts(account(1, a.ID), account(2, b.ID), account(9, off.ID), account(10, a.ID))
 	require.True(t, bindings(3)[0].Deleted)
 	require.True(t, bindings(3)[0].Channel.PromptCacheShadowEnabled)
 	a = update(get(a.ID), &disabled)
-	assertAccounts(account(2, b.ID))
+	assertAccounts(account(1, a.ID), account(2, b.ID), account(9, off.ID), account(10, a.ID))
 	a = update(a, &enabled)
-	assertAccounts(account(1, a.ID), account(2, b.ID), account(10, a.ID))
+	assertAccounts(account(1, a.ID), account(2, b.ID), account(9, off.ID), account(10, a.ID))
 	oldBindings := bindings(1, 2)
 	bind(b.ID, 1)
-	assertAccounts(account(1, b.ID), account(2, b.ID), account(10, a.ID))
+	assertAccounts(account(1, b.ID), account(2, b.ID), account(9, off.ID), account(10, a.ID))
 	_, err = repo.BindUpstreamChannelAccounts(ctx, service.UpstreamChannelBindingsMutation{
 		ChannelID: off.ID, Bindings: oldBindings, Confirm: true,
 	})
 	assertConflict(err)
-	assertAccounts(account(1, b.ID), account(2, b.ID), account(10, a.ID))
+	assertAccounts(account(1, b.ID), account(2, b.ID), account(9, off.ID), account(10, a.ID))
 	bind(off.ID, 1)
-	assertAccounts(account(2, b.ID), account(10, a.ID))
+	assertAccounts(account(1, off.ID), account(2, b.ID), account(9, off.ID), account(10, a.ID))
 	bind(a.ID, 9)
-	assertAccounts(account(2, b.ID), account(9, a.ID), account(10, a.ID))
+	assertAccounts(account(1, off.ID), account(2, b.ID), account(9, a.ID), account(10, a.ID))
 	bind(0, 2)
-	assertAccounts(account(9, a.ID), account(10, a.ID))
+	assertAccounts(account(1, off.ID), account(9, a.ID), account(10, a.ID))
 	_, err = db.ExecContext(ctx, `UPDATE accounts SET deleted_at=CURRENT_TIMESTAMP WHERE id=10`)
 	require.NoError(t, err)
-	assertAccounts(account(9, a.ID))
+	assertAccounts(account(1, off.ID), account(9, a.ID))
 	_, err = db.ExecContext(ctx, `UPDATE accounts SET platform='gemini' WHERE id=9`)
 	require.NoError(t, err)
+	assertAccounts(account(1, off.ID))
+	bind(0, 1)
 	assertAccounts()
 	bound := get(a.ID)
 	assertConflict(repo.DeleteUpstreamChannel(ctx, a.ID, service.UpstreamChannelMutation{Revision: &bound.Revision, Confirm: true}))

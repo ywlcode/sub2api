@@ -320,8 +320,9 @@ type openAIWSConn struct {
 	closedCh  chan struct{}
 	closeOnce sync.Once
 
-	readMu  sync.Mutex
-	writeMu sync.Mutex
+	settledResponses openAIWSSettledResponses
+	readMu           sync.Mutex
+	writeMu          sync.Mutex
 	// The subscription backend fixes hosted-search support on the first create.
 	responseCreateSent bool // guarded by writeMu
 	initialWebSearch   bool // guarded by writeMu
@@ -449,6 +450,10 @@ func (c *openAIWSConn) leaseTokenUsable() bool {
 		c.release()
 		return false
 	default:
+	}
+	if !c.settledResponses.reusable() {
+		c.unusable.Store(true)
+		return false
 	}
 	if c.readerLoopPending() {
 		// 只记事件类型，不记报文原文，避免模型输出进日志。
@@ -631,6 +636,9 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	if writeCtx == nil {
 		writeCtx = context.Background()
 	}
+	if !c.settledResponses.reusable() {
+		return errOpenAIWSResponseHistoryFull
+	}
 	if err := writeOpenAIWSRequest(writeCtx, c.ws, value); err != nil {
 		return err
 	}
@@ -678,24 +686,34 @@ func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 	if readCtx == nil {
 		readCtx = context.Background()
 	}
-	if c.readerLoopResults == nil {
-		payload, err := c.ws.ReadMessage(readCtx)
+	for {
+		payload, err := c.readNextMessage(readCtx)
 		if err != nil {
 			return nil, err
 		}
-		c.touch()
-		return payload, nil
+		stale, err := c.settledResponses.stale(payload)
+		if err != nil {
+			return nil, err
+		}
+		if !stale {
+			c.touch()
+			return payload, nil
+		}
+	}
+}
+
+func (c *openAIWSConn) readNextMessage(readCtx context.Context) ([]byte, error) {
+	if c.readerLoopResults == nil {
+		return c.ws.ReadMessage(readCtx)
 	}
 	select {
 	case payload, ok := <-c.readerLoopResults:
 		if !ok {
 			return nil, c.readerLoopError()
 		}
-		c.touch()
 		return payload, nil
 	case <-readCtx.Done():
-		// 与库在 ctx 取消时切断连接的语义一致：读超时后消息边界已不可信，且对端多半
-		// 已不响应，直接切断而不做关闭握手。
+		// Cancellation during a pooled read leaves the message boundary uncertain.
 		c.abort()
 		return nil, readCtx.Err()
 	}

@@ -10,17 +10,19 @@ import (
 // Reservation is immutable request identity, persisted BEFORE upstream work.
 // The request/event ID is globally unique. A repeated ID never dispatches again.
 type Reservation struct {
-	RequestID      string          `json:"request_id"`
-	LeaseID        string          `json:"lease_id"`
-	RegionID       string          `json:"region_id"`
-	UserID         int64           `json:"user_id"`
-	APIKeyID       int64           `json:"api_key_id"`
-	AccountID      int64           `json:"account_id"`
-	AdmittedAt     time.Time       `json:"admitted_at"`
-	Maximum        regional.Amount `json:"maximum_nano_usd"`
-	PayloadSHA256  string          `json:"payload_sha256"`
-	PricingVersion string          `json:"pricing_version"`
-	Model          string          `json:"model"`
+	RequestID        string          `json:"request_id"`
+	LeaseID          string          `json:"lease_id"`
+	RegionID         string          `json:"region_id"`
+	UserID           int64           `json:"user_id"`
+	APIKeyID         int64           `json:"api_key_id"`
+	AccountID        int64           `json:"account_id"`
+	AdmittedAt       time.Time       `json:"admitted_at"`
+	Maximum          regional.Amount `json:"maximum_nano_usd"`
+	PayloadSHA256    string          `json:"payload_sha256"`
+	PricingVersion   string          `json:"pricing_version"`
+	Model            string          `json:"model"`
+	CachePolicy      *CachePolicy    `json:"cache_policy,omitempty"`
+	CacheOutputLimit int64           `json:"cache_output_limit,omitempty"`
 }
 
 // Event retains raw measured usage and immutable pricing identity for primary
@@ -34,9 +36,13 @@ type Event struct {
 	OutputTokens        int64               `json:"output_tokens"`
 	CacheCreationTokens int64               `json:"cache_creation_tokens"`
 	CacheReadTokens     int64               `json:"cache_read_tokens"`
+	CacheBilling        *CacheBilling       `json:"cache_billing,omitempty"`
 }
 
 func (r Reservation) Validate(l regional.Lease) error {
+	if r.CachePolicy != nil || r.CacheOutputLimit != 0 {
+		return ErrConflict // A remote lease cannot authorize a primary-local prediction.
+	}
 	e := regional.UsageEvent{SchemaVersion: regional.SchemaVersion, EventID: r.RequestID, LeaseID: r.LeaseID, RegionID: r.RegionID, UserID: r.UserID, APIKeyID: r.APIKeyID, AccountID: r.AccountID, AdmittedAt: r.AdmittedAt, CompletedAt: r.AdmittedAt, Charge: r.Maximum}
 	if err := e.ValidateAgainst(l); err != nil {
 		return err
@@ -59,6 +65,9 @@ func validDigest(s string) bool {
 	return true
 }
 func (e Event) Validate(l regional.Lease) error {
+	if !e.legacyUsage() {
+		return ErrConflict
+	}
 	if err := e.Usage.ValidateAgainst(l); err != nil {
 		return err
 	}

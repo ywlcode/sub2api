@@ -11,24 +11,50 @@ import (
 
 var _ service.DurableUsageBillingRepository = (*usageBillingRepository)(nil)
 
+// The same predicate verifies an ordinary retry and an ambiguous COMMIT. The
+// v2 fingerprint includes the decision and financial fields from the usage row.
+const sameStagedUsageBillingSQL = `SELECT schema_version=$5 AND request_fingerprint=$3
+	AND ((payload->'command')-'PlatformUsageAt')=(($4::jsonb->'command')-'PlatformUsageAt')
+	AND (schema_version=1 OR (payload#>'{usage,cache_billing}')=($4::jsonb#>'{usage,cache_billing}'))
+	FROM usage_billing_events WHERE request_id=$1 AND api_key_id=$2`
+
 func (r *usageBillingRepository) StageUsageBilling(ctx context.Context, cmd *service.UsageBillingCommand, usage *service.UsageLog) error {
 	if cmd == nil || usage == nil || cmd.RequestID == "" || cmd.APIKeyID <= 0 || cmd.UserID <= 0 ||
 		usage.RequestID != cmd.RequestID || usage.APIKeyID != cmd.APIKeyID || usage.UserID != cmd.UserID || usage.AccountID != cmd.AccountID {
 		return service.ErrUsageBillingRequestConflict
 	}
+	version := service.UsageBillingEventLegacy
+	if usage.CacheBilling != nil {
+		if r.secondary {
+			return service.ErrUsageBillingEventVersion
+		}
+		version = service.UsageBillingEventCache
+		if err := cmd.BindCacheBilling(usage); err != nil {
+			return err
+		}
+	}
 	cmd.Normalize()
-	e := service.UsageBillingEvent{Version: 1, Command: *cmd, Usage: *usage}
+	e := service.UsageBillingEvent{Version: version, Command: *cmd, Usage: *usage}
 	e.Usage.User, e.Usage.APIKey, e.Usage.Account, e.Usage.Group, e.Usage.Subscription = nil, nil, nil, nil, nil
 	if e.Usage.CreatedAt.IsZero() {
 		e.Usage.CreatedAt = time.Now().UTC()
 	}
-	raw, err := json.Marshal(e)
+	raw, err := e.MarshalJSON()
 	if err != nil {
 		return err
 	}
-	command, err := json.Marshal(e.Command)
-	if err != nil {
-		return err
+	payload := string(raw)
+	comparison := payload
+	if version == service.UsageBillingEventLegacy {
+		// Legacy retries compare only the command. Keep large optional usage
+		// diagnostics off the second query on the default path.
+		command, err := json.Marshal(struct {
+			Command service.UsageBillingCommand `json:"command"`
+		}{e.Command})
+		if err != nil {
+			return err
+		}
+		comparison = string(command)
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -37,16 +63,15 @@ func (r *usageBillingRepository) StageUsageBilling(ctx context.Context, cmd *ser
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.ExecContext(ctx, `INSERT INTO usage_billing_events
 		(request_id,api_key_id,request_fingerprint,schema_version,payload,observed_at)
-		VALUES($1,$2,$3,1,$4::jsonb,$5) ON CONFLICT(request_id,api_key_id) DO NOTHING`,
-		cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, string(raw), e.Usage.CreatedAt)
+		VALUES($1,$2,$3,$4,$5::jsonb,$6) ON CONFLICT(request_id,api_key_id) DO NOTHING`,
+		cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, version, payload, e.Usage.CreatedAt)
 	if err != nil {
 		return err
 	}
 	// Keep the first immutable usage snapshot. Repeated delivery may observe a
 	// later wall clock, but must never change the command, owner or monetary basis.
 	var same bool
-	err = tx.QueryRowContext(ctx, `SELECT schema_version=1 AND request_fingerprint=$3 AND ((payload->'command')-'PlatformUsageAt')=($4::jsonb-'PlatformUsageAt')
-		FROM usage_billing_events WHERE request_id=$1 AND api_key_id=$2`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, string(command)).Scan(&same)
+	err = tx.QueryRowContext(ctx, sameStagedUsageBillingSQL, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, comparison, version).Scan(&same)
 	if err != nil {
 		return err
 	}
@@ -61,17 +86,19 @@ func (r *usageBillingRepository) StageUsageBilling(ctx context.Context, cmd *ser
 	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var stored bool
-	checkErr := r.db.QueryRowContext(check, `SELECT schema_version=1 AND request_fingerprint=$3 AND ((payload->'command')-'PlatformUsageAt')=($4::jsonb-'PlatformUsageAt')
-		FROM usage_billing_events WHERE request_id=$1 AND api_key_id=$2`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, string(command)).Scan(&stored)
-	if checkErr == nil && stored {
-		return nil
+	checkErr := r.db.QueryRowContext(check, sameStagedUsageBillingSQL, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, comparison, version).Scan(&stored)
+	if checkErr == nil {
+		if stored {
+			return nil
+		}
+		return service.ErrUsageBillingRequestConflict
 	}
 	return errors.Join(service.ErrUsageBillingOutcomeUnknown, err, checkErr)
 }
 
 func validateUsageBillingEvent(e *service.UsageBillingEvent, key service.UsageBillingEventKey, fingerprint string) error {
-	if e.Version != 1 {
-		return service.ErrUsageBillingEventVersion
+	if err := e.ValidateVersion(); err != nil {
+		return err
 	}
 	c, u := &e.Command, &e.Usage
 	if c.RequestID != key.RequestID || c.APIKeyID != key.APIKeyID || c.RequestFingerprint != fingerprint ||
@@ -118,8 +145,11 @@ func (r *usageBillingRepository) ApplyStagedUsageBilling(ctx context.Context, ke
 		return nil, err
 	}
 	recovered := &service.UsageBillingRecovery{}
-	if err = json.Unmarshal(raw, &recovered.Event); err != nil {
-		return nil, err
+	if version != service.UsageBillingEventLegacy && (r.secondary || version != service.UsageBillingEventCache) {
+		return nil, service.ErrUsageBillingEventVersion
+	}
+	if err = recovered.Event.UnmarshalJSON(raw); err != nil {
+		return nil, errors.Join(service.ErrUsageBillingRequestConflict, err)
 	}
 	if version != recovered.Event.Version {
 		return nil, service.ErrUsageBillingEventVersion

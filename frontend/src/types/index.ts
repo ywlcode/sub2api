@@ -2190,6 +2190,31 @@ export interface AdminUsageLog extends UsageLog {
   account?: UsageLogAccountSummary
 }
 
+export interface AdminCacheBillingUsage {
+  total_input_tokens: number
+  cache_read_tokens: number | null
+  cache_creation_tokens: number
+  output_tokens: number
+}
+
+export interface AdminCacheBillingDecision {
+  version: number
+  policy: string
+  channel_id: number
+  channel_revision: number
+  algorithm: string
+  upstream: AdminCacheBillingUsage
+  effective: AdminCacheBillingUsage
+  simulated_cache_read_tokens: number | null
+  applied: boolean
+  fallback_reason?: string
+  upstream_base_cost: number | null
+}
+
+export interface FullAdminUsageLog extends AdminUsageLog {
+  cache_billing?: AdminCacheBillingDecision
+}
+
 export interface UsageCleanupFilters {
   start_time: string
   end_time: string

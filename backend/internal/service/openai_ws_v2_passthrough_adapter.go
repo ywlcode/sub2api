@@ -1043,6 +1043,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// frames. Only an admitted generation arms the next observation.
 	observeTurn := 1
 	if hooks != nil && hooks.ObserveUpstreamRequest != nil {
+		// The physical writer observes the bytes after its egress rewrite.
 		upstreamFrameConn = &openAIWSObservedFrameConn{FrameConn: upstreamFrameConn, observe: func(raw []byte) {
 			if observeTurn != 0 {
 				hooks.ObserveUpstreamRequest(observeTurn, raw, headers)
@@ -1050,6 +1051,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 		}}
 	}
+	historyUpstream := &openAIWSHistoryFrameConn{FrameConn: upstreamFrameConn}
+	upstreamFrameConn = historyUpstream
 	if capture := requestcapture.FromContext(ctx); capture != nil {
 		upstreamFrameConn = &captureUpstreamFrameConn{FrameConn: upstreamFrameConn, capture: capture, account: account.ID, route: openAIWSCaptureRoute(ctx, wsURL)}
 	}
@@ -1178,8 +1181,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				// A serialized request owns finalization even when admission rejects
 				// it: AfterTurn also clears per-request audit state. The previous
 				// turn has already settled, so this cannot release its slots.
-				activeTurn.Store(completedTurns.Load() + 1)
 				pendingUpstreamTurn.Store(true)
+				activeTurn.Store(completedTurns.Load() + 1)
 				defer func() {
 					if !acceptedTurn {
 						turnLifecycle.cancelResponseCreate()
@@ -1391,9 +1394,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 			if acceptedTurn {
 				pendingAgentSource = clientPayload
-				// The frame is cleared for the upstream write that follows the
-				// relay's read; from here a terminal settles this turn again.
-				pendingUpstreamTurn.Store(false)
 			}
 			return out, blocked, policyErr
 		},
@@ -1485,6 +1485,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
 	failureAccountSideEffectsApplied := false
+	// These identifiers belong to the upstream reader. Keep one snapshot for
+	// raw observation, settlement, projection and the terminal write callbacks.
+	var frameTurn, bareErrorTurn, earlyUsageTurn int32
+	var terminalID, bareErrorID string
+	var boundTurn int32
+	var boundBillingCtx context.Context
+	billingForTurn := func(turn int32) context.Context {
+		if boundTurn != turn {
+			boundTurn = turn
+			boundBillingCtx = hooks.cacheBillingContext(ctx, int(turn))
+		}
+		return boundBillingCtx
+	}
 	var modelUnavailable atomic.Bool
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
@@ -1504,6 +1517,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if (kind != coderws.MessageText && kind != coderws.MessageBinary) || gjson.GetBytes(payload, "type").String() != "response.create" {
 					return nil
 				}
+				if !historyUpstream.settled.reusable() {
+					err := NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "please reconnect before starting another turn", errOpenAIWSResponseHistoryFull)
+					return openAIWSUnsentTurn(err, pendingAgentSource, usageMeta.requestModelForFrame(pendingAgentSource), max(2, int(completedTurns.Load())+1))
+				}
 				model := gjson.GetBytes(payload, "model").String()
 				latest, err := s.admitOpenAITurn(ctx, c, account, model, payload)
 				if err == nil {
@@ -1522,6 +1539,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if hooks != nil && hooks.ObserveUpstreamRequest != nil {
 					observeTurn = max(1, int(activeTurn.Load()))
 				}
+				pendingUpstreamTurn.Store(false)
 				return nil
 			},
 			FirstTurnStartedAt: firstTurnStartedAt,
@@ -1548,16 +1566,22 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					truncateOpenAIWSLogValue(usageRaw, openAIWSLogValueMaxLen),
 				)
 			},
-			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
-				if pendingUpstreamTurn.Load() {
-					// The only registered turn is still waiting for admission;
-					// a late terminal belongs to the settled previous turn.
-					return
+			FinishTurn: func(turn openaiwsv2.RelayTurnResult, clientTerminal []byte) []byte {
+				owner := frameTurn
+				if turn.TerminalEventType == "error" {
+					owner = bareErrorTurn
 				}
-				if activeTurn.Swap(0) == 0 {
-					return
+				if owner == 0 || !activeTurn.CompareAndSwap(owner, 0) {
+					return clientTerminal
 				}
-				turnNo := int(completedTurns.Add(1))
+				if turn.TerminalEventType == "error" {
+					// A bare error is provisional until the relay settles it.
+					historyUpstream.settled.remember(bareErrorID)
+				} else {
+					historyUpstream.settled.remember(terminalID)
+				}
+				turnNo := int(owner)
+				completedTurns.Add(1)
 				if hooks != nil && hooks.TurnStarted != nil && !turn.StartedAt.IsZero() {
 					hooks.TurnStarted(turnNo, turn.StartedAt)
 				}
@@ -1617,6 +1641,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					turnResult.Usage.OutputTokens,
 					turnResult.Usage.CacheReadInputTokens,
 				)
+				if clientTerminal != nil && !modelUnavailable.Load() {
+					billingCtx := billingForTurn(owner)
+					if checkOpenAIWSCacheBillingUsage(billingCtx, clientTerminal, turn.TerminalEventType, turnResult.RequestID, turnResult.Usage, earlyUsageTurn == owner) {
+						clientTerminal = rewriteCacheBillingClientUsage(billingCtx, clientTerminal, APIProtocolResponses, turnResult.Usage, turnResult)
+					}
+				}
 				if hooks != nil && hooks.AfterTurn != nil {
 					var turnErr error
 					if modelUnavailable.Load() {
@@ -1625,18 +1655,25 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					}
 					hooks.AfterTurn(turnNo, turnResult, turnErr)
 				}
+				return clientTerminal
 			},
 			BeforeClientWrite: func(msgType coderws.MessageType, payload []byte) {
-				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
+				if frameTurn != 0 && msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
 					turnLifecycle.beginTerminalWrite()
 				}
 			},
 			AfterClientWrite: func(msgType coderws.MessageType, payload []byte, writeErr error) {
-				if msgType == coderws.MessageText && writeErr == nil {
-					eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
-					markOpenAIWSClientVisibleFailure(c, eventType, payload, &OpsUpstreamWSFailure{Phase: "upstream_event"})
+				if writeErr == nil && (msgType == coderws.MessageText || msgType == coderws.MessageBinary) {
+					eventType := gjson.GetBytes(payload, "type").String()
+					if frameTurn > 0 && activeTurn.Load() == frameTurn && earlyUsageTurn != frameTurn &&
+						cacheBillingProjectionEnabled(billingForTurn(frameTurn)) && cacheWireEarlyResponsesUsage(payload, eventType) {
+						earlyUsageTurn = frameTurn
+					}
+					if msgType == coderws.MessageText {
+						markOpenAIWSClientVisibleFailure(c, eventType, payload, &OpsUpstreamWSFailure{Phase: "upstream_event"})
+					}
 				}
-				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
+				if frameTurn != 0 && msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
 					turnLifecycle.finishTerminalWrite(writeErr == nil, clientFrameConn.markTurnCompleted)
 				}
 				if writeErr == nil && modelUnavailable.Load() {
@@ -1661,16 +1698,22 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				_ = clientConn.CloseNow()
 			},
 			BeforeWriteClient: func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error {
+				eventType := gjson.GetBytes(payload, "type").String()
+				frameTurn = activeTurn.Load()
+				if pendingUpstreamTurn.Load() {
+					frameTurn = 0
+				}
 				if msgType != coderws.MessageText {
 					return nil
 				}
-				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
-				// Capture terminal output before the relay calls OnTurnComplete:
-				// that callback finishes the observer and clears activeTurn.
-				if hooks != nil && hooks.ObserveUpstreamResponse != nil && !pendingUpstreamTurn.Load() && (eventType == "response.completed" || eventType == "response.done") {
-					if turn := int(activeTurn.Load()); turn > 0 {
-						hooks.ObserveUpstreamResponse(turn, payload)
-					}
+				if eventType == "error" {
+					bareErrorTurn = frameTurn
+					bareErrorID, _ = openaiwsv2.FrameResponseID(payload, true)
+				} else if frameTurn != 0 && isOpenAIWSTerminalEvent(eventType) {
+					terminalID, _ = openaiwsv2.FrameResponseID(payload, true)
+				}
+				if frameTurn > 0 && hooks != nil && hooks.ObserveUpstreamResponse != nil && (eventType == "response.completed" || eventType == "response.done") {
+					hooks.ObserveUpstreamResponse(int(frameTurn), payload)
 				}
 				regionalMeterObserveUsage(ctx, payload, eventType)
 				if eventType == "response.created" {

@@ -1,8 +1,8 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import UpstreamChannelManager from '../UpstreamChannelManager.vue'
-import { listUpstreamChannels, getUpstreamChannel, saveUpstreamChannel, deleteUpstreamChannel } from '@/api/admin/upstreamChannels'
-vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+import { listUpstreamChannels, getUpstreamChannel, saveUpstreamChannel, deleteUpstreamChannel, type UpstreamChannelDetail } from '@/api/admin/upstreamChannels'
+vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string, params?: { mode?: string }) => params?.mode ? `${key} ${params.mode}` : key }) }))
 vi.mock('@/api/admin/upstreamChannels', () => ({ listUpstreamChannels: vi.fn(), getUpstreamChannel: vi.fn(), saveUpstreamChannel: vi.fn(), deleteUpstreamChannel: vi.fn(), getChannelMembers: vi.fn() }))
 const entity = { id: 7, code: 'supplier-a', name: '渠道A', remark: '旧备注', revision: 3, members: 2, prompt_cache_shadow_enabled: true }
 beforeEach(() => { vi.resetAllMocks(); vi.mocked(listUpstreamChannels).mockResolvedValue({ items: [entity], total: 1 }); vi.mocked(getUpstreamChannel).mockImplementation(async () => ({ ...entity })); vi.mocked(saveUpstreamChannel).mockResolvedValue({ ...entity, remark: '新备注', revision: 4 }) })
@@ -94,10 +94,18 @@ it('explicitly saves false and confirms it by readback before reporting success'
 })
 
 it('does not retry a conflict, preserves the draft on reread, and shows the latest switch before reconfirmation', async () => {
+ const current = { ...entity, prompt_cache_billing_supported: true, prompt_cache_billing_mode: 'upstream' } as const
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(current)
  const w = mount(UpstreamChannelManager, { props: { expanded: true } })
  await flushPromises()
  await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
  await flushPromises()
+ const billing = w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]')
+ expect(billing.element.value).toBe('upstream')
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ await billing.setValue('max_cache')
+ expect(w.get<HTMLInputElement>('[data-testid="confirm-channel-edit"]').element.checked).toBe(false)
+ expect(w.get<HTMLButtonElement>('[data-testid="save-upstream-channel"]').element.disabled).toBe(true)
  await w.get('[data-testid="channel-name"]').setValue('草稿名称')
  await w.get('[data-testid="channel-remark"]').setValue('草稿备注')
  await w.get('[data-testid="channel-shadow-enabled"]').setValue(false)
@@ -113,12 +121,14 @@ it('does not retry a conflict, preserves the draft on reread, and shows the late
  expect(w.emitted('changed')).toBeUndefined()
  expect(w.find('[role="status"]').exists()).toBe(false)
 
- vi.mocked(getUpstreamChannel).mockResolvedValueOnce({ ...entity, name: '别人名称', remark: '别人备注', members: 5, revision: 8 })
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce({ ...current, name: '别人名称', remark: '别人备注', members: 5, revision: 8 })
  await w.findAll('button').find(b => b.text() === 'upstreamEntities.readLatest')!.trigger('click')
  await flushPromises()
  expect(w.get<HTMLInputElement>('[data-testid="channel-name"]').element.value).toBe('草稿名称')
  expect(w.get<HTMLTextAreaElement>('[data-testid="channel-remark"]').element.value).toBe('草稿备注')
  expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.checked).toBe(false)
+ expect(billing.element.value).toBe('max_cache')
+ expect(w.get('[data-testid="channel-billing-latest"]').text()).toContain('upstreamEntities.cacheBillingUpstream')
  expect(w.text()).toContain('别人名称 · 别人备注')
  expect(w.text()).toContain('upstreamEntities.impact 5 upstreamEntities.accountsUnit')
  expect(w.get('[data-testid="channel-shadow-latest"]').text()).toContain('upstreamEntities.promptCacheShadowEnabled')
@@ -127,12 +137,12 @@ it('does not retry a conflict, preserves the draft on reread, and shows the late
  expect(saveUpstreamChannel).toHaveBeenCalledTimes(1)
 
  await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
- const written = { ...entity, name: '草稿名称', remark: '草稿备注', members: 5, revision: 9, prompt_cache_shadow_enabled: false }
+ const written = { ...current, prompt_cache_billing_mode: 'max_cache' as const, name: '草稿名称', remark: '草稿备注', members: 5, revision: 9, prompt_cache_shadow_enabled: false }
  vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(written)
  vi.mocked(getUpstreamChannel).mockResolvedValueOnce(written)
  await w.get('[data-testid="save-upstream-channel"]').trigger('click')
  await flushPromises()
- expect(saveUpstreamChannel).toHaveBeenLastCalledWith(7, expect.objectContaining({ revision: 8, confirm: true, prompt_cache_shadow_enabled: false }))
+ expect(saveUpstreamChannel).toHaveBeenLastCalledWith(7, expect.objectContaining({ revision: 8, confirm: true, prompt_cache_shadow_enabled: false, prompt_cache_billing_mode: 'max_cache' }))
  expect(w.emitted('changed')).toHaveLength(1)
  w.unmount()
 })
@@ -251,4 +261,152 @@ it.each(['empty', 'legacy'])('keeps new channels off and omits the field when th
  expect(saveUpstreamChannel).toHaveBeenCalledWith(0, { code: 'supplier-new', name: '新渠道', remark: '', revision: 0, confirm: true })
  expect(w.emitted('changed')).toHaveLength(1)
  w.unmount()
+})
+
+const supportedChannel: UpstreamChannelDetail = {
+ ...entity, prompt_cache_billing_supported: true, prompt_cache_billing_mode: 'max_cache'
+}
+const openManager = async () => {
+ const wrapper = mount(UpstreamChannelManager, { props: { expanded: true } })
+ await flushPromises()
+ return wrapper
+}
+
+it.each(['upstream', 'max_cache'] as const)('creates with %s using explicit support from an empty list', async mode => {
+ vi.mocked(listUpstreamChannels).mockResolvedValue({ items: [], total: 0, prompt_cache_billing_supported: true })
+ const w = await openManager()
+ await w.get('[data-testid="new-upstream-channel"]').trigger('click')
+ const policy = w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]')
+ expect(policy.element.disabled).toBe(false)
+ expect(policy.element.value).toBe('upstream')
+ expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.disabled).toBe(true)
+ await policy.setValue(mode)
+ await w.get('[data-testid="channel-code"]').setValue('test')
+ await w.get('[data-testid="channel-name"]').setValue('Test')
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ const created = { ...supportedChannel, code: 'test', name: 'Test', remark: '', revision: 1, prompt_cache_billing_mode: mode }
+ vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(created)
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(created)
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(0, { code: 'test', name: 'Test', remark: '', revision: 0, confirm: true, prompt_cache_billing_mode: mode })
+ expect(getUpstreamChannel).toHaveBeenCalledWith(created.id)
+ expect(w.emitted('changed')).toHaveLength(1)
+ w.unmount()
+})
+
+it.each([
+ ['old server', {}],
+ ['replica', { prompt_cache_billing_supported: false, prompt_cache_billing_mode: 'upstream' }],
+ ['missing support flag', { prompt_cache_billing_mode: 'max_cache' }],
+ ['unknown capability', { prompt_cache_billing_supported: 'true', prompt_cache_billing_mode: 'max_cache' }],
+ ['omitted mode', { prompt_cache_billing_supported: true }],
+ ['unknown mode', { prompt_cache_billing_supported: true, prompt_cache_billing_mode: 'future' }]
+] as const)('omits the policy and permits other edits for %s detail', async (_case, response) => {
+ vi.mocked(listUpstreamChannels).mockResolvedValue({ items: [supportedChannel], total: 1, prompt_cache_billing_supported: true })
+ const detail = { ...entity, ...response } as UpstreamChannelDetail
+ vi.mocked(getUpstreamChannel).mockResolvedValue(detail)
+ const w = await openManager()
+ expect(w.get('[data-testid="channel-billing-status"]').text()).toBe('upstreamEntities.cacheBillingMax')
+ await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]').element.disabled).toBe(true)
+ expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.disabled).toBe(false)
+ await w.get('[data-testid="channel-remark"]').setValue('updated')
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ const written = { ...detail, remark: 'updated', revision: 4 }
+ vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(written)
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(written)
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(7, { code: entity.code, name: entity.name, remark: 'updated', revision: 3, confirm: true, prompt_cache_shadow_enabled: true })
+ expect(w.emitted('changed')).toHaveLength(1)
+ w.unmount()
+})
+
+it.each([false, undefined, 'true'])('requiring explicit list support drops an open new draft’s stale confirmation after list reports %s', async flag => {
+ vi.mocked(listUpstreamChannels).mockResolvedValueOnce({ items: [supportedChannel], total: 1, prompt_cache_billing_supported: true })
+ const w = await openManager()
+ await w.get('[data-testid="new-upstream-channel"]').trigger('click')
+ await w.get('[data-testid="channel-code"]').setValue('new')
+ await w.get('[data-testid="channel-name"]').setValue('New')
+ await w.get('[data-testid="channel-billing-mode"]').setValue('max_cache')
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ vi.mocked(listUpstreamChannels).mockResolvedValueOnce({ items: [supportedChannel], total: 1, prompt_cache_billing_supported: flag as boolean | undefined })
+ await w.findAll('button').find(button => button.text() === 'upstreamEntities.load')!.trigger('click')
+ await flushPromises()
+ expect(w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]').element.disabled).toBe(true)
+ expect(w.get<HTMLInputElement>('[data-testid="confirm-channel-edit"]').element.checked).toBe(false)
+ const created = { ...entity, code: 'new', name: 'New', remark: '', prompt_cache_shadow_enabled: false }
+ vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(created)
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(created)
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(0, { code: 'new', name: 'New', remark: '', revision: 0, confirm: true, prompt_cache_shadow_enabled: false })
+ expect(w.emitted('changed')).toHaveLength(1)
+ w.unmount()
+})
+
+it.each([
+ ['PUT', 'mode mismatch', { prompt_cache_billing_mode: 'max_cache' }],
+ ['PUT', 'omitted support', { prompt_cache_billing_supported: undefined }],
+ ['GET', 'mode mismatch', { prompt_cache_billing_mode: 'max_cache' }],
+ ['GET', 'omitted mode', { prompt_cache_billing_mode: undefined }],
+ ['GET', 'replica', { prompt_cache_billing_supported: false }]
+] as const)('keeps the pending edit when %s returns %s', async (method, _case, mismatch) => {
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(supportedChannel)
+ const w = await openManager()
+ await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
+ await flushPromises()
+ const policy = w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]')
+ expect(policy.element.value).toBe('max_cache')
+ await policy.setValue('upstream')
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ const updated = { ...supportedChannel, revision: 4, prompt_cache_billing_mode: 'upstream' as const }
+ const inconsistent = { ...updated, ...mismatch }
+ vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(method === 'PUT' ? inconsistent : updated)
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(method === 'GET' ? inconsistent : updated)
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(getUpstreamChannel).toHaveBeenCalledTimes(2)
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(7, expect.objectContaining({ prompt_cache_billing_mode: 'upstream' }))
+ expect(w.emitted('changed')).toBeUndefined()
+ expect(w.get('[data-testid="channel-entity-error"]').text()).toBe('upstreamEntities.readbackFailed')
+ expect(w.get<HTMLButtonElement>('[data-testid="save-upstream-channel"]').element.disabled).toBe(true)
+ expect(policy.element.value).toBe('upstream')
+ expect(policy.element.disabled).toBe(method === 'GET' && (_case === 'replica' || _case === 'omitted mode'))
+ w.unmount()
+})
+
+it('invalidates confirmation immediately when policy changes before the checkbox rerenders', async () => {
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(supportedChannel)
+ // jsdom dispatches native checkbox activation events on connected inputs.
+ const host = document.body.appendChild(document.createElement('div'))
+ const w = mount(UpstreamChannelManager, { attachTo: host, props: { expanded: true } })
+ await flushPromises()
+ await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
+ await flushPromises()
+ const confirmation = () => w.get<HTMLInputElement>('[data-testid="confirm-channel-edit"]').element
+ const policy = w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]').element
+ const save = w.get<HTMLButtonElement>('[data-testid="save-upstream-channel"]').element
+ confirmation().click()
+ policy.value = 'upstream'
+ policy.dispatchEvent(new Event('change', { bubbles: true }))
+ await flushPromises()
+ expect(confirmation().checked).toBe(false)
+ expect(save.disabled).toBe(true)
+
+ confirmation().click()
+ await flushPromises()
+ expect(save.disabled).toBe(false)
+ policy.value = 'max_cache'
+ policy.dispatchEvent(new Event('change', { bubbles: true }))
+ save.click()
+ expect(saveUpstreamChannel).not.toHaveBeenCalled()
+ await flushPromises()
+ expect(confirmation().checked).toBe(false)
+ expect(save.disabled).toBe(true)
+ w.unmount()
+ host.remove()
 })

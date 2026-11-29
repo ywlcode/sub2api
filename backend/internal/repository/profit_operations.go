@@ -185,9 +185,15 @@ const profitOperationsCohort = `accounts_config AS (
 
 // Join the complete projection before applying the selected cohort. Joining only
 // cohort would turn every configured account outside it into account_missing.
-const profitOperationsBase = `WITH ` + profitOperationsCohort + `, event_rows AS (
+var profitOperationsBase = `WITH ` + profitOperationsCohort + `, event_rows AS (
  SELECT u.account_id,u.requested_model,u.model,u.upstream_model,u.total_cost,u.actual_cost,u.stream,u.first_token_ms,
- u.account_stats_cost,u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_creation_tokens,u.duration_ms,u.billing_type,u.created_at,u.queue_timing,u.queue_wait_ms,
+ u.account_stats_cost,u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_creation_tokens,u.cache_billing,u.duration_ms,u.billing_type,u.created_at,u.queue_timing,u.queue_wait_ms,
+ ` + usageLogUpstreamInputTokensSQL("u") + ` AS upstream_input_tokens,
+ ` + usageLogUpstreamOutputTokensSQL("u") + ` AS upstream_output_tokens,
+ ` + usageLogUpstreamCacheReadTokensSQL("u") + ` AS upstream_cache_read_tokens,
+ ` + usageLogUpstreamCacheReadKnownSQL("u") + ` AS upstream_cache_read_known,
+ ` + usageLogUpstreamCacheCreationTokensSQL("u") + ` AS upstream_cache_creation_tokens,
+ ` + usageLogUpstreamBaseCostSQL("u") + ` AS upstream_base_cost,
  COALESCE('channel:'||owner.channel_id::text,c.url_key,'unknown:account_missing') AS upstream_key,
  CASE WHEN e.channel_id IS NOT NULL OR h.channel_id IS NOT NULL THEN 'historical_channel' WHEN legacy.channel_id IS NOT NULL THEN 'legacy_channel_estimate' WHEN owner.channel_id IS NOT NULL THEN 'provider_url' ELSE COALESCE(c.url_attribution,'account_missing') END AS attribution,
  c.name AS account_name,c.updated_at AS config_updated_at,c.deleted,c.multiplier,owner.channel_id AS explicit_channel_id,ch.name AS channel_name,ch.code AS channel_code,ch.remark AS channel_remark,ch.revision AS channel_revision,pl.provider_id,p.site_type AS provider_site_type,
@@ -205,7 +211,7 @@ const profitOperationsBase = `WITH ` + profitOperationsCohort + `, event_rows AS
   CASE WHEN legacy.channel_id IS NOT NULL THEN 'explicit' WHEN owner.channel_id IS NOT NULL AND c.url_key='unknown:oauth_dynamic_endpoint' THEN 'provider_import' WHEN owner.channel_id IS NOT NULL THEN 'provider_url' WHEN c.url_key IS NULL OR c.url_key LIKE 'unknown:%' THEN 'unbound_unknown' ELSE 'unbound_url' END) AS assignment,
  e.amount AS upstream_reported,e.settled_amount AS upstream_debit,COALESCE(c.cost_basis,'account_missing') AS cost_basis,
  COALESCE(NULLIF(u.requested_model,''),u.model) AS public_model,
- u.total_cost AS cost_base
+ CASE WHEN u.cache_billing IS NULL THEN u.total_cost ELSE ` + usageLogUpstreamBaseCostSQL("u") + ` END AS cost_base
  FROM usage_logs u LEFT JOIN accounts_config c ON c.id=u.account_id
  LEFT JOIN provider_profit_charges e ON e.usage_log_id=u.id AND e.account_id=u.account_id AND e.local_created_at=u.created_at
  LEFT JOIN LATERAL provider_profit_account_at(u.account_id,u.created_at) h ON true
@@ -229,8 +235,8 @@ const profitOperationsBase = `WITH ` + profitOperationsCohort + `, event_rows AS
  SELECT *,CASE WHEN cost_base>=0 AND cost_base<'Infinity'::numeric AND multiplier>=0 AND multiplier<'Infinity'::numeric THEN cost_base*multiplier END AS estimated,
  CASE WHEN total_cost>=0 AND total_cost<'Infinity'::numeric THEN total_cost END AS standard,
  CASE WHEN actual_cost>=0 AND actual_cost<'Infinity'::numeric THEN actual_cost END AS income,
- CASE WHEN stream AND first_token_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR input_tokens>0 OR output_tokens>0 OR cache_read_tokens>0 OR cache_creation_tokens>0) THEN first_token_ms END AS ttft,
- CASE WHEN duration_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR input_tokens>0 OR output_tokens>0 OR cache_read_tokens>0 OR cache_creation_tokens>0) THEN duration_ms END AS measured_duration
+ CASE WHEN stream AND first_token_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR upstream_input_tokens>0 OR upstream_output_tokens>0 OR upstream_cache_read_tokens>0 OR upstream_cache_creation_tokens>0) THEN first_token_ms END AS ttft,
+ CASE WHEN duration_ms>0 AND (actual_cost>0 OR total_cost>0 OR account_stats_cost>0 OR upstream_input_tokens>0 OR upstream_output_tokens>0 OR upstream_cache_read_tokens>0 OR upstream_cache_creation_tokens>0) THEN duration_ms END AS measured_duration
  FROM scoped
 ), priced AS (
  -- Bound channels do not take a per-request bill. Their report cost is the
@@ -251,6 +257,16 @@ const profitWalletColumns = `,
  CASE WHEN count(DISTINCT provider_id)=1 AND count(provider_id)=count(*) THEN max(wallet_error_at) END AS wallet_error_at`
 
 var profitOperationsAggregate = `count(*) AS requests,
+ COALESCE(sum(upstream_input_tokens),0) AS input_tokens,
+ COALESCE(sum(upstream_output_tokens),0) AS output_tokens,
+ COALESCE(sum(upstream_cache_creation_tokens),0) AS cache_creation_tokens,
+ COALESCE(sum(upstream_cache_read_tokens) FILTER(WHERE upstream_cache_read_known),0) AS cache_read_tokens,
+ COALESCE(sum(upstream_input_tokens+upstream_output_tokens),0) AS total_tokens,
+ count(*) FILTER(WHERE upstream_cache_read_known) AS cache_read_known_requests,
+ count(*) FILTER(WHERE NOT upstream_cache_read_known) AS cache_read_unknown_requests,
+ count(*) FILTER(WHERE cache_billing IS NOT NULL) AS upstream_cost_snapshot_requests,
+ count(*) FILTER(WHERE cache_billing IS NULL) AS historical_total_cost_fallback_requests,
+ count(*) FILTER(WHERE cache_billing IS NOT NULL AND upstream_base_cost IS NULL) AS unknown_upstream_base_cost_requests,
  CASE WHEN count(*)=0 THEN 0 WHEN count(standard)=count(*) THEN sum(standard) END AS standard_charge,
  CASE WHEN count(*)=0 THEN 0 WHEN count(income)=count(*) THEN sum(income) END AS request_income,
  count(*) FILTER(WHERE standard IS NULL) AS unknown_standard_requests,
@@ -375,7 +391,7 @@ func (r *channelRepository) ReadProfitOperations(ctx context.Context, f service.
  'catalog_total',(SELECT count(DISTINCT key) FROM cohort c WHERE NOT deleted AND ($6::bigint=0 OR EXISTS(SELECT 1 FROM account_groups ag WHERE ag.account_id=c.id AND ag.group_id=$6))),
  'account_details_limit',100,'historical_upstream_snapshot_requests',(SELECT count(*) FROM scoped WHERE attribution='historical_channel'),'historical_cost_multiplier_snapshot_requests',0,
  'wallet_synced_at',(SELECT to_jsonb(max(observed_at)) FROM provider_spend_snapshots WHERE window_from=$1 AND window_until=$2 AND amount IS NOT NULL),
- 'cost_formula','bound channel: provider_spend_snapshots for this exact window (today also falls back to channel-operations today_spend); wallet total is not split by account or model; unbound channel: usage_logs.total_cost * current extra.cost_multiplier (default 0.1)',
+ 'cost_formula','bound channel: provider_spend_snapshots for this exact window (today also falls back to channel-operations today_spend); wallet total is not split by account or model; unbound channel: cache_billing.upstream_base_cost * current extra.cost_multiplier, with SQL-NULL cache_billing rows falling back to historical usage_logs.total_cost',
  'income_source','persisted usage_logs.actual_cost; subscription usage valuation, not cash receipts; no guarantee of debit in simple mode',
  'standard_source','persisted usage_logs.total_cost; historical model/cache/per-request pricing is not recalculated',
  'account_rate_multiplier_used',false,'error_rate',NULL)`

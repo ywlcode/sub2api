@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/regional"
 	"github.com/Wei-Shaw/sub2api/internal/regional/ledger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -56,8 +55,15 @@ type regionalMeterAttempt struct {
 	price            ledger.Price
 	output           int64
 	fullOutputWindow bool
+	streamRequested  bool
 	sent             atomic.Bool
-	finalUsage       atomic.Pointer[OpenAIUsage]
+	finalUsage       atomic.Pointer[regionalTerminalUsage]
+	terminalConflict atomic.Bool
+	billingMu        sync.Mutex
+	prepared         *ledger.Event
+	decision         *CacheBillingDecision
+	unconfirmed      *ledger.Event
+	finalEvent       *ledger.Event
 }
 type regionalMeterSessionKey struct{}
 type regionalMeterSession struct {
@@ -78,13 +84,16 @@ func regionalMeterFinishForward(ctx context.Context, result *OpenAIForwardResult
 // A metered turn has one billable upstream submission. Unknown failures cannot
 // be retried under a fresh identity, even if no downstream bytes were produced.
 func regionalMeterAttemptFrom(ctx context.Context) *regionalMeterAttempt {
-	attempt, _ := ctx.Value(regionalMeterKey{}).(*regionalMeterAttempt)
-	if attempt == nil {
-		if session, ok := ctx.Value(regionalMeterSessionKey{}).(*regionalMeterSession); ok {
-			attempt = session.current.Load()
-		}
+	if ctx == nil {
+		return nil
 	}
-	return attempt
+	if attempt, bound := ctx.Value(regionalMeterKey{}).(*regionalMeterAttempt); bound {
+		return attempt
+	}
+	if session, ok := ctx.Value(regionalMeterSessionKey{}).(*regionalMeterSession); ok {
+		return session.current.Load()
+	}
+	return nil
 }
 
 func regionalMeterObserveUsage(ctx context.Context, raw []byte, terminal string) {
@@ -95,6 +104,12 @@ func regionalMeterObserveUsage(ctx context.Context, raw []byte, terminal string)
 	if terminal != "json" && terminal != "response.completed" && terminal != "response.done" {
 		return
 	}
+	recorded := false
+	defer func() {
+		if !recorded && attempt.finalUsage.Load() != nil {
+			attempt.terminalConflict.Store(true)
+		}
+	}()
 	usage := gjson.GetBytes(raw, "response.usage")
 	if !usage.Exists() {
 		usage = gjson.GetBytes(raw, "usage")
@@ -130,7 +145,14 @@ func regionalMeterObserveUsage(ctx context.Context, raw []byte, terminal string)
 	if measured.InputTokens != int(input) || measured.OutputTokens != int(output) {
 		return
 	}
-	attempt.finalUsage.Store(&measured)
+	proof := &regionalTerminalUsage{usage: measured}
+	if attempt.reservation.CachePolicy != nil {
+		proof.cacheEligible = attempt.strictTerminal(raw, terminal, measured)
+	}
+	if !attempt.finalUsage.CompareAndSwap(nil, proof) && *attempt.finalUsage.Load() != *proof {
+		attempt.terminalConflict.Store(true)
+	}
+	recorded = true
 }
 
 func regionalMeterValidatePayload(ctx context.Context, raw []byte) error {
@@ -297,17 +319,38 @@ func (s *OpenAIGatewayService) beginRegionalMeter(ctx context.Context, c *gin.Co
 	r.PricingVersion = p.Version()
 	r.Maximum = maximum
 	r.PayloadSHA256 = hex.EncodeToString(digest[:])
+	// The only source of this policy is the primary's own account-bound
+	// snapshot. A reservation returned by admission cannot assert capability.
+	r.CachePolicy, r.CacheOutputLimit = nil, 0
+	if verifier, ok := m.Ledger.(ledger.CacheBillingPreparer); ok && verifier.SupportsCacheBilling(ledger.CacheBillingEventVersion) &&
+		r.LeaseID == "" && !s.cfg.IsSecondary() && p.CacheRead <= p.Input {
+		id, _, mode, revision := s.channelService.PromptCachePolicyForAccount(ctx, account.ID)
+		policy := ledger.CachePolicy{EventVersion: ledger.CacheBillingEventVersion, Version: ledger.CacheDecisionVersion, Policy: mode, ChannelID: id, ChannelRevision: revision, Algorithm: promptCacheShadowSimulationAlgorithm}
+		if policy.Valid() {
+			r.CachePolicy = &policy
+			r.CacheOutputLimit = output
+		}
+	}
 	fresh, err := m.Ledger.Reserve(ctx, r)
+	if r.CachePolicy != nil && errors.Is(err, ledger.ErrCachePolicyUnavailable) {
+		// The authority confirmed rollback before dispatch (e.g. the channel
+		// changed since the producer snapshot). Ambiguous errors never retry.
+		r.CachePolicy, r.CacheOutputLimit = nil, 0
+		fresh, err = m.Ledger.Reserve(ctx, r)
+	}
 	if err != nil {
 		return ctx, nil, err
 	}
 	if !fresh {
 		return ctx, nil, ledger.ErrAlreadyDispatched
 	}
-	attempt := &regionalMeterAttempt{ledger: m.Ledger, reservation: r, price: p, output: output, fullOutputWindow: account.Type == AccountTypeOAuth}
+	attempt := &regionalMeterAttempt{ledger: m.Ledger, reservation: r, price: p, output: output, fullOutputWindow: account.Type == AccountTypeOAuth, streamRequested: gjson.GetBytes(body, "stream").Type == gjson.True}
 	ctx = context.WithValue(ctx, regionalMeterKey{}, attempt)
 	finish := func(result *OpenAIForwardResult, forwardErr error) error {
 		if result != nil {
+			if result.CacheBilling == nil {
+				attachCacheBilling(ctx, result)
+			}
 			result.RegionalMetered = true
 		}
 		if !attempt.sent.Load() {
@@ -315,39 +358,7 @@ func (s *OpenAIGatewayService) beginRegionalMeter(ctx context.Context, c *gin.Co
 			defer cancel()
 			return m.Ledger.CancelBeforeStart(cleanup, r.RequestID)
 		}
-		// Existing HTTP adapters do not all expose a terminal-usage flag. On an
-		// interrupted turn retain the hold rather than trusting partial counters.
-		measured := attempt.finalUsage.Load()
-		if forwardErr != nil || result == nil || result.UsageUnavailable || measured == nil {
-			return errors.New("regional final usage unavailable; hold retained")
-		}
-		measuredTokens := *measured
-		// Cache presence is protection metadata, not a billable token counter.
-		measuredTokens.CacheReadKnown = result.Usage.CacheReadKnown
-		measuredTokens.cacheReadMediaObserved = result.Usage.cacheReadMediaObserved
-		if result.Usage != measuredTokens {
-			return errors.New("regional usage differs from terminal evidence")
-		}
-		if result.ImageCount != 0 || result.VideoCount != 0 || result.Usage.ImageInputTokens != 0 || result.Usage.ImageOutputTokens != 0 || result.Usage.OutputTokens > int(output) {
-			return errors.New("regional usage outside text cost bounds")
-		}
-		if result.UpstreamResponseModelConflict || result.UpstreamModel != "" && result.UpstreamModel != model || result.ServiceTier != nil && *result.ServiceTier != "" && *result.ServiceTier != "default" {
-			return errors.New("regional pricing identity changed")
-		}
-		u := result.Usage
-		input := int64(u.InputTokens) - int64(u.CacheCreationInputTokens) - int64(u.CacheReadInputTokens)
-		charge, err := p.Charge(input, int64(u.OutputTokens), int64(u.CacheCreationInputTokens), int64(u.CacheReadInputTokens))
-		if err != nil {
-			return err
-		}
-		completed := time.Now().UTC()
-		if completed.Before(r.AdmittedAt) {
-			completed = r.AdmittedAt
-		}
-		event := ledger.Event{Usage: regional.UsageEvent{SchemaVersion: regional.SchemaVersion, EventID: r.RequestID, LeaseID: r.LeaseID, RegionID: r.RegionID, UserID: r.UserID, APIKeyID: r.APIKeyID, AccountID: r.AccountID, AdmittedAt: r.AdmittedAt, CompletedAt: completed, Charge: charge}, Model: r.Model, PricingVersion: r.PricingVersion, PayloadSHA256: r.PayloadSHA256, InputTokens: input, OutputTokens: int64(u.OutputTokens), CacheCreationTokens: int64(u.CacheCreationInputTokens), CacheReadTokens: int64(u.CacheReadInputTokens)}
-		settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		return m.Ledger.Complete(settle, event)
+		return attempt.finish(ctx, result, forwardErr)
 	}
 	return ctx, finish, nil
 }
@@ -363,7 +374,11 @@ func (s *OpenAIGatewayService) wrapRegionalWSTurns(ctx context.Context, c *gin.C
 	}
 	session := &regionalMeterSession{}
 	var mu sync.Mutex
-	finishes := map[int]func(*OpenAIForwardResult, error) error{}
+	type wsTurnMeter struct {
+		attempt *regionalMeterAttempt
+		finish  func(*OpenAIForwardResult, error) error
+	}
+	finishes := map[int]wsTurnMeter{}
 	seen := map[int]bool{}
 	prepare := func(turn int, payload []byte) error {
 		mu.Lock()
@@ -379,7 +394,7 @@ func (s *OpenAIGatewayService) wrapRegionalWSTurns(ctx context.Context, c *gin.C
 		if attempt == nil {
 			return errors.New("missing turn meter")
 		}
-		finishes[turn] = finish
+		finishes[turn] = wsTurnMeter{attempt, finish}
 		seen[turn] = true
 		session.current.Store(attempt)
 		return nil
@@ -393,6 +408,16 @@ func (s *OpenAIGatewayService) wrapRegionalWSTurns(ctx context.Context, c *gin.C
 	}
 	before := wrapped.BeforeRequest
 	after := wrapped.AfterTurn
+	cacheContext := wrapped.CacheBillingContext
+	wrapped.CacheBillingContext = func(ctx context.Context, turn int) context.Context {
+		if cacheContext != nil {
+			ctx = cacheContext(ctx, turn)
+		}
+		mu.Lock()
+		current := finishes[turn]
+		mu.Unlock()
+		return context.WithValue(ctx, regionalMeterKey{}, current.attempt)
+	}
 	wrapped.BeforeRequest = func(turn int, payload []byte, model string) error {
 		if before != nil {
 			if err := before(turn, payload, model); err != nil {
@@ -406,11 +431,12 @@ func (s *OpenAIGatewayService) wrapRegionalWSTurns(ctx context.Context, c *gin.C
 	}
 	wrapped.AfterTurn = func(turn int, result *OpenAIForwardResult, turnErr error) {
 		mu.Lock()
-		finish := finishes[turn]
+		current := finishes[turn]
 		delete(finishes, turn)
 		mu.Unlock()
-		if finish != nil {
-			turnErr = errors.Join(turnErr, finish(result, turnErr))
+		if current.finish != nil {
+			session.current.CompareAndSwap(current.attempt, nil)
+			turnErr = errors.Join(turnErr, current.finish(result, turnErr))
 		}
 		if after != nil {
 			after(turn, result, turnErr)
@@ -419,10 +445,11 @@ func (s *OpenAIGatewayService) wrapRegionalWSTurns(ctx context.Context, c *gin.C
 	cleanup := func() {
 		mu.Lock()
 		defer mu.Unlock()
-		for turn, finish := range finishes {
-			_ = finish(nil, errors.New("websocket ended without final usage"))
+		for turn, current := range finishes {
+			_ = current.finish(nil, errors.New("websocket ended without final usage"))
 			delete(finishes, turn)
 		}
+		session.current.Store(nil)
 	}
 	return context.WithValue(ctx, regionalMeterSessionKey{}, session), &wrapped, cleanup, nil
 }

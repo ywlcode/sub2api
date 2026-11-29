@@ -53,6 +53,27 @@ const performanceQualityRoundsSQL = ` SELECT p.account_id,p.id,r.quality_round_i
 const performanceMetricsSQL = `
 WITH source AS (
  SELECT u.*, t.detail,
+  CASE
+   WHEN u.cache_billing IS NULL THEN COALESCE(u.input_tokens,0)+COALESCE(u.cache_read_tokens,0)+COALESCE(u.cache_creation_tokens,0)
+   WHEN jsonb_typeof(u.cache_billing #> '{upstream,total_input_tokens}')='number'
+    THEN (u.cache_billing #>> '{upstream,total_input_tokens}')::bigint
+  END AS upstream_total_input_tokens,
+  CASE
+   WHEN u.cache_billing IS NULL THEN u.cache_creation_tokens
+   WHEN jsonb_typeof(u.cache_billing #> '{upstream,cache_creation_tokens}')='number'
+    THEN (u.cache_billing #>> '{upstream,cache_creation_tokens}')::bigint
+   ELSE 0
+  END AS upstream_cache_creation_tokens,
+  CASE
+   WHEN u.cache_billing IS NULL THEN u.cache_read_tokens
+   WHEN u.cache_billing #>> '{upstream,cache_read_known}'='true'
+    THEN CASE WHEN jsonb_typeof(u.cache_billing #> '{upstream,cache_read_tokens}')='number'
+     THEN (u.cache_billing #>> '{upstream,cache_read_tokens}')::bigint ELSE 0 END
+  END AS upstream_cache_read_tokens,
+  CASE
+   WHEN u.cache_billing IS NULL THEN u.cache_read_tokens IS NOT NULL
+   ELSE COALESCE(u.cache_billing #>> '{upstream,cache_read_known}'='true',false)
+  END AS upstream_cache_read_known,
   (jsonb_path_query_first_tz(jsonb_build_object('at',
    regexp_replace(regexp_replace(t.detail->>'started_at','Z$','+00:00'),
     '(\.[0-9]{6})[0-9]+([+-])','\1\2')),
@@ -81,10 +102,13 @@ WITH source AS (
  COUNT(*) FILTER(WHERE output_tokens>=2 AND duration_ms>0) AS tps_n,
  AVG(first_token_ms) FILTER(WHERE stream AND first_token_ms>=0 AND first_token_ms<=duration_ms AND output_tokens>=2) AS ttft,
  COUNT(*) FILTER(WHERE stream AND first_token_ms>=0 AND first_token_ms<=duration_ms AND output_tokens>=2) AS ttft_n,
- AVG(100.0*cache_read_tokens/NULLIF(input_tokens::numeric+cache_read_tokens+cache_creation_tokens,0))
-  FILTER(WHERE input_tokens>=0 AND cache_read_tokens>=0 AND cache_creation_tokens>=0) AS cache_percent,
- COUNT(*) FILTER(WHERE input_tokens>=0 AND cache_read_tokens>=0 AND cache_creation_tokens>=0
-  AND input_tokens::numeric+cache_read_tokens+cache_creation_tokens>0) AS cache_n
+ AVG(100.0*upstream_cache_read_tokens/NULLIF(upstream_total_input_tokens::numeric,0))
+  FILTER(WHERE upstream_cache_read_known AND upstream_total_input_tokens>0
+   AND upstream_cache_creation_tokens>=0 AND upstream_cache_read_tokens>=0
+   AND upstream_cache_read_tokens+upstream_cache_creation_tokens<=upstream_total_input_tokens) AS cache_percent,
+ COUNT(*) FILTER(WHERE upstream_cache_read_known AND upstream_total_input_tokens>0
+  AND upstream_cache_creation_tokens>=0 AND upstream_cache_read_tokens>=0
+  AND upstream_cache_read_tokens+upstream_cache_creation_tokens<=upstream_total_input_tokens) AS cache_n
  FROM successful GROUP BY account_id
 ), rounds AS (
 ` + performanceQualityRoundsSQL + `

@@ -92,9 +92,9 @@ func adminUsageLogResponses(c *gin.Context, records []service.UsageLog) any {
 		}
 		return out
 	}
-	out := make([]dto.AdminUsageLog, 0, len(records))
+	out := make([]dto.FullAdminUsageLog, 0, len(records))
 	for i := range records {
-		out = append(out, *dto.UsageLogFromServiceAdmin(&records[i]))
+		out = append(out, *dto.UsageLogFromServiceFullAdmin(&records[i]))
 	}
 	return out
 }

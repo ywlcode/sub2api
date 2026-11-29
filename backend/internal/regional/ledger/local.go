@@ -274,8 +274,15 @@ func (l *Local) Pending(ctx context.Context, limit int) ([]Event, error) {
 		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(raw, &e); err != nil {
+		// Never silently strip an unknown billing extension from a pending
+		// event and then send a different v1 event to the authority.
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&e); err != nil {
 			return nil, err
+		}
+		if !e.legacyUsage() {
+			return nil, ErrConflict
 		}
 		out = append(out, e)
 	}

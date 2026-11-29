@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -472,6 +473,89 @@ func buildOpenAIWSHTTPBridgeFailedEvent(responseID, model string, createdAt int6
 	return body
 }
 
+// Keep each generated tool event with its original SSE data. A tool call may
+// expand to several client frames or cause the terminal JSON to be re-encoded.
+type openAIWSBridgeEvents struct {
+	lines       responsesBillingLines
+	scanErr     func() error
+	tools       *apicompat.ResponsesClientToolStreamRestorer
+	maxLineSize int
+	err         error
+}
+
+func newOpenAIWSBridgeEvents(scanner *bufio.Scanner, mapping apicompat.ResponsesClientToolMapping, maxLineSize int, billingCtx context.Context) *openAIWSBridgeEvents {
+	e := &openAIWSBridgeEvents{maxLineSize: maxLineSize, scanErr: scanner.Err}
+	e.lines = responsesBillingLines{next: scanner.Scan, text: scanner.Text, enabled: cacheBillingProjectionEnabled(billingCtx)}
+	if hasResponsesClientToolMapping(mapping) {
+		documents := newOpenAISSEJSONDocumentScanner(scanner)
+		e.tools = apicompat.NewResponsesClientToolStreamRestorer(mapping)
+		e.lines.next, e.lines.text = documents.Scan, documents.Text
+		if e.lines.enabled {
+			e.lines.next, e.lines.text = responsesBillingScan(billingCtx, documents, bufio.ScanLines)
+		}
+	} else if e.lines.enabled {
+		// Preserve the physical line ending for the billing reader's terminal
+		// dispatch check. Plain WS bridges do not repair concatenated documents.
+		scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+			n, token, err := bufio.ScanLines(data, atEOF)
+			if token != nil {
+				token = data[:n]
+			}
+			return n, token, err
+		})
+	}
+	return e
+}
+
+func (e *openAIWSBridgeEvents) read(yield func(raw, client []byte) bool) {
+	var eventType string
+	for e.lines.scan() {
+		line := e.lines.line
+		if name, ok := extractOpenAISSEEventLine(line); ok {
+			eventType = name
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			eventType = ""
+			continue
+		}
+		data, ok := extractOpenAISSEDataLine(line)
+		data = strings.TrimSpace(data)
+		if !ok || data == "" {
+			continue
+		}
+		raw := []byte(data)
+		if e.tools == nil || !json.Valid(raw) {
+			client := raw
+			if eventType != "" {
+				client = []byte(openAICompatPayloadWithEventType(data, eventType))
+			}
+			if !yield(raw, client) {
+				return
+			}
+			continue
+		}
+		frames, _, err := e.tools.RestoreEvent(raw)
+		if err != nil {
+			e.err = fmt.Errorf("restore Responses client tool event: %w", err)
+			return
+		}
+		for _, frame := range frames {
+			if len(frame)+len("data: ") >= e.maxLineSize {
+				e.err = errors.New("restored Responses client tool event exceeds maximum line size")
+				return
+			}
+			if eventType != "" && gjson.GetBytes(frame, "type").String() == "" {
+				frame = []byte(openAICompatPayloadWithEventType(string(frame), eventType))
+			}
+			if !yield(raw, frame) {
+				return
+			}
+		}
+	}
+	e.err = e.scanErr()
+}
+
 func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	ctx context.Context,
 	c *gin.Context,
@@ -486,6 +570,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	grokCacheIdentity string,
 	turn int,
 	writeClientMessage func([]byte) error,
+	turnHooks ...*OpenAIWSIngressHooks,
 ) (*OpenAIForwardResult, error) {
 	if s == nil {
 		return nil, errors.New("service is nil")
@@ -498,6 +583,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 	if writeClientMessage == nil {
 		return nil, errors.New("client websocket writer is nil")
+	}
+	var hooks *OpenAIWSIngressHooks
+	if len(turnHooks) > 0 {
+		hooks = turnHooks[0]
 	}
 	ctx = withOpenAITransportMode(ctx, "http_bridge")
 	responseModelObserver := &upstreamResponseModelObserver{}
@@ -679,6 +768,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	var forwardStart time.Time
 	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
 	var resp *http.Response
+	var billingCtx context.Context
 	for {
 		upstreamReq, buildErr := buildUpstreamRequest(body)
 		if buildErr != nil {
@@ -722,6 +812,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		// for unsent recovery, including any later rejected-field attempt.
 		if forwardStart.IsZero() {
 			forwardStart = requesttiming.Now(ctx)
+		}
+		// The HTTP transport captures the final request (including retries).
+		// Bind its observer to this WS turn before the physical submission.
+		billingCtx = hooks.cacheBillingContext(upstreamReq.Context(), turn)
+		if billingCtx != nil {
+			upstreamReq = upstreamReq.WithContext(billingCtx)
 		}
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		if err != nil {
@@ -822,6 +918,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
+	if cacheBillingProjectionEnabled(billingCtx) {
+		// The admitted upstream request carries the turn, while the WS
+		// client owns cancellation after the HTTP headers are received.
+		billingCtx = cacheBillingResponseContext(c, resp)
+	}
 	ctx = bindOpenAI429ResponseObservation(ctx, resp, c)
 	defer func() { _ = resp.Body.Close() }()
 	// upstreamCtx cancellation interrupts the transport read. Keep Body.Close
@@ -832,6 +933,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 
 	responseID := ""
 	usage := OpenAIUsage{}
+	var cacheDecision *CacheBillingDecision
+	earlyUsage := false
 	usageObserved := false
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
@@ -873,6 +976,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		result := &OpenAIForwardResult{
 			RequestID:                     responseID,
 			Usage:                         usage,
+			CacheBilling:                  cacheDecision,
 			UsageUnavailable:              strictSession && !usageObserved,
 			ObservedUsageOnError:          strictSession && usageObserved,
 			streamReadIncomplete:          strictSession && upstreamTerminalEvent == "",
@@ -924,15 +1028,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	if s.cfg != nil && s.cfg.RequestGateway().MaxLineSize > 0 {
 		maxLineSize = s.cfg.RequestGateway().MaxLineSize
 	}
-	if hasResponsesClientToolMapping(clientToolMapping) {
-		resp.Body = newResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize)
-	}
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	defer putSSEScannerBuf64K(scanBuf)
-
-	pendingSSEEventType := ""
+	events := newOpenAIWSBridgeEvents(scanner, clientToolMapping, maxLineSize, billingCtx)
 	finalizeBareError := func() error {
 		if !bareErrorPending {
 			return nil
@@ -968,35 +1068,19 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		markOpenAIWSClientVisibleFailure(c, "response.failed", clientMessage)
 		return nil
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if eventType, ok := extractOpenAISSEEventLine(line); ok {
-			pendingSSEEventType = eventType
-			continue
-		}
-		if strings.TrimSpace(line) == "" {
-			pendingSSEEventType = ""
-			continue
-		}
-		data, ok := extractOpenAISSEDataLine(line)
-		if !ok {
-			continue
-		}
-		trimmedData := strings.TrimSpace(data)
-		if trimmedData == "" {
-			continue
-		}
-		if trimmedData == "[DONE]" {
+	for rawFrame, upstreamMessage := range events.read {
+		if bytes.Equal(upstreamMessage, []byte("[DONE]")) {
 			sawDone = true
 			continue
 		}
-
-		upstreamMessage := []byte(openAICompatPayloadWithEventType(trimmedData, pendingSSEEventType))
 		if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
+		if hooks != nil && hooks.ObserveUpstreamResponse != nil && (eventType == "response.completed" || eventType == "response.done") {
+			hooks.ObserveUpstreamResponse(turn, rawFrame)
+		}
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
 		}
@@ -1038,7 +1122,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		imageCounter.AddSSEData(upstreamMessage)
 
-		if needModelReplace && len(mappedModelBytes) > 0 && openAIWSEventMayContainModel(eventType) && strings.Contains(trimmedData, mappedModel) {
+		if needModelReplace && len(mappedModelBytes) > 0 && openAIWSEventMayContainModel(eventType) && bytes.Contains(upstreamMessage, mappedModelBytes) {
 			upstreamMessage = replaceOpenAIWSMessageModel(upstreamMessage, mappedModel, originalModel)
 		}
 		if s.toolCorrector != nil && openAIWSEventMayContainToolCalls(eventType) && openAIWSMessageLikelyContainsToolCalls(upstreamMessage) {
@@ -1176,7 +1260,22 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					pendingClientMessageBytes = 0
 				}
 				messages = append(messages, clientMessage)
-				for _, message := range messages {
+				for i, message := range messages {
+					if i == len(messages)-1 && (eventType == "response.completed" || eventType == "response.done") && events.lines.enabled {
+						if !events.lines.complete {
+							disableCacheBilling(billingCtx, "unsupported_terminal_framing")
+						} else if checkOpenAIWSCacheBillingUsage(billingCtx, rawFrame, eventType, responseID, usage, earlyUsage) {
+							metadata := resultWithUsage()
+							// Strict mode retains partial usage on errors. This frame
+							// has already passed the upstream success check.
+							metadata.UpstreamTerminalEvent = eventType
+							metadata.streamReadIncomplete = false
+							metadata.ObservedUsageOnError = false
+							metadata.UpstreamHeaders = resp.Header
+							message = rewriteCacheBillingClientUsage(billingCtx, message, APIProtocolResponses, usage, metadata)
+							cacheDecision = metadata.CacheBilling
+						}
+					}
 					if err := writeClientMessage(message); err != nil {
 						if isOpenAIWSClientDisconnectError(err) {
 							clientDisconnected = true
@@ -1196,6 +1295,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 							fmt.Errorf("write client websocket event: %w", err),
 							wroteDownstream,
 						)
+					}
+					if !earlyUsage && events.lines.enabled {
+						earlyUsage = cacheWireEarlyResponsesUsage(message, gjson.GetBytes(message, "type").String())
 					}
 					if !isKeepalive {
 						wroteDownstream = true
@@ -1246,12 +1348,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if finalizeErr := finalizeBareError(); finalizeErr != nil {
 			return resultWithUsage(), finalizeErr
 		}
-		if scanErr := scanner.Err(); scanErr != nil {
+		if scanErr := events.err; scanErr != nil {
 			return resultWithUsage(), fmt.Errorf("read upstream http bridge stream after error event: %w", scanErr)
 		}
 		return resultWithUsage(), errors.New(bareErrorMessage)
 	}
-	if err := scanner.Err(); err != nil {
+	if err := events.err; err != nil {
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
 		if upstreamCtx.Err() != nil {
 			return resultWithUsage(), context.Cause(upstreamCtx)

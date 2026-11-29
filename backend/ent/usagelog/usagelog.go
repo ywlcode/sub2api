@@ -114,6 +114,8 @@ const (
 	FieldVideoDurationSeconds = "video_duration_seconds"
 	// FieldCacheTTLOverridden holds the string denoting the cache_ttl_overridden field in the database.
 	FieldCacheTTLOverridden = "cache_ttl_overridden"
+	// FieldCacheBilling holds the string denoting the cache_billing field in the database.
+	FieldCacheBilling = "cache_billing"
 	// FieldCustomerCostDetails holds the string denoting the customer_cost_details field in the database.
 	FieldCustomerCostDetails = "customer_cost_details"
 	// FieldQueueTiming holds the string denoting the queue_timing field in the database.
@@ -222,6 +224,7 @@ var Columns = []string{
 	FieldVideoResolution,
 	FieldVideoDurationSeconds,
 	FieldCacheTTLOverridden,
+	FieldCacheBilling,
 	FieldCustomerCostDetails,
 	FieldQueueTiming,
 	FieldCreatedAt,

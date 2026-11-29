@@ -5,21 +5,46 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"strconv"
-	"strings"
 )
 
 func (h *ChannelHandler) UpstreamChannelService() *service.ChannelService { return h.channelService }
+
+type upstreamChannelAdminResult struct {
+	*service.UpstreamChannel
+	PromptCacheBillingSupported bool `json:"prompt_cache_billing_supported"`
+}
+
+func upstreamChannelRejected(e error) bool {
+	return errors.Is(e, service.ErrUpstreamChannelValidation) || errors.Is(e, service.ErrUpstreamChannelConflict) ||
+		errors.Is(e, service.ErrUpstreamChannelNotFound) || errors.Is(e, service.ErrUpstreamChannelBillingUnsupported)
+}
+
 func upstreamChannelError(c *gin.Context, e error) {
-	if errors.Is(e, service.ErrUpstreamChannelValidation) || errors.Is(e, service.ErrUpstreamChannelConflict) || errors.Is(e, service.ErrUpstreamChannelNotFound) {
+	if upstreamChannelRejected(e) {
 		response.ErrorFrom(c, e)
 	} else {
 		response.InternalError(c, "上游渠道操作失败，请重试")
 	}
+}
+
+func (h *ChannelHandler) finishUpstreamChannelWrite(c *gin.Context, err error) bool {
+	// A lost DB acknowledgement can mean the write committed. Fence the old
+	// snapshot in that case too, but leave it intact for a rejected CAS.
+	if !upstreamChannelRejected(err) {
+		h.channelService.InvalidatePromptCacheShadowPolicy()
+	}
+	if err != nil {
+		upstreamChannelError(c, err)
+		return false
+	}
+	return true
 }
 func (h *ChannelHandler) upstreamChannelRepo(c *gin.Context) (service.UpstreamChannelRepository, bool) {
 	r, e := h.channelService.UpstreamChannelRepository()
@@ -40,7 +65,10 @@ func (h *ChannelHandler) ListUpstreamChannels(c *gin.Context) {
 		upstreamChannelError(c, e)
 		return
 	}
-	response.Success(c, out)
+	response.Success(c, struct {
+		*service.UpstreamChannelPage
+		PromptCacheBillingSupported bool `json:"prompt_cache_billing_supported"`
+	}{out, h.channelService.PromptCacheBillingSupported()})
 }
 func (h *ChannelHandler) GetUpstreamChannel(c *gin.Context) {
 	r, ok := h.upstreamChannelRepo(c)
@@ -53,7 +81,7 @@ func (h *ChannelHandler) GetUpstreamChannel(c *gin.Context) {
 		upstreamChannelError(c, e)
 		return
 	}
-	response.Success(c, out)
+	response.Success(c, upstreamChannelAdminResult{out, h.channelService.PromptCacheBillingSupported()})
 }
 func auditUpstreamChannel(c *gin.Context, action string, id int64, version any, targets any) {
 	raw, _ := json.Marshal(targets)
@@ -69,6 +97,10 @@ func (h *ChannelHandler) MutateUpstreamChannel(c *gin.Context) {
 	var m service.UpstreamChannelMutation
 	if c.ShouldBindJSON(&m) != nil {
 		upstreamChannelError(c, service.ErrUpstreamChannelValidation)
+		return
+	}
+	if m.PromptCacheBillingMode != nil && !h.channelService.PromptCacheBillingSupported() {
+		upstreamChannelError(c, service.ErrUpstreamChannelBillingUnsupported)
 		return
 	}
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -87,18 +119,15 @@ func (h *ChannelHandler) MutateUpstreamChannel(c *gin.Context) {
 	case "DELETE":
 		e = r.DeleteUpstreamChannel(c.Request.Context(), id, m)
 	}
-	if e != nil {
-		upstreamChannelError(c, e)
+	if !h.finishUpstreamChannelWrite(c, e) {
 		return
 	}
 	if out == nil {
-		h.channelService.InvalidatePromptCacheShadowPolicy()
 		response.Success(c, gin.H{"deleted": id})
 		return
 	}
 	middleware.SetAuditExtra(c, map[string]any{"target_channel_id": out.ID, "config_version": out.Revision})
-	h.channelService.InvalidatePromptCacheShadowPolicy()
-	response.Success(c, out)
+	response.Success(c, upstreamChannelAdminResult{out, h.channelService.PromptCacheBillingSupported()})
 }
 func (h *ChannelHandler) ReadUpstreamChannelBindings(c *gin.Context) {
 	r, ok := h.upstreamChannelRepo(c)
@@ -139,11 +168,9 @@ func (h *ChannelHandler) BindUpstreamChannelAccounts(c *gin.Context) {
 	auditUpstreamChannel(c, "bind", m.ChannelID, 0, m.Bindings)
 	middleware.SetAuditExtra(c, map[string]any{"requested_count": len(m.Bindings)})
 	out, e := r.BindUpstreamChannelAccounts(c.Request.Context(), m)
-	if e != nil {
-		upstreamChannelError(c, e)
+	if !h.finishUpstreamChannelWrite(c, e) {
 		return
 	}
-	h.channelService.InvalidatePromptCacheShadowPolicy()
 	response.Success(c, gin.H{"items": out})
 }
 func (h *ChannelHandler) UpstreamChannelMembers(c *gin.Context) {

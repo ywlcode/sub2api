@@ -61,8 +61,9 @@ const openAICyberIdentityMetricsLogInterval = 1024
 var openAICyberIdentityMetricsLogCounter atomic.Uint64
 
 type openAIWSTurnChannelMappingSnapshot struct {
-	turn    int
-	mapping service.ChannelMappingResult
+	turn           int
+	mapping        service.ChannelMappingResult
+	requestedModel string
 }
 
 type openAIWSCyberTurnContext struct {
@@ -1248,7 +1249,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.Forward(rpmAdmission.forwardContext(c.Request.Context(), account), c, account, attemptBody)
+			forwardCtx := h.withCacheBillingRequestPricing(rpmAdmission.forwardContext(c.Request.Context(), account), c, apiKey, subscription, account, channelMapping, reqModel, pricingAt, headerTimeoutRetries, body, sessionHashBody, nativeV2)
+			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
 		if service.IsUpstreamModerationDenied(err) {
 			return
@@ -1942,7 +1944,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.ForwardAsAnthropic(rpmAdmission.forwardContext(c.Request.Context(), account), c, account, forwardBody, promptCacheKey, defaultMappedModel)
+			forwardCtx := h.withCacheBillingRequestPricing(rpmAdmission.forwardContext(c.Request.Context(), account), c, apiKey, subscription, account, channelMappingMsg, reqModel, pricingAt, headerTimeoutRetries, body, body, false)
+			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
 		if service.IsUpstreamModerationDenied(err) {
 			return
@@ -3818,7 +3821,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Passthrough rejects overlapping response.create frames, so one immutable
 		// turn-tagged slot preserves the exact mapping used for the in-flight request.
 		var turnChannelMapping atomic.Pointer[openAIWSTurnChannelMappingSnapshot]
-		turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: 1, mapping: channelMappingWS})
+		turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: 1, mapping: channelMappingWS, requestedModel: reqModel})
 		// turn 级定价：首轮回退到 TurnStarted 的所属 turn 时刻；后续 turn 由
 		// BeforeTurn 重新冻结 pricingAt 并按最新门复核当前账号。
 		var turnPricing openAIWSTurnPricing
@@ -3847,6 +3850,28 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Client identity continues to resolve from the immutable original frame.
 		var rebuiltAuditBody []byte
 		hooks := &service.OpenAIWSIngressHooks{
+			CacheBillingContext: func(turnCtx context.Context, turn int) context.Context {
+				m := turnChannelMapping.Load()
+				if m == nil || m.turn != turn {
+					return turnCtx
+				}
+				turnKey := turnBillingAPIKeys.forTurn(turn, apiKey)
+				fields := m.mapping.ToUsageFields(m.requestedModel, "")
+				if mapped := service.MapAPIKeyModel(apiKey, m.requestedModel); mapped != m.requestedModel {
+					fields.APIKeyMappedModel = mapped
+				}
+				turnStartsMu.Lock()
+				start := turnStarts[turn]
+				turnStartsMu.Unlock()
+				return service.WithCacheBillingPricing(turnCtx, service.CacheBillingRequestPricing{APIKey: turnKey, Subscription: subscription, ChannelUsageFields: fields, PricingAt: turnPricing.currentOr(start),
+					RecordMetadata: func(r *service.OpenAIForwardResult) service.OpenAIRecordUsageInput {
+						cyberTurnBodiesMu.Lock()
+						payload := cyberTurnBodies[turn].body
+						cyberTurnBodiesMu.Unlock()
+						return service.OpenAIRecordUsageInput{InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: resolveOpenAIUpstreamEndpoint(c, account, r), UserAgent: userAgent, IPAddress: clientIP, APIKeyService: h.apiKeyService,
+							SessionID: service.ExtractOpenAIClientSessionID(c, payload), ClientContext: service.ExtractUsageClientContext(c, payload), RequestPayloadHash: requestPayloadHash, QuotaPlatform: service.QuotaPlatform(turnCtx, turnKey)}
+					}})
+			},
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         reqModel,
 			InitialTurnStartedAt:        firstTurnStartedAt,
@@ -4004,7 +4029,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return "", newOpenAIWSUnsupportedModelSwitchError(mapping.MappedModel)
 				}
 				c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(c.Request.Context(), mapping.MappedModel, false))
-				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping})
+				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping, requestedModel: model})
 				return mapping.MappedModel, nil
 			},
 			BeforeTurn: func(turn int) error {
@@ -4665,7 +4690,7 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 
 func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
 	// Money-critical bills never drop on pool overflow: media, search surcharge, voice.
-	if result != nil && (result.ImageCount > 0 || result.VideoCount > 0 ||
+	if result != nil && (result.CacheBilling != nil && result.CacheBilling.Applied || result.ImageCount > 0 || result.VideoCount > 0 ||
 		result.SearchCount > 0 || result.WebSearchCalls > 0 || result.AudioUsage != nil) {
 		h.submitMandatoryUsageRecordTask(parent, task)
 		return

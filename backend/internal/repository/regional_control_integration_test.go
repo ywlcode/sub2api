@@ -94,6 +94,15 @@ func TestRegionalControlMTLSScopeAndDurableOutbox(t *testing.T) {
 	require.True(t, fresh)
 	require.NoError(t, local.Start(ctx, r.RequestID))
 	event := regionalLedgerEvent(r, 500_000_000)
+	// A valid client certificate and a funded lease grant no authority to
+	// substitute a cache discount, including by adding the decision to v1.
+	for _, version := range []int{event.Usage.SchemaVersion, ledger.CacheBillingEventVersion} {
+		untrusted := event
+		untrusted.Usage.SchemaVersion = version
+		untrusted.CacheBilling = &ledger.CacheBilling{}
+		require.Error(t, client.Settle(ctx, untrusted))
+		require.Zero(t, verified)
+	}
 	require.NoError(t, local.Complete(ctx, event))
 	count, err := local.Flush(ctx, client, 100)
 	require.NoError(t, err)

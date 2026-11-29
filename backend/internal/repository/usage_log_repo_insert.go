@@ -93,6 +93,7 @@ var usageLogInsertArgTypes = [...]string{
 	"text",        // platform
 	"jsonb",       // customer_cost_details
 	"jsonb",       // client_context
+	"jsonb",       // cache_billing
 }
 
 const (
@@ -126,6 +127,7 @@ type usageLogBestEffortRequest struct {
 }
 
 type usageLogInsertPrepared struct {
+	err            error
 	createdAt      time.Time
 	requestID      string
 	rateMultiplier float64
@@ -198,6 +200,9 @@ func (r *usageLogRepository) CreateBestEffort(ctx context.Context, log *service.
 		apiKeyID: log.APIKeyID,
 		resultCh: make(chan error, 1),
 	}
+	if req.prepared.err != nil {
+		return req.prepared.err
+	}
 	if key, ok := r.bestEffortRecentKey(req.prepared.requestID, req.apiKeyID); ok {
 		if _, exists := r.bestEffortRecent.Get(key); exists {
 			return nil
@@ -222,7 +227,13 @@ func (r *usageLogRepository) CreateBestEffort(ctx context.Context, log *service.
 }
 
 func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor, log *service.UsageLog) (bool, error) {
-	prepared := prepareUsageLogInsert(log)
+	return r.createSinglePrepared(ctx, sqlq, log, prepareUsageLogInsert(log))
+}
+
+func (r *usageLogRepository) createSinglePrepared(ctx context.Context, sqlq sqlExecutor, log *service.UsageLog, prepared usageLogInsertPrepared) (bool, error) {
+	if prepared.err != nil {
+		return false, prepared.err
+	}
 	if sqlq == nil {
 		sqlq = r.sql
 	}
@@ -300,14 +311,15 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			queue_timing,
 			platform,
 			customer_cost_details,
-			client_context
+			client_context,
+			cache_billing
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9,
 			$10, $11,
 			$12, $13, $14, $15,
 			$16, $17, $18, $19,
 			$20, $21, $22, $23, $24, $25,
-			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69
+			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 		RETURNING id, created_at
@@ -343,6 +355,10 @@ func (r *usageLogRepository) createBatched(ctx context.Context, log *service.Usa
 		prepared: prepareUsageLogInsert(log),
 		shared:   &usageLogCreateShared{},
 		resultCh: make(chan usageLogCreateResult, 1),
+	}
+
+	if req.prepared.err != nil {
+		return false, req.prepared.err
 	}
 
 	// 队列满时阻塞等待而非立即报错：本路径是 best-effort 丢弃后的最后兜底，
@@ -567,7 +583,7 @@ func (r *usageLogRepository) flushCreateBatch(db *sql.DB, batch []usageLogCreate
 
 	for _, req := range fallback {
 		fallbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		inserted, err := r.createSingle(fallbackCtx, db, req.log)
+		inserted, err := r.createSinglePrepared(fallbackCtx, db, req.log, req.prepared)
 		cancel()
 		completeUsageLogCreateRequest(req, usageLogCreateResult{inserted: inserted, err: err})
 	}
@@ -767,12 +783,12 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			queue_timing,
 			platform,
 			customer_cost_details,
-			client_context
+			client_context,
+			cache_billing
 		) AS (VALUES `)
 
-	// Each batch row prepends the synthetic input_index before the 61
-	// usage-log column values.
-	args := make([]any, 0, len(keys)*62)
+	// Each batch row also carries its input index.
+	args := make([]any, 0, len(keys)*(1+len(usageLogInsertArgTypes)))
 	argPos := 1
 	for idx, key := range keys {
 		if idx > 0 {
@@ -869,7 +885,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				queue_timing,
 				platform,
 				customer_cost_details,
-				client_context
+				client_context,
+				cache_billing
 			)
 			SELECT
 				user_id,
@@ -940,7 +957,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				queue_timing,
 				platform,
 				customer_cost_details,
-				client_context
+				client_context,
+				cache_billing
 			FROM input
 			ON CONFLICT (request_id, api_key_id) DO NOTHING
 			RETURNING request_id, api_key_id, id, created_at
@@ -1051,10 +1069,11 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			queue_timing,
 			platform,
 			customer_cost_details,
-			client_context
+			client_context,
+			cache_billing
 		) AS (VALUES `)
 
-	args := make([]any, 0, len(preparedList)*60)
+	args := make([]any, 0, len(preparedList)*len(usageLogInsertArgTypes))
 	argPos := 1
 	for idx, prepared := range preparedList {
 		if idx > 0 {
@@ -1148,7 +1167,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			queue_timing,
 			platform,
 			customer_cost_details,
-			client_context
+			client_context,
+			cache_billing
 		)
 		SELECT
 			user_id,
@@ -1219,7 +1239,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			queue_timing,
 			platform,
 			customer_cost_details,
-			client_context
+			client_context,
+			cache_billing
 		FROM input
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`)
@@ -1228,6 +1249,9 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 }
 
 func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared usageLogInsertPrepared) error {
+	if prepared.err != nil {
+		return prepared.err
+	}
 	_, err := sqlq.ExecContext(ctx, `
 		INSERT INTO usage_logs (
 			user_id,
@@ -1298,14 +1322,15 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			queue_timing,
 			platform,
 			customer_cost_details,
-			client_context
+			client_context,
+			cache_billing
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9,
 			$10, $11,
 			$12, $13, $14, $15,
 			$16, $17, $18, $19,
 			$20, $21, $22, $23, $24, $25,
-			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69
+			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`, prepared.args...)
@@ -1330,6 +1355,14 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 	duration := nullInt(log.DurationMs)
 	firstToken := nullInt(log.FirstTokenMs)
 	queueWait := nullInt(log.QueueWaitMs)
+	var cacheBilling any
+	if log.CacheBilling != nil {
+		snapshot, err := log.MarshalCacheBilling()
+		if err != nil {
+			return usageLogInsertPrepared{err: err}
+		}
+		cacheBilling = string(snapshot)
+	}
 	var customerCostDetails any
 	if log.CustomerCostDetails != nil {
 		if raw, err := json.Marshal(log.CustomerCostDetails); err == nil {
@@ -1454,6 +1487,7 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			nullString(&log.Platform),
 			customerCostDetails,
 			clientContext,
+			cacheBilling,
 		},
 	}
 }

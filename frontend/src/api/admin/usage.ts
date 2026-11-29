@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from '../client'
-import type { AdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType } from '@/types'
+import type { FullAdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType } from '@/types'
 import type { EndpointStat } from '@/types'
 import type { RequestPhaseAverages } from '@/types/usageTiming'
 
@@ -106,8 +106,8 @@ export interface AdminUsageQueryParams extends UsageQueryParams {
 export async function list(
   params: AdminUsageQueryParams,
   options?: { signal?: AbortSignal }
-): Promise<PaginatedResponse<AdminUsageLog>> {
-  const { data } = await apiClient.get<PaginatedResponse<AdminUsageLog>>('/admin/usage', {
+): Promise<PaginatedResponse<FullAdminUsageLog>> {
+  const { data } = await apiClient.get<PaginatedResponse<FullAdminUsageLog>>('/admin/usage', {
     params,
     signal: options?.signal
   })

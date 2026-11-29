@@ -53190,6 +53190,7 @@ type UsageLogMutation struct {
 	video_duration_seconds       *int
 	addvideo_duration_seconds    *int
 	cache_ttl_overridden         *bool
+	cache_billing                *map[string]interface{}
 	customer_cost_details        *map[string]interface{}
 	queue_timing                 *map[string]interface{}
 	created_at                   *time.Time
@@ -55905,6 +55906,55 @@ func (m *UsageLogMutation) ResetCacheTTLOverridden() {
 	m.cache_ttl_overridden = nil
 }
 
+// SetCacheBilling sets the "cache_billing" field.
+func (m *UsageLogMutation) SetCacheBilling(value map[string]interface{}) {
+	m.cache_billing = &value
+}
+
+// CacheBilling returns the value of the "cache_billing" field in the mutation.
+func (m *UsageLogMutation) CacheBilling() (r map[string]interface{}, exists bool) {
+	v := m.cache_billing
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCacheBilling returns the old "cache_billing" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldCacheBilling(ctx context.Context) (v map[string]interface{}, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCacheBilling is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCacheBilling requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCacheBilling: %w", err)
+	}
+	return oldValue.CacheBilling, nil
+}
+
+// ClearCacheBilling clears the value of the "cache_billing" field.
+func (m *UsageLogMutation) ClearCacheBilling() {
+	m.cache_billing = nil
+	m.clearedFields[usagelog.FieldCacheBilling] = struct{}{}
+}
+
+// CacheBillingCleared returns if the "cache_billing" field was cleared in this mutation.
+func (m *UsageLogMutation) CacheBillingCleared() bool {
+	_, ok := m.clearedFields[usagelog.FieldCacheBilling]
+	return ok
+}
+
+// ResetCacheBilling resets all changes to the "cache_billing" field.
+func (m *UsageLogMutation) ResetCacheBilling() {
+	m.cache_billing = nil
+	delete(m.clearedFields, usagelog.FieldCacheBilling)
+}
+
 // SetCustomerCostDetails sets the "customer_cost_details" field.
 func (m *UsageLogMutation) SetCustomerCostDetails(value map[string]interface{}) {
 	m.customer_cost_details = &value
@@ -56208,7 +56258,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 53)
+	fields := make([]string, 0, 54)
 	if m.platform != nil {
 		fields = append(fields, usagelog.FieldPlatform)
 	}
@@ -56359,6 +56409,9 @@ func (m *UsageLogMutation) Fields() []string {
 	if m.cache_ttl_overridden != nil {
 		fields = append(fields, usagelog.FieldCacheTTLOverridden)
 	}
+	if m.cache_billing != nil {
+		fields = append(fields, usagelog.FieldCacheBilling)
+	}
 	if m.customer_cost_details != nil {
 		fields = append(fields, usagelog.FieldCustomerCostDetails)
 	}
@@ -56476,6 +56529,8 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.VideoDurationSeconds()
 	case usagelog.FieldCacheTTLOverridden:
 		return m.CacheTTLOverridden()
+	case usagelog.FieldCacheBilling:
+		return m.CacheBilling()
 	case usagelog.FieldCustomerCostDetails:
 		return m.CustomerCostDetails()
 	case usagelog.FieldQueueTiming:
@@ -56591,6 +56646,8 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldVideoDurationSeconds(ctx)
 	case usagelog.FieldCacheTTLOverridden:
 		return m.OldCacheTTLOverridden(ctx)
+	case usagelog.FieldCacheBilling:
+		return m.OldCacheBilling(ctx)
 	case usagelog.FieldCustomerCostDetails:
 		return m.OldCustomerCostDetails(ctx)
 	case usagelog.FieldQueueTiming:
@@ -56955,6 +57012,13 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetCacheTTLOverridden(v)
+		return nil
+	case usagelog.FieldCacheBilling:
+		v, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCacheBilling(v)
 		return nil
 	case usagelog.FieldCustomerCostDetails:
 		v, ok := value.(map[string]interface{})
@@ -57370,6 +57434,9 @@ func (m *UsageLogMutation) ClearedFields() []string {
 	if m.FieldCleared(usagelog.FieldVideoDurationSeconds) {
 		fields = append(fields, usagelog.FieldVideoDurationSeconds)
 	}
+	if m.FieldCleared(usagelog.FieldCacheBilling) {
+		fields = append(fields, usagelog.FieldCacheBilling)
+	}
 	if m.FieldCleared(usagelog.FieldCustomerCostDetails) {
 		fields = append(fields, usagelog.FieldCustomerCostDetails)
 	}
@@ -57461,6 +57528,9 @@ func (m *UsageLogMutation) ClearField(name string) error {
 		return nil
 	case usagelog.FieldVideoDurationSeconds:
 		m.ClearVideoDurationSeconds()
+		return nil
+	case usagelog.FieldCacheBilling:
+		m.ClearCacheBilling()
 		return nil
 	case usagelog.FieldCustomerCostDetails:
 		m.ClearCustomerCostDetails()
@@ -57625,6 +57695,9 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldCacheTTLOverridden:
 		m.ResetCacheTTLOverridden()
+		return nil
+	case usagelog.FieldCacheBilling:
+		m.ResetCacheBilling()
 		return nil
 	case usagelog.FieldCustomerCostDetails:
 		m.ResetCustomerCostDetails()

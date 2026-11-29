@@ -191,6 +191,8 @@ func (UsageLog) Fields() []ent.Field {
 		field.Bool("cache_ttl_overridden").
 			Default(false),
 
+		field.JSON("cache_billing", map[string]any{}).Optional().Immutable().Sensitive().Comment("Versioned upstream and billed usage and request-time cache decision"),
+
 		field.JSON("customer_cost_details", map[string]any{}).Optional().Immutable().Comment("Request-time Standard customer cost display snapshot; NULL is unknown history"),
 
 		field.JSON("queue_timing", map[string]any{}).Optional().Comment("Explicit measured server/forward boundaries; NULL means unknown"),

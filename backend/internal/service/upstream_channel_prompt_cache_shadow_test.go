@@ -62,6 +62,131 @@ func (r *shadowChannelPolicyTestRepository) callCount() int {
 	return r.calls
 }
 
+func readPromptCachePolicy(ctx context.Context, svc *ChannelService, accountID int64) UpstreamChannelPromptCacheShadowAccount {
+	p := UpstreamChannelPromptCacheShadowAccount{AccountID: accountID}
+	p.ChannelID, p.Observe, p.Mode, p.Revision = svc.PromptCachePolicyForAccount(ctx, accountID)
+	return p
+}
+
+func TestPromptCachePolicyForAccount(t *testing.T) {
+	repo := &shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{
+		{AccountID: 1, ChannelID: 11, Observe: true, Mode: "upstream", Revision: 7},
+		{AccountID: 2, ChannelID: 12, Mode: "max_cache", Revision: 8},
+		{AccountID: 3, ChannelID: 13, Observe: true, Mode: "max_cache", Revision: 9},
+		{AccountID: 4, ChannelID: 14, Mode: "upstream", Revision: 10},
+		{AccountID: 5, ChannelID: 15}, // observation-only loader before billing modes
+		{AccountID: 6, ChannelID: 16, Mode: "max_cache"},
+		{AccountID: 7, ChannelID: 17, Mode: "unknown", Revision: 11},
+		{AccountID: 8, ChannelID: 0, Mode: "max_cache", Revision: 12},
+	}}
+	ctx := t.Context()
+	svc := NewChannelService(repo, nil, nil, nil, nil)
+	require.True(t, svc.PromptCacheBillingSupported())
+	svc.refreshPromptCacheShadowChannels(ctx)
+	for _, want := range repo.accounts[:4] {
+		require.Equal(t, want, readPromptCachePolicy(ctx, svc, want.AccountID))
+		if want.Observe {
+			require.Equal(t, want.ChannelID, svc.PromptCacheShadowChannelForAccount(ctx, want.AccountID))
+		} else {
+			require.Zero(t, svc.PromptCacheShadowChannelForAccount(ctx, want.AccountID))
+		}
+	}
+	require.Equal(t, UpstreamChannelPromptCacheShadowAccount{AccountID: 5, ChannelID: 15, Observe: true, Mode: "upstream"}, readPromptCachePolicy(ctx, svc, 5))
+	for _, id := range []int64{-1, 0, 6, 7, 8, 999} {
+		require.Equal(t, UpstreamChannelPromptCacheShadowAccount{AccountID: id, Mode: "upstream"}, readPromptCachePolicy(ctx, svc, id))
+	}
+	svc.UseSiteReplica()
+	for _, incapable := range []*ChannelService{nil, {}, svc} {
+		require.False(t, incapable.PromptCacheBillingSupported())
+		for _, id := range []int64{1, 2, 3} {
+			require.Equal(t, UpstreamChannelPromptCacheShadowAccount{AccountID: id, Mode: "upstream"}, readPromptCachePolicy(ctx, incapable, id))
+			require.Zero(t, incapable.PromptCacheShadowChannelForAccount(ctx, id))
+		}
+	}
+	svc.InvalidatePromptCacheShadowPolicy()
+	svc.refreshPromptCacheShadowChannels(ctx)
+	require.Equal(t, UpstreamChannelPromptCacheShadowAccount{AccountID: 2, Mode: "upstream"}, readPromptCachePolicy(ctx, svc, 2))
+	require.Equal(t, 1, repo.callCount(), "fresh lookups and replicas never query the database")
+}
+
+func TestPromptCachePolicyFrozenAcrossHTTPFailover(t *testing.T) {
+	svc, account, c, events := shadowTestService(t)
+	c.Set("api_key", &APIKey{ID: 7, UserID: 42})
+	repo := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	setAccounts := func(rows ...UpstreamChannelPromptCacheShadowAccount) {
+		repo.set(rows, nil)
+		svc.channelService.InvalidatePromptCacheShadowPolicy()
+		svc.channelService.refreshPromptCacheShadowChannels(t.Context())
+	}
+	setAccounts(UpstreamChannelPromptCacheShadowAccount{AccountID: account.ID, ChannelID: 11, Mode: "max_cache", Revision: 4})
+	first, original := svc.beginPromptCacheShadow(t.Context(), c, account)
+	require.NotNil(t, original)
+	retryAccount := *account
+	retryAccount.ID = 99
+	setAccounts(UpstreamChannelPromptCacheShadowAccount{AccountID: retryAccount.ID, ChannelID: 22, Mode: "max_cache", Revision: 7})
+
+	nested, owner := svc.beginPromptCacheShadow(first, c, account)
+	require.Nil(t, owner, "the existing attempt owns completion in a nested converter")
+	require.Same(t, original, cacheBillingAttemptFromContext(nested))
+	_, fresh := svc.beginPromptCacheShadow(t.Context(), c, account)
+	require.Nil(t, fresh, "a new attempt for the unbound account no longer gets max")
+	_, retry := svc.beginPromptCacheShadow(first, c, &retryAccount)
+	require.NotNil(t, retry)
+	retryResult := shadowTestResult()
+	retry.finishForTest(t, retryResult, nil)
+	require.NotNil(t, retryResult.CacheBilling)
+	require.EqualValues(t, 22, retryResult.CacheBilling.ChannelID)
+	require.EqualValues(t, 7, retryResult.CacheBilling.ChannelRevision)
+	firstResult := shadowTestResult()
+	original.finishForTest(t, firstResult, nil)
+	require.NotNil(t, firstResult.CacheBilling)
+	require.EqualValues(t, 11, firstResult.CacheBilling.ChannelID)
+	require.EqualValues(t, 4, firstResult.CacheBilling.ChannelRevision)
+	require.Empty(t, *events, "max billing alone must not emit observations")
+}
+
+func TestPromptCachePolicyFrozenPerWebSocketTurn(t *testing.T) {
+	svc, account, c, events := shadowTestService(t)
+	c.Set("api_key", &APIKey{ID: 7, UserID: 42})
+	svc.cfg.Gateway.PromptCacheShadow.Enabled = false
+	repo := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	setPolicy := func(channelID, revision int64, mode string) {
+		t.Helper()
+		repo.set([]UpstreamChannelPromptCacheShadowAccount{{AccountID: account.ID, ChannelID: channelID, Revision: revision, Mode: mode}}, nil)
+		svc.channelService.InvalidatePromptCacheShadowPolicy()
+		svc.channelService.refreshPromptCacheShadowChannels(t.Context())
+	}
+	setPolicy(11, 4, "max_cache")
+	hooks, cleanup := svc.wrapPromptCacheShadowHooks(c, account, nil)
+	defer cleanup()
+	first := hooks.CacheBillingContext(t.Context(), 1)
+	require.NotNil(t, cacheBillingAttemptFromContext(first), "max requires computation even with logging disabled")
+	setPolicy(11, 5, "upstream")
+	require.Same(t, cacheBillingAttemptFromContext(first), cacheBillingAttemptFromContext(hooks.CacheBillingContext(t.Context(), 1)))
+	result := shadowTestResult()
+	attachCacheBilling(first, result)
+	require.NotNil(t, result.CacheBilling)
+	require.Equal(t, "max_cache", result.CacheBilling.Policy)
+	require.EqualValues(t, 11, result.CacheBilling.ChannelID)
+	require.EqualValues(t, 4, result.CacheBilling.ChannelRevision)
+	hooks.AfterTurn(1, result, nil)
+
+	second := hooks.CacheBillingContext(t.Context(), 2)
+	require.Nil(t, cacheBillingAttemptFromContext(second), "the next turn observes the opt-out")
+	setPolicy(22, 2, "max_cache")
+	require.Nil(t, cacheBillingAttemptFromContext(hooks.CacheBillingContext(t.Context(), 2)), "rebinding cannot change an admitted turn")
+	hooks.AfterTurn(2, shadowTestResult(), nil)
+	third := hooks.CacheBillingContext(t.Context(), 3)
+	next := shadowTestResult()
+	attachCacheBilling(third, next)
+	require.NotNil(t, next.CacheBilling)
+	require.EqualValues(t, 22, next.CacheBilling.ChannelID)
+	require.EqualValues(t, 2, next.CacheBilling.ChannelRevision)
+	hooks.AfterTurn(3, next, nil)
+	svc.promptCacheShadow.jobs.Wait()
+	require.Empty(t, *events)
+}
+
 func TestPromptCacheShadowChannelSwitchAndFailover(t *testing.T) {
 	svc, account, c, events := shadowTestService(t)
 	repo, ok := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
@@ -150,15 +275,16 @@ func TestPromptCacheShadowChannelSwitchDuringWebSocket(t *testing.T) {
 func requireShadowPolicySkipsBeforeRelease(t *testing.T, svc *ChannelService, requests int, accountIDs ...int64) {
 	t.Helper()
 	ctx := t.Context()
-	results := make(chan int64, requests)
+	results := make(chan UpstreamChannelPromptCacheShadowAccount, requests)
 	for i := range requests {
 		id := accountIDs[i%len(accountIDs)]
-		go func() { results <- svc.PromptCacheShadowChannelForAccount(ctx, id) }()
+		go func() { results <- readPromptCachePolicy(ctx, svc, id) }()
 	}
 	synctest.Wait()
 	require.Len(t, results, requests, "every gateway lookup must return before the query is released")
 	for range requests {
-		require.Zero(t, <-results)
+		got := <-results
+		require.Equal(t, UpstreamChannelPromptCacheShadowAccount{AccountID: got.AccountID, Mode: "upstream"}, got)
 	}
 }
 
@@ -273,7 +399,7 @@ func TestPromptCacheShadowChannelInvalidationCannotPublishOldEnable(t *testing.T
 	}{{"old enable", nil}, {"old error", errors.New("obsolete failure")}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				repo := &shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: 3, ChannelID: 11}}, err: tc.err}
+				repo := &shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: 3, ChannelID: 11, Mode: "max_cache", Revision: 1}}, err: tc.err}
 				svc := NewChannelService(repo, nil, nil, nil, nil)
 				release := repo.holdQueries(t)
 				requireShadowPolicySkipsBeforeRelease(t, svc, 1, 3)
@@ -288,7 +414,7 @@ func TestPromptCacheShadowChannelInvalidationCannotPublishOldEnable(t *testing.T
 				synctest.Wait()
 
 				ctx := t.Context()
-				require.Zero(t, svc.PromptCacheShadowChannelForAccount(ctx, 3), "the pre-edit query must not re-enable the account")
+				require.Equal(t, UpstreamChannelPromptCacheShadowAccount{AccountID: 3, Mode: "upstream"}, readPromptCachePolicy(ctx, svc, 3), "the pre-edit query must not re-enable max billing")
 				synctest.Wait()
 				require.Zero(t, svc.PromptCacheShadowChannelForAccount(ctx, 3))
 				require.Equal(t, int64(22), svc.PromptCacheShadowChannelForAccount(ctx, 4), "an obsolete failure must not suppress the new policy")
@@ -312,20 +438,32 @@ func (p *shadowPolicyTestPubSub) SubscribeUpdates(_ context.Context, f func()) {
 }
 
 func TestPromptCacheShadowChannelInvalidationAcrossInstances(t *testing.T) {
-	repo := &shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{{AccountID: 3, ChannelID: 11}}}
+	first := UpstreamChannelPromptCacheShadowAccount{AccountID: 3, ChannelID: 11, Mode: "max_cache", Revision: 4}
+	repo := &shadowChannelPolicyTestRepository{accounts: []UpstreamChannelPromptCacheShadowAccount{first}}
 	pubsub := &shadowPolicyTestPubSub{}
 	a := NewChannelService(repo, nil, nil, nil, pubsub)
 	b := NewChannelService(repo, nil, nil, nil, pubsub)
 	ctx := t.Context()
 	for _, svc := range []*ChannelService{a, b} {
 		svc.refreshPromptCacheShadowChannels(ctx)
-		require.Equal(t, int64(11), svc.PromptCacheShadowChannelForAccount(ctx, 3))
+		require.Equal(t, first, readPromptCachePolicy(ctx, svc, 3))
 	}
-	repo.set([]UpstreamChannelPromptCacheShadowAccount{{AccountID: 4, ChannelID: 22}}, nil)
+	frozen := readPromptCachePolicy(ctx, b, 3)
+	edited := first
+	edited.Observe, edited.Mode, edited.Revision = true, "upstream", 5
+	repo.set([]UpstreamChannelPromptCacheShadowAccount{edited}, nil)
 	a.InvalidatePromptCacheShadowPolicy()
 	for _, svc := range []*ChannelService{a, b} {
-		require.Zero(t, svc.PromptCacheShadowChannelForAccount(ctx, 3))
 		svc.refreshPromptCacheShadowChannels(ctx)
-		require.Equal(t, int64(22), svc.PromptCacheShadowChannelForAccount(ctx, 4))
+		require.Equal(t, edited, readPromptCachePolicy(ctx, svc, 3))
 	}
+	rebound := UpstreamChannelPromptCacheShadowAccount{AccountID: 4, ChannelID: 22, Mode: "max_cache", Revision: 2}
+	repo.set([]UpstreamChannelPromptCacheShadowAccount{rebound}, nil)
+	a.InvalidatePromptCacheShadowPolicy()
+	for _, svc := range []*ChannelService{a, b} {
+		svc.refreshPromptCacheShadowChannels(ctx)
+		require.Equal(t, UpstreamChannelPromptCacheShadowAccount{AccountID: 3, Mode: "upstream"}, readPromptCachePolicy(ctx, svc, 3))
+		require.Equal(t, rebound, readPromptCachePolicy(ctx, svc, 4))
+	}
+	require.Equal(t, first, frozen, "an attempt keeps its original channel, revision, observation and billing mode")
 }

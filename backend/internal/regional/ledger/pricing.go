@@ -102,36 +102,78 @@ func InstallPrice(ctx context.Context, db *sql.DB, p Price) error {
 // debited at grant issuance and is intentionally not charged a second time.
 // This verifier is not automatically installed on the public application.
 func PricingVerifier(scope VerifyEvent) VerifyEvent {
+	return pricingVerifier(scope, false)
+}
+
+// PrimaryCachePricingVerifier is installed only on PrimaryRequests. Incoming
+// control events always use the v1 verifier, including after an upgrade.
+func PrimaryCachePricingVerifier(scope VerifyEvent) VerifyEvent {
+	return pricingVerifier(scope, true)
+}
+
+func loadPrice(ctx context.Context, tx *sql.Tx, version, model string) (Price, error) {
+	var p Price
+	var raw []byte
+	if version == "" {
+		return p, ErrConflict
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT price FROM regional_prices WHERE version=$1`, version).Scan(&raw); err != nil {
+		return p, err
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return p, err
+	}
+	if p.Version() != version || p.Model != model {
+		return p, ErrConflict
+	}
+	return p, nil
+}
+
+func verifyPrice(ctx context.Context, tx *sql.Tx, e Event, dual bool) error {
+	if !dual && !e.legacyUsage() || dual && (e.CacheBilling == nil || e.Usage.SchemaVersion != CacheBillingEventVersion) {
+		return ErrConflict
+	}
+	p, err := loadPrice(ctx, tx, e.basePricingVersion(), e.Model)
+	if err != nil {
+		return err
+	}
+	if dual {
+		upstream, customer, err := e.CacheCharges(p)
+		if err != nil {
+			return err
+		}
+		if upstream != e.CacheBilling.UpstreamCharge || customer != e.Usage.Charge {
+			return ErrConflict
+		}
+		return nil
+	}
+	charge, err := p.Charge(e.InputTokens, e.OutputTokens, e.CacheCreationTokens, e.CacheReadTokens)
+	if err != nil {
+		return err
+	}
+	if charge != e.Usage.Charge {
+		return ErrConflict
+	}
+	return nil
+}
+
+func pricingVerifier(scope VerifyEvent, dual bool) VerifyEvent {
 	return func(ctx context.Context, tx *sql.Tx, e Event) error {
 		if scope == nil {
 			return errors.New("durable admission scope verifier required")
 		}
-		var raw []byte
-		if err := tx.QueryRowContext(ctx, `SELECT price FROM regional_prices WHERE version=$1`, e.PricingVersion).Scan(&raw); err != nil {
+		if err := verifyPrice(ctx, tx, e, dual); err != nil {
 			return err
 		}
-		var p Price
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := scope(ctx, tx, e); err != nil {
 			return err
 		}
-		if p.Version() != e.PricingVersion || p.Model != e.Model {
-			return ErrConflict
-		}
-		charge, err := p.Charge(e.InputTokens, e.OutputTokens, e.CacheCreationTokens, e.CacheReadTokens)
+		amount, err := USD(e.Usage.Charge)
 		if err != nil {
 			return err
 		}
-		if charge != e.Usage.Charge {
-			return ErrConflict
-		}
-		if err = scope(ctx, tx, e); err != nil {
-			return err
-		}
-		amount, err := USD(charge)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO usage_logs(user_id,api_key_id,account_id,request_id,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,total_cost,actual_cost,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$10::numeric,$11)`, e.Usage.UserID, e.Usage.APIKeyID, e.Usage.AccountID, e.Usage.EventID, e.Model, e.InputTokens, e.OutputTokens, e.CacheCreationTokens, e.CacheReadTokens, amount, e.Usage.CompletedAt)
+		input, read := e.EffectiveInput()
+		_, err = tx.ExecContext(ctx, `INSERT INTO usage_logs(user_id,api_key_id,account_id,request_id,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,total_cost,actual_cost,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$10::numeric,$11)`, e.Usage.UserID, e.Usage.APIKeyID, e.Usage.AccountID, e.Usage.EventID, e.Model, input, e.OutputTokens, e.CacheCreationTokens, read, amount, e.Usage.CompletedAt)
 		return err
 	}
 }

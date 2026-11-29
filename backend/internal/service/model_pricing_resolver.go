@@ -333,28 +333,36 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 		return value * *multiplier
 	}
 	if iv.InputPrice != nil {
+		pricing.zeroTokenRates.input = explicitZeroRate(iv.InputPrice)
 		pricing.InputPricePerTokenPriority = channelTierOverridePrice(pricing.InputPricePerToken, pricing.InputPricePerTokenPriority, *iv.InputPrice)
 		pricing.InputPricePerToken = *iv.InputPrice
 	} else if iv.InputMultiplier != nil {
+		pricing.zeroTokenRates.input = pricing.zeroTokenRates.input || pricing.InputPricePerToken > 0 && *iv.InputMultiplier == 0
 		pricing.InputPricePerToken = applyMultiplier(pricing.InputPricePerToken, iv.InputMultiplier)
 		pricing.InputPricePerTokenPriority = applyMultiplier(pricing.InputPricePerTokenPriority, iv.InputMultiplier)
 	}
 	if iv.OutputPrice != nil {
+		pricing.zeroTokenRates.output = explicitZeroRate(iv.OutputPrice)
 		pricing.OutputPricePerTokenPriority = channelTierOverridePrice(pricing.OutputPricePerToken, pricing.OutputPricePerTokenPriority, *iv.OutputPrice)
 		pricing.OutputPricePerToken = *iv.OutputPrice
 	} else if iv.OutputMultiplier != nil {
+		pricing.zeroTokenRates.output = pricing.zeroTokenRates.output || pricing.OutputPricePerToken > 0 && *iv.OutputMultiplier == 0
 		pricing.OutputPricePerToken = applyMultiplier(pricing.OutputPricePerToken, iv.OutputMultiplier)
 		pricing.OutputPricePerTokenPriority = applyMultiplier(pricing.OutputPricePerTokenPriority, iv.OutputMultiplier)
 	}
 	if iv.CacheWritePrice != nil {
+		pricing.zeroTokenRates.write = explicitZeroRate(iv.CacheWritePrice)
 		pricing.CacheCreationPricePerTokenPriority = channelTierOverridePrice(pricing.CacheCreationPricePerToken, pricing.CacheCreationPricePerTokenPriority, *iv.CacheWritePrice)
 		pricing.CacheCreationPricePerToken = *iv.CacheWritePrice
 		pricing.CacheCreationPriceExplicit = true
 		pricing.CacheCreation5mPrice = *iv.CacheWritePrice
 		if iv.CacheWrite1hPrice == nil {
+			pricing.zeroTokenRates.write1h = pricing.zeroTokenRates.write
 			pricing.CacheCreation1hPrice = *iv.CacheWritePrice
 		}
 	} else if iv.CacheWriteMultiplier != nil {
+		pricing.zeroTokenRates.write = pricing.zeroTokenRates.write || pricing.CacheCreationPricePerToken > 0 && *iv.CacheWriteMultiplier == 0
+		pricing.zeroTokenRates.write1h = pricing.zeroTokenRates.write1h || pricing.CacheCreation1hPrice > 0 && *iv.CacheWriteMultiplier == 0
 		pricing.CacheCreationPricePerToken = applyMultiplier(pricing.CacheCreationPricePerToken, iv.CacheWriteMultiplier)
 		pricing.CacheCreationPricePerTokenPriority = applyMultiplier(pricing.CacheCreationPricePerTokenPriority, iv.CacheWriteMultiplier)
 		pricing.CacheCreation5mPrice = applyMultiplier(pricing.CacheCreation5mPrice, iv.CacheWriteMultiplier)
@@ -370,13 +378,16 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 		pricing.CacheCreation12hPricePerToken = nil
 	}
 	if iv.CacheWrite1hPrice != nil {
+		pricing.zeroTokenRates.write1h = explicitZeroRate(iv.CacheWrite1hPrice)
 		pricing.CacheCreation1hPrice = *iv.CacheWrite1hPrice
 		pricing.SupportsCacheBreakdown = true
 	}
 	if iv.CacheReadPrice != nil {
+		pricing.zeroTokenRates.read = explicitZeroRate(iv.CacheReadPrice)
 		pricing.CacheReadPricePerTokenPriority = channelTierOverridePrice(pricing.CacheReadPricePerToken, pricing.CacheReadPricePerTokenPriority, *iv.CacheReadPrice)
 		pricing.CacheReadPricePerToken = *iv.CacheReadPrice
 	} else if iv.CacheReadMultiplier != nil {
+		pricing.zeroTokenRates.read = pricing.zeroTokenRates.read || pricing.CacheReadPricePerToken > 0 && *iv.CacheReadMultiplier == 0
 		pricing.CacheReadPricePerToken = applyMultiplier(pricing.CacheReadPricePerToken, iv.CacheReadMultiplier)
 		pricing.CacheReadPricePerTokenPriority = applyMultiplier(pricing.CacheReadPricePerTokenPriority, iv.CacheReadMultiplier)
 	}

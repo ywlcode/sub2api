@@ -174,7 +174,8 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, writeAnthropicError)
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/chat/completions", false, convertedBillingRequest{serviceTier: serviceTier, reasoningEffort: reasoningEffort})
+	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, writeAnthropicError, wire)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +184,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
-	c.JSON(http.StatusOK, anthropicResp)
+	wire.writeJSON(c, anthropicResp, APIProtocolAnthropic)
 
 	return &OpenAIForwardResult{
 		RequestID:                     requestID,
@@ -214,6 +215,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/chat/completions", true, convertedBillingRequest{serviceTier: serviceTier, reasoningEffort: reasoningEffort})
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(compositeClientModel(c.Request.Context(), originalModel))
@@ -232,6 +234,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			if err != nil {
 				continue
 			}
+			sse = wire.messagesSSE(sse, aEvt)
 			writeStreamHeaders()
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 				clientDisconnected = true
@@ -253,7 +256,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			_, _ = fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE(errType, message))
 			c.Writer.Flush()
 		}
-	})
+	}, wire)
 	usage := scan.Usage
 	if errors.Is(scan.Err, errOpenAIErrorPassthroughForwarded) {
 		return nil, scan.Err
@@ -293,6 +296,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			if err != nil {
 				continue
 			}
+			sse = wire.messagesSSE(sse, aEvt)
 			writeStreamHeaders()
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 				clientDisconnected = true

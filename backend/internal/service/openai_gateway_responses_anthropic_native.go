@@ -181,6 +181,8 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
 	var finalResp *apicompat.AnthropicResponse
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/messages", false, convertedBillingRequest{reasoningEffort: reasoningEffort})
+	var evidence convertedAnthropicEvidence
 	var usage ClaudeUsage
 	resultWithUsage := func() *OpenAIForwardResult {
 		result := &OpenAIForwardResult{RequestID: requestID, UpstreamHeaders: resp.Header,
@@ -241,12 +243,14 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		observeAnthropicUpstreamResponseModel(c, []byte(payload))
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			wire.reject("invalid_upstream_event")
 			continue
 		}
 		capturePromptCacheShadowResponseUsage(resp, event.Type, payload)
 		if event.Type == "error" {
 			return resultWithUsage(), writeNativeAnthropicSemanticFailure(c, []byte(payload), originalModel)
 		}
+		evidence.observe(wire, event.Type, payload, &usage)
 		streamStatus.observe(&event, payload)
 		terminalSeen = terminalSeen || event.Type == "message_stop"
 
@@ -282,6 +286,9 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		}
 	}
 
+	if !terminalSeen {
+		wire.reject("missing_upstream_terminal")
+	}
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		writeResponsesError(c, http.StatusBadGateway, failure.errType, failure.message)
@@ -312,7 +319,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		if err != nil {
 			return nil, fmt.Errorf("restore responses client tools: %w", err)
 		}
-		c.Data(http.StatusOK, "application/json; charset=utf-8", respBytes)
+		c.Data(http.StatusOK, "application/json; charset=utf-8", wire.json(respBytes, APIProtocolResponses))
 	} else {
 		c.JSON(http.StatusOK, responsesResp)
 	}
@@ -356,6 +363,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
+	c.Writer.Header().Del("Content-Length")
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
 	c.Writer.Header().Set("Connection", "keep-alive")
@@ -367,6 +375,8 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	state.PreserveThinkingSignatures = isClaude55SignedThinkingModel(upstreamModel)
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/messages", true, convertedBillingRequest{reasoningEffort: reasoningEffort})
+	var evidence convertedAnthropicEvidence
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	firstChunk := true
@@ -466,6 +476,9 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			}
 			for _, restored := range payloads {
 				eventType := gjson.GetBytes(restored, "type").String()
+				if eventType == "response.completed" {
+					restored = wire.json(restored, APIProtocolResponses)
+				}
 				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
 					clientDisconnected = true
 					return
@@ -502,6 +515,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 		observeAnthropicUpstreamResponseModel(c, []byte(payload))
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			wire.reject("invalid_upstream_event")
 			continue
 		}
 		capturePromptCacheShadowResponseUsage(resp, event.Type, payload)
@@ -512,12 +526,16 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			return resultWithUsage(), writeNativeAnthropicSemanticFailure(c, []byte(payload), originalModel)
 		}
 		terminalSeen = terminalSeen || event.Type == "message_stop"
+		evidence.observe(wire, event.Type, payload, &usage)
 		streamStatus.observe(&event, payload)
 
 		processAnthropicEvent(&event)
 	}
 
 	streamStatus.clientDisconnected = clientDisconnected
+	if !terminalSeen {
+		wire.reject("missing_upstream_terminal")
+	}
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		if !clientDisconnected {
@@ -543,6 +561,9 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			}
 			for _, restored := range payloads {
 				eventType := gjson.GetBytes(restored, "type").String()
+				if eventType == "response.completed" {
+					restored = wire.json(restored, APIProtocolResponses)
+				}
 				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
 					clientDisconnected = true
 					break
@@ -559,4 +580,141 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	}
 
 	return resultWithUsage(), nil
+}
+
+// Messages splits usage across message_start and message_delta. Preserve field
+// presence and provider aliases until the cumulative counters can be checked.
+// In particular, a zero in a decoded AnthropicUsage does not prove a cache miss.
+type convertedAnthropicEvidence struct {
+	started       bool
+	stopReason    string
+	finalOutput   bool
+	retainedBytes int
+	fields        map[string]json.RawMessage
+}
+
+func (e *convertedAnthropicEvidence) observe(w *convertedCacheWire, eventType, payload string, usage *ClaudeUsage) {
+	if w == nil || w.rejected {
+		return
+	}
+	if eventType == "content_block_start" && gjson.Get(payload, "content_block.type").String() == "server_tool_use" {
+		w.reject("ineligible_result")
+		return
+	}
+	if eventType != "message_start" && eventType != "message_delta" && eventType != "message_stop" {
+		return
+	}
+	root := gjson.Parse(payload)
+	if !cacheWireUniqueObject(root) || root.Get("error").Type != gjson.Null || w.terminal != "" {
+		w.reject("invalid_upstream_event")
+		return
+	}
+	var node gjson.Result
+	switch eventType {
+	case "message_start":
+		if e.started {
+			w.reject("conflicting_message_start")
+			return
+		}
+		e.started = true
+		e.fields = make(map[string]json.RawMessage)
+		message := root.Get("message")
+		if !cacheWireUniqueObject(message) || root.Get("usage").Exists() {
+			w.reject("invalid_upstream_usage")
+			return
+		}
+		w.observeID(message.Get("id").String())
+		node = message.Get("usage")
+	case "message_delta":
+		if !e.started {
+			w.reject("unexpected_message_delta")
+			return
+		}
+		delta := root.Get("delta")
+		if (delta.Exists() && !cacheWireUniqueObject(delta)) || root.Get("message").Exists() {
+			w.reject("invalid_upstream_event")
+			return
+		}
+		node = root.Get("usage")
+		if reason := delta.Get("stop_reason").String(); reason != "" {
+			switch reason {
+			case "end_turn", "stop_sequence", "tool_use":
+				if e.stopReason != "" && e.stopReason != reason {
+					w.reject("conflicting_terminal_reason")
+					return
+				}
+				e.stopReason = reason
+			default:
+				w.reject("unsuccessful_terminal")
+				return
+			}
+		}
+	case "message_stop":
+		if root.Get("usage").Exists() || root.Get("message").Exists() {
+			w.reject("invalid_upstream_usage")
+			return
+		}
+		if e.stopReason == "" || !e.finalOutput {
+			w.reject("missing_terminal_usage")
+			return
+		}
+		// This synthetic message contains exclusively counters retained from
+		// original frames. Only the private proof copy receives CacheReadKnown.
+		body, err := json.Marshal(struct {
+			Type  string                     `json:"type"`
+			Usage map[string]json.RawMessage `json:"usage"`
+		}{"message", e.fields})
+		if err != nil {
+			w.reject("invalid_upstream_usage")
+			return
+		}
+		raw := claudeUsageToOpenAIUsage(usage)
+		observed := gjson.GetBytes(body, "usage")
+		raw.CacheReadKnown = openAICacheReadKnownFromUsage(observed) && openAICacheReadTokensFromUsage(observed) == raw.CacheReadInputTokens
+		w.check(body, APIProtocolAnthropic, "json", raw)
+		w.terminal = "message_stop"
+		return
+	default:
+		return
+	}
+	if !node.Exists() {
+		return
+	}
+	if len(node.Raw) > shadowInlineUsageLimit || !cacheWireUniqueObject(node) {
+		w.reject("invalid_upstream_usage")
+		return
+	}
+	if node.Get("server_tool_use").IsObject() {
+		w.reject("ineligible_result")
+		return
+	}
+	if eventType == "message_delta" && node.Get("output_tokens").Exists() {
+		_, e.finalOutput = boundedJSONNonNegativeInt(node.Get("output_tokens"))
+		if !e.finalOutput {
+			w.reject("invalid_upstream_usage")
+			return
+		}
+	}
+	node.ForEach(func(key, value gjson.Result) bool {
+		old, exists := e.fields[key.Str]
+		if exists && string(old) != value.Raw {
+			previous, priorOK := boundedJSONNonNegativeInt(gjson.ParseBytes(old))
+			current, currentOK := boundedJSONNonNegativeInt(value)
+			if !priorOK || !currentOK || current < previous || (key.Str != "output_tokens" && previous != 0 && previous != current) {
+				w.reject("conflicting_cumulative_usage")
+				return false
+			}
+		}
+		e.retainedBytes += len(value.Raw) - len(old)
+		if !exists {
+			e.retainedBytes += len(key.Str)
+		}
+		if e.retainedBytes > shadowInlineUsageLimit {
+			w.reject("invalid_upstream_usage")
+			return false
+		}
+		// Do not retain the underlying SSE frame through a substring key.
+		e.fields[strings.Clone(key.Str)] = json.RawMessage(value.Raw)
+		return true
+	})
 }

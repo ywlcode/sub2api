@@ -6,6 +6,10 @@ import (
 	"time"
 )
 
+// Existing rows have no evidence envelope and keep their positive-only overrides.
+// A cache-billing row must distinguish an unknown upstream price from a known zero.
+type accountStatsEvidence struct{ exact, missingBase bool }
+
 // resolveAccountStatsCost 计算账号统计定价费用。
 // 返回 nil 表示不覆盖，使用默认公式（total_cost × account_rate_multiplier）。
 //
@@ -16,7 +20,7 @@ import (
 //  4. nil → 走默认公式（total_cost × account_rate_multiplier）
 //
 // upstreamModel 是最终发往上游的模型 ID。
-// totalCost 是本次请求的客户计费（倍率前），用于优先级 2。
+// totalCost 是按原始上游桶计出的基础费（用户倍率前），用于优先级 2。
 // serviceTier 是最终参与用户计费的 OpenAI 服务层级，用于优先级 3。
 // pricingAt 与本次客户计费使用同一时刻，避免跨峰谷请求的成本与售价错位。
 // longContextPricingEnabled 表示上游是否对本次请求收取长上下文费率，用于优先级 3；
@@ -43,6 +47,13 @@ func resolveAccountStatsCost(
 	if len(reasoningEfforts) > 0 {
 		reasoningEffort = reasoningEfforts[0]
 	}
+	return (accountStatsEvidence{}).resolve(ctx, channelService, billingService, accountID, groupID, upstreamModel,
+		tokens, requestCount, totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEffort)
+}
+
+func (e accountStatsEvidence) resolve(ctx context.Context, channelService *ChannelService, billingService *BillingService,
+	accountID, groupID int64, upstreamModel string, tokens UsageTokens, requestCount int, totalCost float64,
+	serviceTier string, pricingAt time.Time, longContextPricingEnabled bool, upstreamPriceFactor float64, reasoningEffort string) *float64 {
 	if channelService == nil || upstreamModel == "" {
 		return nil
 	}
@@ -54,14 +65,14 @@ func resolveAccountStatsCost(
 	platform := channelService.GetGroupPlatform(ctx, groupID)
 
 	// 优先级 1：自定义规则（始终尝试）
-	if cost := tryCustomRules(channel, accountID, groupID, platform, upstreamModel, tokens, requestCount, reasoningEffort); cost != nil {
+	if cost, matched := e.customRules(channel, accountID, groupID, platform, upstreamModel, tokens, requestCount, reasoningEffort); cost != nil || e.exact && matched {
 		return cost
 	}
 
 	// 优先级 2：渠道开启"应用模型定价到账号统计"时，直接使用客户计费（倍率前）
 	if channel.ApplyPricingToAccountStats {
 		cost := totalCost
-		if cost <= 0 {
+		if e.exact && (e.missingBase || !validCacheBillingAmount(cost)) || !e.exact && cost <= 0 {
 			return nil
 		}
 		return &cost
@@ -69,7 +80,7 @@ func resolveAccountStatsCost(
 
 	// 优先级 3：模型定价文件（LiteLLM）默认价格
 	if billingService != nil {
-		cost := tryModelFilePricing(billingService, upstreamModel, tokens, serviceTier, pricingAt, longContextPricingEnabled, reasoningEffort)
+		cost := e.modelFile(billingService, upstreamModel, tokens, serviceTier, pricingAt, longContextPricingEnabled, reasoningEffort)
 		if cost != nil && upstreamPriceFactor > 0 {
 			*cost *= upstreamPriceFactor
 		}
@@ -88,6 +99,10 @@ func tryModelFilePricing(billingService *BillingService, model string, tokens Us
 	if len(reasoningEfforts) > 0 {
 		reasoningEffort = reasoningEfforts[0]
 	}
+	return (accountStatsEvidence{}).modelFile(billingService, model, tokens, serviceTier, pricingAt, longContextPricingEnabled, reasoningEffort)
+}
+
+func (e accountStatsEvidence) modelFile(billingService *BillingService, model string, tokens UsageTokens, serviceTier string, pricingAt time.Time, longContextPricingEnabled bool, reasoningEffort string) *float64 {
 	resolver := NewModelPricingResolver(nil, billingService)
 	resolved := resolver.Resolve(context.Background(), PricingInput{Model: model})
 	// 无分组的解析结果默认开启长上下文，CostInput.LongContextBillingEnabled=false 无法否决，
@@ -104,7 +119,7 @@ func tryModelFilePricing(billingService *BillingService, model string, tokens Us
 		Resolver:        resolver,
 		Resolved:        resolved,
 	})
-	if err != nil || breakdown == nil || breakdown.TotalCost <= 0 {
+	if err != nil || breakdown == nil || e.exact && (breakdown.missingTokenRates || !validCacheBillingAmount(breakdown.TotalCost)) || !e.exact && breakdown.TotalCost <= 0 {
 		return nil
 	}
 	return &breakdown.TotalCost
@@ -120,6 +135,11 @@ func tryCustomRules(
 	if len(reasoningEfforts) > 0 {
 		reasoningEffort = reasoningEfforts[0]
 	}
+	cost, _ := (accountStatsEvidence{}).customRules(channel, accountID, groupID, platform, model, tokens, requestCount, reasoningEffort)
+	return cost
+}
+
+func (e accountStatsEvidence) customRules(channel *Channel, accountID, groupID int64, platform, model string, tokens UsageTokens, requestCount int, reasoningEffort string) (*float64, bool) {
 	modelLower := strings.ToLower(model)
 	for _, rule := range channel.AccountStatsPricingRules {
 		if !matchAccountStatsRule(&rule, accountID, groupID) {
@@ -129,13 +149,20 @@ func tryCustomRules(
 		if pricing == nil {
 			continue // 规则匹配但模型不在规则定价中，继续下一条
 		}
-		cost := calculateStatsCost(pricing, tokens, requestCount)
+		var cost *float64
+		if e.exact && (pricing.BillingMode == "" || pricing.BillingMode == BillingModeToken) {
+			cost = e.tokenCost(pricing, tokens)
+		} else if e.exact && explicitZeroRate(pricing.PerRequestPrice) {
+			cost = new(float64)
+		} else {
+			cost = calculateStatsCost(pricing, tokens, requestCount)
+		}
 		if cost != nil {
 			*cost *= reasoningEffortBillingMultiplier(reasoningEffort, pricing.ReasoningEffortMultipliers)
 		}
-		return cost
+		return cost, true
 	}
-	return nil
+	return nil, false
 }
 
 // matchAccountStatsRule 检查规则是否匹配指定的 accountID 和 groupID。
@@ -227,6 +254,10 @@ func calculatePerRequestStatsCost(pricing *ChannelModelPricing, requestCount int
 // If the pricing has intervals, find the matching interval by total token count
 // and use its prices instead of the flat pricing fields.
 func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *float64 {
+	return (accountStatsEvidence{}).tokenCost(pricing, tokens)
+}
+
+func (e accountStatsEvidence) tokenCost(pricing *ChannelModelPricing, tokens UsageTokens) *float64 {
 	p := pricing
 	if len(pricing.Intervals) > 0 {
 		totalTokens := tokens.InputTokens + tokens.OutputTokens + tokens.CacheCreationTokens + tokens.CacheReadTokens
@@ -248,6 +279,20 @@ func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *
 		}
 		return *ptr
 	}
+	if e.exact {
+		known := func(n int, price *float64) bool { return n == 0 || price != nil && validCacheBillingAmount(*price) }
+		writesKnown := known(tokens.CacheCreationTokens, p.CacheWritePrice)
+		if a, b := tokens.CacheCreation30mTokens, tokens.CacheCreation12hTokens; a >= 0 && b >= 0 && a <= tokens.CacheCreationTokens && b == tokens.CacheCreationTokens-a && p.CacheWrite12hPrice != nil {
+			writesKnown = known(a, p.CacheWritePrice) && known(b, p.CacheWrite12hPrice)
+		} else if p.CacheWrite1hPrice != nil {
+			a, b := allocateCacheCreationBillingTokens(tokens)
+			writesKnown = known(a, p.CacheWritePrice) && known(b, p.CacheWrite1hPrice)
+		}
+		if !writesKnown || !known(tokens.InputTokens, p.InputPrice) || !known(tokens.OutputTokens, p.OutputPrice) ||
+			!known(tokens.CacheReadTokens, p.CacheReadPrice) || !known(tokens.ImageOutputTokens, p.ImageOutputPrice) {
+			return nil
+		}
+	}
 	cacheCreationCost := float64(tokens.CacheCreationTokens) * deref(p.CacheWritePrice)
 	if p.CacheWrite1hPrice != nil {
 		cache5m, cache1h := allocateCacheCreationBillingTokens(tokens)
@@ -264,7 +309,7 @@ func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *
 		cacheCreationCost +
 		float64(tokens.CacheReadTokens)*deref(p.CacheReadPrice) +
 		float64(tokens.ImageOutputTokens)*deref(p.ImageOutputPrice)
-	if cost <= 0 {
+	if e.exact && !validCacheBillingAmount(cost) || !e.exact && cost <= 0 {
 		return nil
 	}
 	return &cost
@@ -308,6 +353,29 @@ func applyAccountStatsCost(
 	usageLog.AccountStatsCost = resolveAccountStatsCost(
 		ctx, cs, bs, accountID, groupID, model, tokens, requestCount, totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEffort,
 	)
+}
+
+// Pass the original buckets and original served-tier base through the same account
+// pricing rules as an undiscounted request. A nil result is an unknown stats price.
+func (p *openAIUsagePricer) accountStatsCost(upstream UsageTokens, upstreamBase *openAIUsageSettlement, exact bool) *float64 {
+	input := p.input
+	if input.APIKey.GroupID == nil {
+		return nil
+	}
+	result := input.Result
+	model := result.UpstreamModel
+	if model == "" {
+		model = result.Model
+	}
+	evidence := accountStatsEvidence{exact: exact, missingBase: !upstreamBase.priced}
+	cost := evidence.resolve(p.ctx, p.service.channelService, p.service.billingService,
+		input.Account.ID, *input.APIKey.GroupID, model, upstream, max(1, result.ImageCount), upstreamBase.cost.TotalCost,
+		p.serviceTier, p.pricingAt, accountStatsLongContextPricingEnabled(p.longContextGate) && !p.modelExempt,
+		1, optionalStringValue(result.ReasoningEffort))
+	if exact && cost != nil && !validCacheBillingAmount(*cost) {
+		return nil
+	}
+	return cost
 }
 
 // accountStatsLongContextPricingEnabled 判断账号统计成本是否计入长上下文阶梯。

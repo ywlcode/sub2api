@@ -14,7 +14,17 @@ import (
 var ErrUpstreamChannelValidation = infraerrors.BadRequest("UPSTREAM_CHANNEL_VALIDATION", "渠道参数无效：标识/名称唯一，备注最多500字；绑定最多100个明确账号，必须确认影响和版本")
 var ErrUpstreamChannelConflict = infraerrors.Conflict("UPSTREAM_CHANNEL_CONFLICT", "渠道或绑定版本已变化，或渠道仍有账号；请重新读取，先明确解绑后再删除")
 var ErrUpstreamChannelNotFound = infraerrors.NotFound("UPSTREAM_CHANNEL_NOT_FOUND", "上游渠道或账号不存在")
+var ErrUpstreamChannelBillingUnsupported = infraerrors.Forbidden("UPSTREAM_CHANNEL_BILLING_UNSUPPORTED", "当前站点不支持修改渠道缓存计费策略")
 var upstreamChannelCode = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+const (
+	PromptCacheBillingModeUpstream = "upstream"
+	PromptCacheBillingModeMaxCache = "max_cache"
+)
+
+func validPromptCacheBillingMode(mode string) bool {
+	return mode == PromptCacheBillingModeUpstream || mode == PromptCacheBillingModeMaxCache
+}
 
 type UpstreamChannel struct {
 	ID                       int64  `json:"id"`
@@ -24,6 +34,7 @@ type UpstreamChannel struct {
 	Revision                 int64  `json:"revision"`
 	Members                  int64  `json:"members"`
 	PromptCacheShadowEnabled bool   `json:"prompt_cache_shadow_enabled"`
+	PromptCacheBillingMode   string `json:"prompt_cache_billing_mode"`
 }
 type UpstreamChannelMutation struct {
 	Code     string `json:"code"`
@@ -31,8 +42,9 @@ type UpstreamChannelMutation struct {
 	Remark   string `json:"remark"`
 	Revision *int64 `json:"revision"`
 	Confirm  bool   `json:"confirm"`
-	// Omission preserves an existing channel's switch for older admin clients.
-	PromptCacheShadowEnabled *bool `json:"prompt_cache_shadow_enabled,omitempty"`
+	// An older admin client may omit either setting on update.
+	PromptCacheShadowEnabled *bool   `json:"prompt_cache_shadow_enabled,omitempty"`
+	PromptCacheBillingMode   *string `json:"prompt_cache_billing_mode,omitempty"`
 }
 type UpstreamChannelPage struct {
 	Items    []UpstreamChannel `json:"items"`
@@ -68,10 +80,13 @@ type UpstreamChannelRepository interface {
 	UpstreamChannelMembers(context.Context, int64, int, int) (*UpstreamChannelMembers, error)
 }
 
-// Separate from pricing channels: observation follows explicit account ownership.
+// Both prompt-cache settings follow explicit upstream account ownership.
 type UpstreamChannelPromptCacheShadowAccount struct {
 	AccountID int64
 	ChannelID int64
+	Observe   bool
+	Mode      string
+	Revision  int64
 }
 
 type UpstreamChannelPromptCacheShadowRepository interface {
@@ -86,6 +101,9 @@ func (s *ChannelService) UpstreamChannelRepository() (UpstreamChannelRepository,
 	return r, nil
 }
 func ValidateUpstreamChannelMutation(m *UpstreamChannelMutation, create bool) error {
+	if m.PromptCacheBillingMode != nil && !validPromptCacheBillingMode(*m.PromptCacheBillingMode) {
+		return ErrUpstreamChannelValidation
+	}
 	m.Name = strings.TrimSpace(m.Name)
 	m.Remark = strings.TrimSpace(m.Remark)
 	if !utf8.ValidString(m.Name) || !utf8.ValidString(m.Remark) || m.Name == "" || utf8.RuneCountInString(m.Name) > 100 || strings.IndexFunc(m.Name, unicode.IsControl) >= 0 || utf8.RuneCountInString(m.Remark) > 500 || strings.IndexFunc(m.Remark, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }) >= 0 {

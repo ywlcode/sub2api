@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -149,6 +150,89 @@ func buildUsageBillingFingerprint(c *UsageBillingCommand) string {
 	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
+}
+
+// BindCacheBilling binds the original decision and the selected quote to the
+// monetary command. A legacy command retains its pre-quantization fingerprint.
+// The new encoding can also be verified from a staged, already quantized command.
+func (c *UsageBillingCommand) BindCacheBilling(u *UsageLog) error {
+	if u == nil || u.CacheBilling == nil {
+		return nil
+	}
+	if c == nil {
+		return ErrUsageBillingRequestConflict
+	}
+	fingerprint, err := c.cacheBillingFingerprint(u)
+	if err == nil {
+		c.RequestFingerprint = fingerprint
+	}
+	return err
+}
+
+// Part of a persisted fingerprint: changing CostBreakdown for new pricing
+// features must not change the encoding of staged events.
+type cacheBillingFingerprintQuoteV1 struct {
+	InputCost, ImageInputCost, OutputCost, ImageOutputCost  float64
+	CacheCreationCost, CacheReadCost, TotalCost, ActualCost float64
+	BillingMode                                             string
+	LongContextBillingApplied                               bool
+}
+
+func (c *UsageBillingCommand) cacheBillingFingerprint(u *UsageLog) (string, error) {
+	decision, err := u.MarshalCacheBilling()
+	if err != nil {
+		return "", err
+	}
+	d := u.CacheBilling
+	if d.AccountID != 0 && d.AccountID != u.AccountID || u.InputTokens != c.InputTokens || u.CacheReadTokens != c.CacheReadTokens ||
+		u.CacheCreationTokens != c.CacheCreationTokens || u.OutputTokens != c.OutputTokens {
+		return "", ErrUsageBillingRequestConflict
+	}
+	if d.Applied {
+		t := d.Effective.billingUsageTokens()
+		if !d.Upstream.CacheReadKnown || t.InputTokens != u.InputTokens || t.OutputTokens != u.OutputTokens ||
+			t.CacheReadTokens != u.CacheReadTokens || t.CacheCreationTokens != u.CacheCreationTokens ||
+			t.CacheCreation5mTokens != u.CacheCreation5mTokens || t.CacheCreation1hTokens != u.CacheCreation1hTokens ||
+			t.CacheCreation30mTokens != u.CacheCreation30mTokens || t.CacheCreation12hTokens != u.CacheCreation12hTokens {
+			return "", ErrUsageBillingRequestConflict
+		}
+	}
+	cmd := *c
+	cmd.quantizeMonetaryFields()
+	// Freeze both sides of the quote. Exclude delivery timestamps and diagnostics,
+	// which can differ when an acknowledgement is lost.
+	basis := struct {
+		Encoding              string
+		Command               string
+		Decision              json.RawMessage
+		Platform              string
+		PlatformQuotaCost     float64
+		QuotedActualCost      *float64
+		Effective             cacheBillingFingerprintQuoteV1
+		RateMultiplier        float64
+		AccountRateMultiplier *float64
+		AccountStatsCost      *float64
+	}{
+		Encoding: "usage-billing/cache/v1",
+		Command:  buildUsageBillingFingerprint(&cmd),
+		Decision: decision,
+		Platform: cmd.PlatformQuotaPlatform, PlatformQuotaCost: cmd.PlatformQuotaCost, QuotedActualCost: cmd.QuotedActualCost,
+		Effective: cacheBillingFingerprintQuoteV1{
+			InputCost: u.InputCost, OutputCost: u.OutputCost, CacheCreationCost: u.CacheCreationCost, CacheReadCost: u.CacheReadCost,
+			ImageInputCost: u.ImageInputCost, ImageOutputCost: u.ImageOutputCost,
+			TotalCost: u.TotalCost, ActualCost: QuantizeUsageBillingAmount(u.ActualCost),
+			LongContextBillingApplied: u.LongContextBillingApplied,
+		},
+		RateMultiplier: u.RateMultiplier, AccountRateMultiplier: u.AccountRateMultiplier, AccountStatsCost: u.AccountStatsCost,
+	}
+	if u.BillingMode != nil {
+		basis.Effective.BillingMode = *u.BillingMode
+	}
+	raw, err := json.Marshal(basis)
+	if err != nil {
+		return "", err
+	}
+	return HashUsageRequestPayload(raw), nil
 }
 
 func HashUsageRequestPayload(payload []byte) string {

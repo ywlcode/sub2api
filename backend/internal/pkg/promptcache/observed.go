@@ -111,8 +111,8 @@ func (a *Attempt) addObservedBoundary(p point, b boundarySources) {
 	}
 }
 
-// ObservedEstimate is diagnostic only. Unknown is distinct from a numeric
-// cache miss. Neither the upstream cache-read value nor billing enters here.
+// ObservedEstimate is a prefix prediction independent of prices and upstream
+// cache reads. Unknown is distinct from a measured numeric miss.
 type ObservedEstimate struct {
 	Tokens, RatioOnlyTokens, CandidateCount             int
 	Known, FullRecordMatched, CandidateTruncated        bool
@@ -120,6 +120,18 @@ type ObservedEstimate struct {
 	AnchorKind, AnchorStore                             string
 	AnchorRecord, AnchorLocalTokens, MatchedLocalTokens int
 	TailPlain                                           bool
+}
+
+// FrozenBillingPrediction shares only the immutable send-time matches. It
+// owns no reservation, output state, or once/lock from the live attempt.
+func (a *Attempt) FrozenBillingPrediction() func(int) ObservedEstimate {
+	if a == nil || a.SkipReason != "" {
+		return nil
+	}
+	view := Attempt{observedMatch: a.observedMatch, engine: a.engine,
+		EstimatedInputTokens: a.EstimatedInputTokens, MatchedPrefixTokens: a.MatchedPrefixTokens,
+		SharedPrefixTokens: a.SharedPrefixTokens, MatchedInputTokens: a.MatchedInputTokens, OpaqueBlocks: a.OpaqueBlocks}
+	return view.CompareObserved
 }
 
 func prefixRatio(input, matched, estimated int) int {

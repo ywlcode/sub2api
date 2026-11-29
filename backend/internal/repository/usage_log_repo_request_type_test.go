@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -112,6 +113,7 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sql.NullString{}, // platform
 			nil,              // customer_cost_details
 			nil,              // client_context
+			nil,              // cache_billing
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
 
@@ -214,6 +216,7 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sql.NullString{}, // platform
 			nil,              // customer_cost_details
 			nil,              // client_context
+			nil,              // cache_billing
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
 
@@ -984,6 +987,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, // platform
 			sql.NullString{}, // customer_cost_details
 			sql.NullString{}, // client_context
+			[]byte(nil),      // cache_billing
 		}})
 		require.NoError(t, err)
 		require.Equal(t, 2, log.ImageCount)
@@ -1071,6 +1075,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, // platform
 			sql.NullString{}, // customer_cost_details
 			sql.NullString{}, // client_context
+			[]byte(nil),      // cache_billing
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
@@ -1141,6 +1146,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, // platform
 			sql.NullString{}, // customer_cost_details
 			sql.NullString{}, // client_context
+			[]byte(nil),      // cache_billing
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
@@ -1212,6 +1218,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, // platform
 			sql.NullString{}, // customer_cost_details
 			sql.NullString{}, // client_context
+			[]byte(nil),      // cache_billing
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
@@ -1228,7 +1235,8 @@ func TestUsageLogRepositoryGetModelStatsAccountFilterKeepsActualCost(t *testing.
 	end := start.Add(24 * time.Hour)
 	accountID := int64(42)
 
-	mock.ExpectQuery("COALESCE\\(SUM\\(actual_cost\\), 0\\) as actual_cost,\\s+COALESCE\\(SUM\\(COALESCE\\(account_stats_cost, total_cost\\) \\* COALESCE\\(account_rate_multiplier, 1\\)\\), 0\\) as account_cost").
+	accountCostSQL := regexp.QuoteMeta(usageLogAccountCostSQL("usage_logs"))
+	mock.ExpectQuery("(?s)upstream,total_input_tokens.*COALESCE\\(SUM\\(actual_cost\\), 0\\) as actual_cost,\\s+COALESCE\\(SUM\\("+accountCostSQL+`\), 0\) as account_cost`).
 		WithArgs(start, end, accountID).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"model", "requests", "input_tokens", "output_tokens",
@@ -1252,7 +1260,8 @@ func TestUsageLogRepositoryGetEndpointStatsAccountFilterKeepsActualCost(t *testi
 	end := start.Add(24 * time.Hour)
 	accountID := int64(42)
 
-	mock.ExpectQuery("COALESCE\\(SUM\\(actual_cost\\), 0\\) as actual_cost,\\s+COALESCE\\(SUM\\(COALESCE\\(account_stats_cost, total_cost\\) \\* COALESCE\\(account_rate_multiplier, 1\\)\\), 0\\) as account_cost").
+	accountCostSQL := regexp.QuoteMeta(usageLogAccountCostSQL("usage_logs"))
+	mock.ExpectQuery("(?s)upstream,total_input_tokens.*COALESCE\\(SUM\\(total_cost\\), 0\\) as cost,\\s+COALESCE\\(SUM\\(actual_cost\\), 0\\) as actual_cost,\\s+COALESCE\\(SUM\\("+accountCostSQL+`\), 0\) as account_cost`).
 		WithArgs(start, end, accountID).
 		WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost", "account_cost"}).
 			AddRow("/v1beta/models", int64(3), int64(30), 6.0, 2.4, 0.9))

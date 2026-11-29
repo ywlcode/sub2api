@@ -289,7 +289,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.ForwardAsChatCompletions(rpmAdmission.forwardContext(c.Request.Context(), account), c, account, forwardBody, promptCacheKey, "")
+			forwardCtx := h.withCacheBillingRequestPricing(rpmAdmission.forwardContext(c.Request.Context(), account), c, apiKey, subscription, account, channelMapping, reqModel, pricingAt, 0, body, nil, false)
+			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
 		}()
 		if service.IsUpstreamModerationDenied(err) {
 			return

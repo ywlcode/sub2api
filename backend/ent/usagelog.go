@@ -123,6 +123,8 @@ type UsageLog struct {
 	VideoDurationSeconds *int `json:"video_duration_seconds,omitempty"`
 	// CacheTTLOverridden holds the value of the "cache_ttl_overridden" field.
 	CacheTTLOverridden bool `json:"cache_ttl_overridden,omitempty"`
+	// Versioned upstream and billed usage and request-time cache decision
+	CacheBilling map[string]interface{} `json:"-"`
 	// Request-time Standard customer cost display snapshot; NULL is unknown history
 	CustomerCostDetails map[string]interface{} `json:"customer_cost_details,omitempty"`
 	// Explicit measured server/forward boundaries; NULL means unknown
@@ -212,7 +214,7 @@ func (*UsageLog) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case usagelog.FieldImageSizeBreakdown, usagelog.FieldCustomerCostDetails, usagelog.FieldQueueTiming:
+		case usagelog.FieldImageSizeBreakdown, usagelog.FieldCacheBilling, usagelog.FieldCustomerCostDetails, usagelog.FieldQueueTiming:
 			values[i] = new([]byte)
 		case usagelog.FieldUpstreamModelMismatch, usagelog.FieldLongContextBillingApplied, usagelog.FieldStream, usagelog.FieldCacheTTLOverridden:
 			values[i] = new(sql.NullBool)
@@ -570,6 +572,14 @@ func (_m *UsageLog) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.CacheTTLOverridden = value.Bool
 			}
+		case usagelog.FieldCacheBilling:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field cache_billing", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.CacheBilling); err != nil {
+					return fmt.Errorf("unmarshal field cache_billing: %w", err)
+				}
+			}
 		case usagelog.FieldCustomerCostDetails:
 			if value, ok := values[i].(*[]byte); !ok {
 				return fmt.Errorf("unexpected type %T for field customer_cost_details", values[i])
@@ -848,6 +858,8 @@ func (_m *UsageLog) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("cache_ttl_overridden=")
 	builder.WriteString(fmt.Sprintf("%v", _m.CacheTTLOverridden))
+	builder.WriteString(", ")
+	builder.WriteString("cache_billing=<sensitive>")
 	builder.WriteString(", ")
 	builder.WriteString("customer_cost_details=")
 	builder.WriteString(fmt.Sprintf("%v", _m.CustomerCostDetails))

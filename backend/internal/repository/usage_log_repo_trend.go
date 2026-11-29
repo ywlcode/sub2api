@@ -475,22 +475,32 @@ func (r *usageLogRepository) GetModelStatsWithUsageFiltersBySource(ctx context.C
 
 func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, source string, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, platform, modelFilterSource string) (results []ModelStat, err error) {
 	modelExpr := resolveModelDimensionExpression(source)
+	inputTokensSQL, outputTokensSQL := "input_tokens", "output_tokens"
+	cacheCreationTokensSQL, cacheReadTokensSQL := "cache_creation_tokens", "cache_read_tokens"
+	totalTokensSQL := "input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens"
+	if accountID > 0 {
+		inputTokensSQL = usageLogUpstreamInputTokensSQL("usage_logs")
+		outputTokensSQL = usageLogUpstreamOutputTokensSQL("usage_logs")
+		cacheCreationTokensSQL = usageLogUpstreamCacheCreationTokensSQL("usage_logs")
+		cacheReadTokensSQL = `CASE WHEN ` + usageLogUpstreamCacheReadKnownSQL("usage_logs") + ` THEN ` + usageLogUpstreamCacheReadTokensSQL("usage_logs") + ` END`
+		totalTokensSQL = inputTokensSQL + ` + ` + outputTokensSQL
+	}
 
 	query := fmt.Sprintf(`
 		SELECT
 			%s as model,
 			COUNT(*) as requests,
-			COALESCE(SUM(input_tokens), 0) as input_tokens,
-			COALESCE(SUM(output_tokens), 0) as output_tokens,
-			COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens,
-			COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
-			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
+			COALESCE(SUM(%s), 0) as input_tokens,
+			COALESCE(SUM(%s), 0) as output_tokens,
+			COALESCE(SUM(%s), 0) as cache_creation_tokens,
+			COALESCE(SUM(%s), 0) as cache_read_tokens,
+			COALESCE(SUM(%s), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			COALESCE(SUM(actual_cost), 0) as actual_cost,
-			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as account_cost
+			COALESCE(SUM(`+usageLogAccountCostSQL("usage_logs")+`), 0) as account_cost
 		FROM usage_logs
 		WHERE created_at >= $1 AND created_at < $2
-	`, modelExpr)
+	`, modelExpr, inputTokensSQL, outputTokensSQL, cacheCreationTokensSQL, cacheReadTokensSQL, totalTokensSQL)
 
 	args := []any{startTime, endTime}
 	platformConditions, args := appendUsageLogPlatformCondition(nil, args, platform, "")
@@ -569,7 +579,7 @@ func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, start
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
 			COALESCE(SUM(ul.actual_cost), 0) as actual_cost,
-			COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost
+			COALESCE(SUM(` + usageLogAccountCostSQL("ul") + `), 0) as account_cost
 		FROM usage_logs ul
 		LEFT JOIN groups g ON g.id = ul.group_id
 		WHERE ul.created_at >= $1 AND ul.created_at < $2
@@ -659,7 +669,7 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
 			COALESCE(SUM(ul.actual_cost), 0) as actual_cost,
-			COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost
+			COALESCE(SUM(` + usageLogAccountCostSQL("ul") + `), 0) as account_cost
 		FROM usage_logs ul
 		LEFT JOIN users u ON u.id = ul.user_id
 		WHERE ul.created_at >= $1 AND ul.created_at < $2

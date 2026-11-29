@@ -101,12 +101,16 @@ type RelayOptions struct {
 	StartClientAfterFirstDownstream bool
 	OnUsageParseFailure             func(eventType string, usageRaw string)
 	OnTurnComplete                  func(turn RelayTurnResult)
-	BeforeWriteClient               func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error
-	BeforeClientWrite               func(msgType coderws.MessageType, payload []byte)
-	AfterClientWrite                func(msgType coderws.MessageType, payload []byte, writeErr error)
-	BeforeRelayCancel               func(exit RelayExit)
-	ReadClientFrame                 func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
-	OnTrace                         func(event RelayTraceEvent)
+	// FinishTurn also receives the original frame for a deliverable successful
+	// text terminal. Its returned frame goes only to the client writer. For
+	// failures, drain and provisional error settlement, clientTerminal is nil.
+	FinishTurn        func(turn RelayTurnResult, clientTerminal []byte) []byte
+	BeforeWriteClient func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error
+	BeforeClientWrite func(msgType coderws.MessageType, payload []byte)
+	AfterClientWrite  func(msgType coderws.MessageType, payload []byte, writeErr error)
+	BeforeRelayCancel func(exit RelayExit)
+	ReadClientFrame   func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
+	OnTrace           func(event RelayTraceEvent)
 	// IsFirstTokenEvent decides which upstream event marks the first token.
 	// Nil keeps the built-in delta-based rule.
 	IsFirstTokenEvent func(eventType string, message []byte) bool
@@ -355,11 +359,7 @@ func Relay(
 			startAt,
 			nowFn,
 			state,
-			options.OnUsageParseFailure,
-			options.OnTurnComplete,
-			options.BeforeWriteClient,
-			options.BeforeClientWrite,
-			options.AfterClientWrite,
+			&options,
 			func(msgType coderws.MessageType, payload []byte) {
 				if options.StartClientAfterFirstDownstream {
 					startClientReader()
@@ -431,7 +431,7 @@ func Relay(
 	// turn callback; otherwise a late read can race Relay's result settlement.
 	readers.Wait()
 
-	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, nowFn()))
+	options.completeTurn(state, finalizePendingBareError(state, nowFn()), nil)
 	result.UnfinishedTurn = snapshotUnfinishedRelayTurn(state, nowFn())
 	enrichResult(&result, state, nowFn().Sub(startAt))
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
@@ -582,11 +582,7 @@ func runUpstreamToClient(
 	startAt time.Time,
 	nowFn func() time.Time,
 	state *relayState,
-	onUsageParseFailure func(eventType string, usageRaw string),
-	onTurnComplete func(turn RelayTurnResult),
-	beforeWriteClient func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error,
-	beforeClientWrite func(msgType coderws.MessageType, payload []byte),
-	afterClientWrite func(msgType coderws.MessageType, payload []byte, writeErr error),
+	options *RelayOptions,
 	afterWriteClient func(msgType coderws.MessageType, payload []byte),
 	dropDownstreamWrites *atomic.Bool,
 	forwardedFrames *atomic.Int64,
@@ -599,7 +595,7 @@ func runUpstreamToClient(
 	for {
 		msgType, payload, err := upstreamConn.ReadFrame(ctx)
 		if err != nil {
-			emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
+			options.completeTurn(state, finalizePendingBareError(state, nowFn()), nil)
 			graceful := isDisconnectError(err)
 			// A clean WebSocket close only describes the transport handshake. Once
 			// the upstream has started a Responses turn, success still requires a
@@ -631,12 +627,12 @@ func runUpstreamToClient(
 		if state != nil {
 			turnWroteDownstream = state.turnWroteDownstream.Load()
 		}
-		if beforeWriteClient != nil {
+		if options.BeforeWriteClient != nil {
 			wroteDownstreamInTurn := wroteDownstream
 			if state != nil {
 				wroteDownstreamInTurn = turnWroteDownstream != nil && turnWroteDownstream.Load()
 			}
-			if err := beforeWriteClient(msgType, payload, wroteDownstreamInTurn); err != nil {
+			if err := options.BeforeWriteClient(msgType, payload, wroteDownstreamInTurn); err != nil {
 				emitRelayTrace(onTrace, RelayTraceEvent{
 					Stage:           "upstream_message_rejected",
 					Direction:       "upstream_to_client",
@@ -658,9 +654,9 @@ func runUpstreamToClient(
 		case coderws.MessageText:
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			if shouldFinalizePendingBareError(state, payload, eventType) {
-				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
+				options.completeTurn(state, finalizePendingBareError(state, nowFn()), nil)
 			}
-			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
+			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, options.OnUsageParseFailure)
 		case coderws.MessageBinary:
 			// Binary frames remain opaque for usage/result observation, but a JSON
 			// terminal still settles relay lifecycle. Otherwise the pending-turn
@@ -671,8 +667,14 @@ func runUpstreamToClient(
 				openAIWSRelayDiscardActiveTurnTiming(state)
 			}
 		}
-		emitTurnComplete(onTurnComplete, state, observedEvent)
-		if dropDownstreamWrites != nil && dropDownstreamWrites.Load() {
+		drop := dropDownstreamWrites != nil && dropDownstreamWrites.Load()
+		clientPayload := payload
+		if !drop && (observedEvent.eventType == "response.completed" || observedEvent.eventType == "response.done") {
+			clientPayload = options.completeTurn(state, observedEvent, payload)
+		} else {
+			options.completeTurn(state, observedEvent, nil)
+		}
+		if drop || (dropDownstreamWrites != nil && dropDownstreamWrites.Load()) {
 			if droppedFrames != nil {
 				droppedFrames.Add(1)
 			}
@@ -694,12 +696,12 @@ func runUpstreamToClient(
 			markActivity()
 			continue
 		}
-		if beforeClientWrite != nil {
-			beforeClientWrite(msgType, payload)
+		if options.BeforeClientWrite != nil {
+			options.BeforeClientWrite(msgType, payload)
 		}
-		writeErr := writeClient(msgType, payload)
-		if afterClientWrite != nil {
-			afterClientWrite(msgType, payload, writeErr)
+		writeErr := writeClient(msgType, clientPayload)
+		if options.AfterClientWrite != nil {
+			options.AfterClientWrite(msgType, payload, writeErr)
 		}
 		if writeErr != nil {
 			emitRelayTrace(onTrace, RelayTraceEvent{
@@ -819,9 +821,17 @@ func observeUpstreamMessage(
 	if responseID == "" {
 		responseID = strings.TrimSpace(values[2].String())
 	}
-	// 仅 terminal 事件兜底读取顶层 id，避免把 event_id 当成 response_id 关联到 turn。
-	if responseID == "" && isTerminalEvent(eventType) {
-		responseID = strings.TrimSpace(values[3].String())
+	if isTerminalEvent(eventType) {
+		// Attribute a provider's unkeyed terminal to its already started
+		// response. The wire frame remains unchanged for billing preflight.
+		wireID, valid := FrameResponseID(message, true)
+		responseID = wireID
+		if responseID == "" {
+			responseID = openAIWSRelayActiveTurnID(state)
+		}
+		if valid && responseID == "" {
+			responseID = strings.TrimSpace(values[3].Str)
+		}
 	}
 	now := nowFn()
 	if state.firstUpstreamEventMs == nil {
@@ -980,10 +990,27 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 			observed.firstActualContentKind = turnTiming.firstActualContentKind
 		}
 	} else {
-		state.consumePendingTurnStartedAt()
+		observed.startedAt = state.consumePendingTurnStartedAt()
+		if !observed.startedAt.IsZero() && now.After(observed.startedAt) {
+			observed.duration = now.Sub(observed.startedAt)
+		}
 		openAIWSRelayDiscardActiveTurnTiming(state)
 	}
 	return observed
+}
+
+func (o *RelayOptions) completeTurn(state *relayState, observed observedUpstreamEvent, frame []byte) []byte {
+	if o.FinishTurn == nil {
+		emitTurnComplete(o.OnTurnComplete, state, observed)
+		return frame
+	}
+	emitTurnComplete(func(turn RelayTurnResult) {
+		frame = o.FinishTurn(turn, frame)
+		if o.OnTurnComplete != nil {
+			o.OnTurnComplete(turn)
+		}
+	}, state, observed)
+	return frame
 }
 
 func emitTurnComplete(
@@ -995,7 +1022,7 @@ func emitTurnComplete(
 		return
 	}
 	responseID := strings.TrimSpace(observed.responseID)
-	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" {
+	if responseID == "" && observed.startedAt.IsZero() && strings.TrimSpace(observed.eventType) != "error" {
 		return
 	}
 	requestModel := ""

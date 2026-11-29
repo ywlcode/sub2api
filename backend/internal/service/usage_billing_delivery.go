@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -11,6 +13,11 @@ import (
 
 var ErrUsageBillingOutcomeUnknown = errors.New("usage billing outcome is unknown; durable state must be checked")
 var ErrUsageBillingEventVersion = errors.New("unsupported usage billing event version")
+
+const (
+	UsageBillingEventLegacy = 1
+	UsageBillingEventCache  = 2
+)
 
 type UsageBillingEventKey struct {
 	RequestID string
@@ -23,6 +30,67 @@ type UsageBillingEvent struct {
 	Version int                 `json:"version"`
 	Command UsageBillingCommand `json:"command"`
 	Usage   UsageLog            `json:"usage"`
+}
+
+// The decision is serialized once in the journal. A plain UsageLog never
+// exposes this evidence through an incidental JSON response.
+type billingEventWire struct {
+	Version int                 `json:"version"`
+	Command UsageBillingCommand `json:"command"`
+	Usage   struct {
+		UsageLog
+		CacheBilling json.RawMessage `json:"cache_billing,omitempty"`
+	} `json:"usage"`
+}
+
+func (e UsageBillingEvent) MarshalJSON() ([]byte, error) {
+	wire := billingEventWire{Version: e.Version, Command: e.Command}
+	wire.Usage.UsageLog = e.Usage
+	decision, err := e.Usage.MarshalCacheBilling()
+	if err != nil {
+		return nil, err
+	}
+	wire.Usage.CacheBilling = decision
+	return json.Marshal(wire)
+}
+
+func (e *UsageBillingEvent) UnmarshalJSON(raw []byte) error {
+	var wire billingEventWire
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	if !bytes.Equal(wire.Usage.CacheBilling, []byte("null")) {
+		if err := wire.Usage.UnmarshalCacheBilling(wire.Usage.CacheBilling); err != nil {
+			return err
+		}
+	}
+	*e = UsageBillingEvent{Version: wire.Version, Command: wire.Command, Usage: wire.Usage.UsageLog}
+	return nil
+}
+
+// ValidateVersion checks the persisted financial identity before replay. An old
+// reader already rejects version 2, so cannot apply the quote as a legacy event.
+func (e *UsageBillingEvent) ValidateVersion() error {
+	switch e.Version {
+	case UsageBillingEventLegacy:
+		if e.Usage.CacheBilling != nil {
+			return ErrUsageBillingEventVersion
+		}
+	case UsageBillingEventCache:
+		if e.Usage.CacheBilling == nil {
+			return ErrUsageBillingEventVersion
+		}
+		want, err := e.Command.cacheBillingFingerprint(&e.Usage)
+		if err != nil {
+			return err
+		}
+		if want != e.Command.RequestFingerprint {
+			return ErrUsageBillingRequestConflict
+		}
+	default:
+		return ErrUsageBillingEventVersion
+	}
+	return nil
 }
 
 type UsageBillingRecovery struct {
@@ -96,6 +164,10 @@ func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepos
 		return false, err
 	}
 	key := UsageBillingEventKey{RequestID: cmd.RequestID, APIKeyID: cmd.APIKeyID}
+	return settleStagedUsageBilling(ctx, repo, key, p, deps)
+}
+
+func settleStagedUsageBilling(ctx context.Context, repo DurableUsageBillingRepository, key UsageBillingEventKey, p *postUsageBillingParams, deps *billingDeps) (bool, error) {
 	recovered, err := repo.ApplyStagedUsageBilling(ctx, key)
 	if err != nil {
 		return false, err

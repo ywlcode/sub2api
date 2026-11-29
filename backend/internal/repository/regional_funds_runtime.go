@@ -34,6 +34,10 @@ type RegionalFundsRuntimeConfig struct {
 	MaximumOutbox int
 }
 
+const regionalCacheSchemaReadySQL = `SELECT
+	EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('usage_logs') AND attname='cache_billing' AND atttypid='jsonb'::regtype AND NOT attisdropped)
+	AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('upstream_channels') AND attname='prompt_cache_billing_mode' AND atttypid='text'::regtype AND NOT attisdropped)`
+
 func readRegionalFundsConfig(path string) (RegionalFundsRuntimeConfig, error) {
 	var c RegionalFundsRuntimeConfig
 	f, err := os.Open(path)
@@ -129,6 +133,13 @@ func ProvideRegionalMetering(db *sql.DB, cfg *config.Config, cache service.Concu
 			return nil
 		}
 		primary, holds, verify := NewRegionalFundsAuthorities(db, guard)
+		var cacheSchemaReady bool
+		if err := db.QueryRowContext(ctx, regionalCacheSchemaReadySQL).Scan(&cacheSchemaReady); err != nil {
+			return nil, err
+		}
+		if !cacheSchemaReady {
+			holds.SettleCacheScope = nil
+		}
 		handler, err := control.NewHandler(capacity.runtimeConfig.Scope, primary, capacity.primary, verify)
 		if err != nil {
 			return nil, err

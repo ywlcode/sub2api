@@ -594,10 +594,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 
 	usage := &OpenAIUsage{}
+	var cacheDecision *CacheBillingDecision
+	earlyUsage := false
+	billingEnabled := cacheBillingProjectionEnabled(ctx)
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	responseID := ""
-	var finalResponse []byte
+	var finalResponse, finalUpstreamFrame []byte
 	wroteDownstream := false
 	needModelReplace := originalModel != mappedModel
 	var mappedModelBytes []byte
@@ -653,6 +656,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			RequestID:                     responseID,
 			ResponseID:                    responseID,
 			Usage:                         *usage,
+			CacheBilling:                  cacheDecision,
 			Model:                         originalModel,
 			UpstreamModel:                 mappedModel,
 			UpstreamResponseModel:         responseModelObserver.Model(),
@@ -684,6 +688,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if reqStream {
 		if s.responseHeaderFilter != nil {
 			responseheaders.WriteFilteredHeaders(c.Writer.Header(), http.Header{}, s.responseHeaderFilter)
+		}
+		// An early SSE flush commits the headers before the terminal frame.
+		if billingEnabled {
+			c.Writer.Header().Del("Content-Length")
 		}
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
@@ -733,7 +741,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		n, wErr := c.Writer.Write(frame)
 		if wErr == nil && n == len(frame) {
 			wroteDownstream = true
-			deliveryObservation.data(message, gjson.GetBytes(message, "type").String())
+			eventType := gjson.GetBytes(message, "type").String()
+			if billingEnabled && !earlyUsage {
+				earlyUsage = cacheWireEarlyResponsesUsage(message, eventType)
+			}
+			deliveryObservation.data(message, eventType)
 			deliveryObservation.boundary()
 			pendingFlushEvents++
 			flushStreamWriter(forceFlush)
@@ -794,6 +806,9 @@ readLoop:
 			message, readErr = lease.ReadMessageWithContextTimeout(upstreamReadCtx, currentReadTimeout)
 			if readErr == nil {
 				if documents, repaired := splitOpenAIConcatenatedJSONDocuments(message); repaired {
+					if billingEnabled {
+						disableCacheBilling(ctx, "repaired_ws_frame")
+					}
 					logOpenAIWSModeInfo(
 						"concatenated_json_repaired account_id=%d conn_id=%s documents=%d bytes=%d",
 						account.ID,
@@ -869,6 +884,7 @@ readLoop:
 			setOpsUpstreamError(c, 0, sanitizeUpstreamErrorMessage(readErr.Error()), "")
 			return nil, fmt.Errorf("openai ws read event: %w", readErr)
 		}
+		rawFrame := message
 		if normalized, changed := normalizeCompletedImageGenerationStatus(message); changed {
 			message = normalized
 		}
@@ -879,7 +895,7 @@ readLoop:
 		}
 		responseModelObserver.ObserveOpenAI(message, eventType)
 		if eventType == "response.completed" || eventType == "response.done" {
-			capturePromptCacheShadowOutputBytes(ctx, message)
+			capturePromptCacheShadowOutputBytes(ctx, rawFrame)
 		}
 		eventCount++
 		if int64(eventCount) > nextSequenceNumber {
@@ -909,6 +925,7 @@ readLoop:
 		}
 		isTerminalEvent := isOpenAIWSTerminalEvent(eventType)
 		if isTerminalEvent {
+			lease.conn.settledResponses.rememberTerminal(rawFrame)
 			terminalEventCount++
 		}
 		startsSemanticOutput := false
@@ -1110,11 +1127,23 @@ readLoop:
 				}
 			} else {
 				flushBufferedStreamEvents(eventType)
-				emitStreamMessage(message, isTerminalEvent || flushEarlyEvents)
+				clientMessage := message
+				if !clientDisconnected && (eventType == "response.completed" || eventType == "response.done") &&
+					checkOpenAIWSCacheBillingUsage(ctx, rawFrame, eventType, responseID, *usage, earlyUsage) {
+					metadata := resultWithUsage()
+					metadata.UpstreamTerminalEvent = eventType
+					metadata.ImageCount = imageCounter.Count()
+					clientMessage = rewriteCacheBillingClientUsage(ctx, message, APIProtocolResponses, *usage, metadata)
+					cacheDecision = metadata.CacheBilling
+				}
+				emitStreamMessage(clientMessage, isTerminalEvent || flushEarlyEvents)
 			}
 		} else {
 			if responseField.Exists() && responseField.Type == gjson.JSON {
 				finalResponse = []byte(responseField.Raw)
+				if eventType == "response.completed" || eventType == "response.done" {
+					finalUpstreamFrame = rawFrame
+				}
 			}
 		}
 
@@ -1181,6 +1210,17 @@ readLoop:
 		if clientPayload, status, matched := rewriteOpenAIForbiddenErrorForClient(c, account, finalResponse, 0); matched {
 			writeOpenAIErrorPassthroughClientError(c, status, clientPayload)
 			return nil, errOpenAIErrorPassthroughForwarded
+		}
+		if (upstreamTerminalEvent == "response.completed" || upstreamTerminalEvent == "response.done") &&
+			checkOpenAIWSCacheBillingUsage(ctx, finalUpstreamFrame, upstreamTerminalEvent, responseID, *usage, earlyUsage) {
+			metadata := resultWithUsage()
+			metadata.ImageCount = imageCounter.Count()
+			clientResponse := rewriteCacheBillingClientUsage(ctx, finalResponse, APIProtocolResponses, *usage, metadata)
+			cacheDecision = metadata.CacheBilling
+			if !bytes.Equal(clientResponse, finalResponse) {
+				c.Writer.Header().Del("Content-Length")
+			}
+			finalResponse = clientResponse
 		}
 		c.Data(http.StatusOK, "application/json", finalResponse)
 	} else {

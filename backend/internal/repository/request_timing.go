@@ -8,7 +8,25 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
+
+// The discounted row can be recovered before the request finishes. Fill its
+// timings at most once without touching any tokens, amounts or event data.
+func (r *usageLogRepository) RecordCacheBillingTiming(ctx context.Context, u *service.UsageLog) error {
+	var queue any
+	if u.QueueTiming != nil {
+		raw, err := json.Marshal(u.QueueTiming)
+		if err != nil {
+			return err
+		}
+		queue = string(raw)
+	}
+	_, err := r.sql.ExecContext(ctx, `UPDATE usage_logs SET duration_ms=$3, first_token_ms=$4, queue_wait_ms=$5, queue_timing=$6::jsonb
+WHERE api_key_id=$1 AND request_id=$2 AND duration_ms IS NULL AND cache_billing IS NOT NULL`,
+		u.APIKeyID, u.RequestID, u.DurationMs, u.FirstTokenMs, u.QueueWaitMs, queue)
+	return err
+}
 
 type timingWrite struct {
 	requestID string

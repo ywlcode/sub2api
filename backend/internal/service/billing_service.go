@@ -97,6 +97,7 @@ type BillingCache interface {
 
 // ModelPricing 模型价格配置（per-token价格，与LiteLLM格式一致）
 type ModelPricing struct {
+	zeroTokenRates                     cacheBillingZeroRates
 	UltrafastMultiplier                float64
 	InputPricePerToken                 float64 // 每token输入价格 (USD)
 	InputPricePerTokenPriority         float64 // priority service tier 下每token输入价格 (USD)
@@ -210,6 +211,9 @@ type UsageTokens struct {
 
 // CostBreakdown 费用明细
 type CostBreakdown struct {
+	// Recorded at token pricing, after selecting the served tier and context ladder.
+	cacheReadAtMostInput      bool
+	missingTokenRates         bool                      // At least one nonempty bucket has no price on the selected card.
 	customerCacheCosts        []CustomerCacheCostDetail // Display-only evidence from this exact calculation.
 	modelBillingMultiplier    float64                   // Customer-only model surcharge; zero means 1x.
 	InputCost                 float64                   // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
@@ -1574,6 +1578,7 @@ func (s *BillingService) getModelPricingAt(model string, pricingAt time.Time) (*
 			price1h := litellmPricing.CacheCreationInputTokenCostAbove1hr
 			enableBreakdown := price1h > 0 && price1h > price5m
 			return s.applyModelSpecificPricingPolicyEx(model, &ModelPricing{
+				zeroTokenRates:                     litellmPricing.zeroTokenRates,
 				priceOverrides:                     litellmPricing.priceOverrides,
 				InputPricePerToken:                 litellmPricing.InputCostPerToken,
 				InputPricePerTokenPriority:         litellmPricing.InputCostPerTokenPriority,
@@ -1651,28 +1656,33 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 		return
 	}
 	if channelPricing.InputPrice != nil {
+		pricing.zeroTokenRates.input = explicitZeroRate(channelPricing.InputPrice)
 		priority := channelTierOverridePrice(pricing.InputPricePerToken, pricing.InputPricePerTokenPriority, *channelPricing.InputPrice)
 		pricing.InputPricePerToken = *channelPricing.InputPrice
 		pricing.InputPricePerTokenPriority = priority
 	}
 	if channelPricing.OutputPrice != nil {
+		pricing.zeroTokenRates.output = explicitZeroRate(channelPricing.OutputPrice)
 		priority := channelTierOverridePrice(pricing.OutputPricePerToken, pricing.OutputPricePerTokenPriority, *channelPricing.OutputPrice)
 		pricing.OutputPricePerToken = *channelPricing.OutputPrice
 		pricing.OutputPricePerTokenPriority = priority
 	}
 	if channelPricing.CacheWritePrice != nil {
+		pricing.zeroTokenRates.write = explicitZeroRate(channelPricing.CacheWritePrice)
 		priority := channelTierOverridePrice(pricing.CacheCreationPricePerToken, pricing.CacheCreationPricePerTokenPriority, *channelPricing.CacheWritePrice)
 		pricing.CacheCreationPricePerToken = *channelPricing.CacheWritePrice
 		pricing.CacheCreationPricePerTokenPriority = priority
 		pricing.CacheCreationPriceExplicit = true
 		pricing.CacheCreation5mPrice = *channelPricing.CacheWritePrice
 		if channelPricing.CacheWrite1hPrice == nil {
+			pricing.zeroTokenRates.write1h = pricing.zeroTokenRates.write
 			// Preserve the pre-split behavior for existing configurations: a lone
 			// cache_write_price continues to override both TTL tiers.
 			pricing.CacheCreation1hPrice = *channelPricing.CacheWritePrice
 		}
 	}
 	if channelPricing.CacheWrite1hPrice != nil {
+		pricing.zeroTokenRates.write1h = explicitZeroRate(channelPricing.CacheWrite1hPrice)
 		pricing.CacheCreation1hPrice = *channelPricing.CacheWrite1hPrice
 		pricing.SupportsCacheBreakdown = true
 	}
@@ -1683,6 +1693,7 @@ func applyChannelTokenPriceOverrides(pricing *ModelPricing, channelPricing *Chan
 		pricing.CacheCreation12hPricePerToken = nil
 	}
 	if channelPricing.CacheReadPrice != nil {
+		pricing.zeroTokenRates.read = explicitZeroRate(channelPricing.CacheReadPrice)
 		priority := channelTierOverridePrice(pricing.CacheReadPricePerToken, pricing.CacheReadPricePerTokenPriority, *channelPricing.CacheReadPrice)
 		pricing.CacheReadPricePerToken = *channelPricing.CacheReadPrice
 		pricing.CacheReadPricePerTokenPriority = priority
@@ -1717,17 +1728,11 @@ type CostInput struct {
 func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, error) {
 	if input.Resolver == nil {
 		// 无 Resolver，回退到旧路径
-		applyLongContextBilling := true
-		if input.LongContextBillingEnabled != nil {
-			applyLongContextBilling = *input.LongContextBillingEnabled
-		}
 		pricing, err := s.getModelPricingAt(input.Model, input.PricingAt)
 		if err != nil {
 			return nil, err
 		}
-		breakdown := s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongContextBilling && !input.DisableModelLongContextPricing)
-		applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
-		return breakdown, nil
+		return s.directTokenCost(input, pricing), nil
 	}
 
 	// 优先使用预解析结果，避免重复 Resolve 调用
@@ -1763,6 +1768,13 @@ func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, 
 		}
 	}
 	return breakdown, err
+}
+
+func (s *BillingService) directTokenCost(input CostInput, pricing *ModelPricing) *CostBreakdown {
+	applyLongContext := input.LongContextBillingEnabled == nil || *input.LongContextBillingEnabled
+	cost := s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongContext && !input.DisableModelLongContextPricing)
+	applyCostBreakdownMultiplier(cost, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
+	return cost
 }
 
 // calculateTokenCost 按 token 区间计费
@@ -1893,7 +1905,10 @@ func (s *BillingService) computeTokenBreakdown(
 		cacheCreationMultiplier = longCtxInputMultiplier
 	}
 
-	bd := &CostBreakdown{}
+	bd := &CostBreakdown{
+		cacheReadAtMostInput: cacheReadPrice >= 0 && cacheReadPrice <= inputPrice && !math.IsInf(inputPrice, 0),
+		missingTokenRates:    !cacheCreationPricing.cacheBillingRatesKnown(tokens, inputPrice, outputPrice, cacheReadPrice, cacheCreationPrice),
+	}
 	// 分离图片输入 token 与文本输入 token（多模态 embedding、图片编辑等图文不同价场景）。
 	// InputCost 仅计文本输入，图片输入费用单独记入 ImageInputCost，便于对账；总额不变。
 	// ImageInputTokens 为 0 时（绝大多数 chat/vision 流量）走原始单价路径，行为不变。

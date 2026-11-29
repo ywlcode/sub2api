@@ -938,6 +938,7 @@ describe('admin UsageView model audit export', () => {
 				upstream_model: 'gpt-5.5',
 				upstream_response_model: 'gpt-5.4',
 				upstream_model_mismatch: true,
+				cache_billing: { algorithm: 'private-cache-algorithm', channel_revision: 92481 },
 				request_type: 'sync',
 				input_tokens: 1,
 				output_tokens: 1,
@@ -986,6 +987,8 @@ describe('admin UsageView model audit export', () => {
 			'Upstream model mismatch',
 		])
 		const row = sheetAddAoa.mock.calls[0][1][0]
+		expect(JSON.stringify(row)).not.toContain('private-cache-algorithm')
+		expect(row).not.toContain(92481)
 		expect(row.slice(4, 8)).toEqual(['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes'])
 		const cacheRateIndex = headers.indexOf('usage.latencyCacheRate')
 		expect(cacheRateIndex).toBe(headers.indexOf('admin.usage.cacheCreationTokens') + 1)

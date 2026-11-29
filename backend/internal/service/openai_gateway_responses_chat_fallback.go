@@ -212,7 +212,8 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	toolTextDecoder *apicompat.DeepSeekToolTextDecoder,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, writeOpenAIResponsesFallbackError)
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/chat/completions", false, convertedBillingRequest{serviceTier: serviceTier, reasoningEffort: reasoningEffort})
+	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, writeOpenAIResponsesFallbackError, wire)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +229,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		responsesResp.Error = deepSeekToolTextError(c, requestID, toolTextErr)
 	}
 	if responsesResp.Status != "completed" {
+		wire.reject("unsuccessful_terminal")
 		usage.CacheReadKnown = false
 	}
 	recordChatReasoningOnlyFailure(c, requestID, upstreamModel, responsesResp)
@@ -257,6 +259,10 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		if err != nil {
 			return nil, fmt.Errorf("marshal deepseek compact response: %w", err)
 		}
+		// The compact lifecycle repeats this usage in response.created and
+		// response.in_progress. Project the authoritative JSON once so all
+		// three frames report the same counts.
+		encoded = wire.json(encoded, APIProtocolResponses)
 		payload, ok := buildDeepSeekCompactSSEPayload(encoded)
 		if !ok {
 			return nil, fmt.Errorf("build deepseek compact SSE payload")
@@ -271,7 +277,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		}
 		c.Writer.Flush()
 	} else {
-		c.JSON(http.StatusOK, responsesResp)
+		wire.writeJSON(c, responsesResp, APIProtocolResponses)
 	}
 
 	return &OpenAIForwardResult{
@@ -309,6 +315,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	toolTextDecoder *apicompat.DeepSeekToolTextDecoder,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
+	wire := newConvertedCacheWire(c, resp, originalModel, billingModel, upstreamModel, "/v1/chat/completions", true, convertedBillingRequest{serviceTier: serviceTier, reasoningEffort: reasoningEffort})
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	state := apicompat.NewChatCompletionsToResponsesStreamState(originalModel)
@@ -337,6 +344,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 				)
 				continue
 			}
+			if event.Type == "response.completed" && event.Response != nil && event.Response.Status == "completed" {
+				sse = wire.sse(sse, APIProtocolResponses)
+			}
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 				clientDisconnected = true
 				logger.L().Debug("openai responses chat fallback: client disconnected, continuing to drain upstream for billing",
@@ -363,7 +373,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			_, _ = fmt.Fprint(c.Writer, buildOpenAIResponseFailedSSE(state.ResponseID, originalModel, time.Now().Unix(), payload, ""))
 			c.Writer.Flush()
 		}
-	})
+	}, wire)
 
 	if errors.Is(scan.Err, errOpenAIErrorPassthroughForwarded) {
 		return nil, scan.Err

@@ -27,16 +27,26 @@ type shadowReceipt struct {
 	usage               OpenAIUsage
 	id, model           string
 	available, complete bool
+	excludeHistory      bool
 }
 
 func shadowReceiptFor(r *OpenAIForwardResult, err error) shadowReceipt {
 	if r == nil {
 		return shadowReceipt{}
 	}
-	receipt := shadowReceipt{complete: err == nil && !r.ClientDisconnect &&
-		r.SucceededForScheduling() && (r.UpstreamTerminalEvent == "" || r.UpstreamTerminalEvent == "response.completed" || r.UpstreamTerminalEvent == "response.done")}
+	receipt := shadowReceipt{}
+	switch r.UpstreamTerminalEvent {
+	case "", "response.completed", "response.done", "json", "[DONE]", "message_stop", "chat.completion":
+		receipt.complete = err == nil && !r.ClientDisconnect && !r.ObservedUsageOnError && r.SucceededForScheduling()
+	}
 	if !r.UsageUnavailable {
 		receipt.available, receipt.usage, receipt.id, receipt.model = true, r.Usage, r.RequestID, r.UpstreamResponseModel
+		receipt.excludeHistory = !cacheBillingTextResult(r, r.Usage)
+		// A missing cache-read count alone leaves the total input usable
+		// as a prefix anchor. Conflicting terminal receipts do not.
+		if d := r.CacheBilling; d != nil && d.FallbackReason != "upstream_cache_unknown" && !cacheBillingReceiptUnambiguous(d.FallbackReason) {
+			receipt.excludeHistory = true
+		}
 	}
 	return receipt
 }
@@ -51,7 +61,10 @@ type shadowLookupJob struct {
 	end          chan shadowEnd
 	ready, done  chan struct{}
 	result       *promptcache.Attempt // published by closing ready
-	outputMu     sync.Mutex           // never held for parsing, hashing, engine access or I/O
+	forBilling   bool
+	billingSkip  string
+	predict      func(int) promptcache.ObservedEstimate // immutable once ready is closed
+	outputMu     sync.Mutex                             // never held for parsing, hashing, engine access or I/O
 	output       shadowOutput
 	closedOutput bool
 }
@@ -178,7 +191,36 @@ func (a *promptCacheShadowAttempt) capturePreparedAt(transport, view string, wir
 		a.attempt = &promptcache.Attempt{Decision: "skipped", SkipReason: reason}
 		return
 	}
+	j.forBilling = a.billing != nil
 	go j.run(a.engine, a.scope, wire, load, sent)
+}
+
+func (a *promptCacheShadowAttempt) predictBilling(input int) (*int, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	j := a.job
+	if j == nil {
+		if a.attempt != nil && a.attempt.SkipReason != "" {
+			return nil, a.attempt.SkipReason
+		}
+		return nil, "wire_body_unavailable"
+	}
+	select {
+	case <-j.ready:
+		if j.billingSkip != "" {
+			return nil, j.billingSkip
+		}
+		if j.predict == nil {
+			return nil, "simulation_unavailable"
+		}
+		p := j.predict(input)
+		if !p.Known || p.Tokens < 0 || p.Tokens > input {
+			return nil, "simulation_unknown"
+		}
+		return &p.Tokens, ""
+	default:
+		return nil, "prediction_pending"
+	}
 }
 
 func shadowEncode(model, text string) ([]uint, error) {
@@ -240,6 +282,9 @@ func (j *shadowLookupJob) calculate(engine *promptcache.Engine, scope promptcach
 	}
 	scope.Protocol = wire.protocol
 	scope.RoutingFingerprint = engine.RoutingFingerprint(wire.session, wire.conversation)
+	if j.forBilling && (openAIGroupAntiDistillationRequestHasMedia(body) || openAIGroupAntiDistillationRequestHasOpaqueHistory(body)) {
+		return &promptcache.Attempt{Decision: "skipped", SkipReason: "ineligible_request"}, model
+	}
 	return engine.BeginAtSubmission(scope, body, func(text string) ([]uint, error) { return j.state.encodeRecord(scope.Model, text) }, sent), model
 }
 
@@ -250,6 +295,10 @@ func (j *shadowLookupJob) run(engine *promptcache.Engine, scope promptcache.Scop
 	p, model := j.calculate(engine, scope, wire, load, sent)
 	load = nil // the independent replay/owned wire must not survive a long generation
 	j.result = p
+	if j.forBilling && j.billingSkip == "" {
+		j.billingSkip = p.SkipReason
+		j.predict = p.FrozenBillingPrediction()
+	}
 	close(j.ready)
 	<-s.workers // do not occupy a compute slot while the upstream is generating
 	defer p.Release()
@@ -288,6 +337,7 @@ func (a *promptCacheShadowAttempt) finish(result *OpenAIForwardResult, err error
 	if a == nil {
 		return
 	}
+	a.attachBilling(result)
 	a.mu.Lock()
 	if a.finished {
 		a.mu.Unlock()

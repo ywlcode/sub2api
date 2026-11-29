@@ -66,6 +66,45 @@ func TestProfitOperationsPersistedProfitIndependentFromAccountDebit(t *testing.T
 	}
 }
 
+func TestProfitOperationsCacheBillingBaseCostFallbackAndUnknownCoverage(t *testing.T) {
+	f := newChannelOperationsFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	_, err := integrationDB.Exec(`UPDATE accounts SET type='apikey',credentials='{"base_url":"https://cache-cost.example/v1"}',extra='{"cost_multiplier":2}' WHERE id=$1`, f.account)
+	require.NoError(t, err)
+	for _, row := range []struct {
+		name, cacheBilling string
+		base, income       float64
+	}{
+		{name: "historical", base: 4, income: 12},
+		{name: "priced-snapshot", cacheBilling: `{"upstream":{"total_input_tokens":10,"cache_read_known":true,"cache_read_tokens":0,"cache_creation_tokens":0},"upstream_base_cost":0.25}`, base: 100, income: 8},
+		{name: "unknown-snapshot", cacheBilling: `{"upstream":{"total_input_tokens":10,"cache_read_known":false,"cache_creation_tokens":0},"upstream_base_cost":null}`, base: 100, income: 10},
+	} {
+		var cacheBilling any
+		if row.cacheBilling != "" {
+			cacheBilling = row.cacheBilling
+		}
+		_, err = integrationDB.Exec(`INSERT INTO usage_logs(user_id,api_key_id,account_id,request_id,model,total_cost,actual_cost,cache_billing,created_at) VALUES($1,$2,$3,$4,'cache-cost-fixture',$5,$6,$7::jsonb,$8)`,
+			f.user, f.key, f.account, "cache-cost-"+row.name+"-"+now.Format("150405"), row.base, row.income, cacheBilling, now.Add(-time.Minute))
+		require.NoError(t, err)
+	}
+	q := service.UpstreamOperationsFilter{From: now.Add(-time.Hour), Until: now, AccountID: f.account, Dimension: "account", ModelScope: "public", Sort: "requests", Direction: "desc", Page: 1, PageSize: 20}
+	out, err := f.repo.ReadProfitOperations(context.Background(), q)
+	require.NoError(t, err)
+	var data struct {
+		Summary map[string]any `json:"summary"`
+	}
+	require.NoError(t, json.Unmarshal(out.Usage, &data))
+	require.Equal(t, float64(3), data.Summary["requests"])
+	require.Nil(t, data.Summary["estimated_cost"], "an unknown non-null snapshot must not fall back to total_cost")
+	require.Equal(t, float64(8.5), data.Summary["covered_estimated_cost"], "known history uses total_cost and the priced snapshot uses upstream_base_cost")
+	require.Equal(t, float64(2), data.Summary["cost_covered_requests"])
+	require.Equal(t, float64(1), data.Summary["unknown_cost_requests"])
+	require.Equal(t, float64(1), data.Summary["historical_total_cost_fallback_requests"])
+	require.Equal(t, float64(2), data.Summary["upstream_cost_snapshot_requests"])
+	require.Equal(t, float64(1), data.Summary["unknown_upstream_base_cost_requests"])
+	require.Equal(t, float64(30), data.Summary["request_income"], "effective actual_cost remains the received amount, independent of raw account cost")
+}
+
 func TestProfitOperationsZeroLossUnknownAndCurrentConfiguration(t *testing.T) {
 	f := newChannelOperationsFixture(t)
 	now := time.Now().UTC().Truncate(time.Second)

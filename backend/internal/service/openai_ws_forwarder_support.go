@@ -179,6 +179,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		}
 
 		if isOpenAIWSTerminalEvent(eventType) {
+			lease.conn.settledResponses.rememberTerminal(message)
 			prewarmTerminalCount++
 			break
 		}

@@ -38,6 +38,7 @@ import zhLatencyObservability from '@/i18n/locales/zh/latencyObservability'
 let locale: 'en' | 'zh' = 'en'
 const localizedMessages: Record<'en' | 'zh', Record<string, string>> = {
   en: {
+    ...Object.fromEntries(Object.entries(en.usage.cacheBilling).map(([key, value]) => ['admin.usage.cacheBilling.' + key, value])),
     'requestTiming.eventShort': enTiming.eventShort,
     'requestTiming.semanticShort': enTiming.semanticShort,
     'requestTiming.textShort': enTiming.textShort,
@@ -64,6 +65,7 @@ const localizedMessages: Record<'en' | 'zh', Record<string, string>> = {
     'admin.usage.secondaryProcessedTooltip': en.usage.secondaryProcessedTooltip,
   },
   zh: {
+    ...Object.fromEntries(Object.entries(zh.usage.cacheBilling).map(([key, value]) => ['admin.usage.cacheBilling.' + key, value])),
     'requestTiming.eventShort': zhTiming.eventShort,
     'requestTiming.semanticShort': zhTiming.semanticShort,
     'requestTiming.textShort': zhTiming.textShort,
@@ -209,6 +211,72 @@ const baseImageRow = {
 }
 
 describe('admin UsageTable tooltip', () => {
+  const cacheBilling = {
+    version: 1, policy: 'max_cache', channel_id: 17, channel_revision: 4, algorithm: 'anchor_latest_v1',
+    upstream: { total_input_tokens: 1000, cache_read_tokens: 0, cache_creation_tokens: 50, output_tokens: 40 },
+    effective: { total_input_tokens: 1000, cache_read_tokens: 600, cache_creation_tokens: 50, output_tokens: 40 },
+    applied: true, simulated_cache_read_tokens: 600, upstream_base_cost: 0,
+  }
+
+  it.each(['en', 'zh'] as const)('compares upstream and charged buckets in the %s admin cost detail', async lang => {
+    locale = lang
+    const labels = (lang === 'zh' ? zh : en).usage.cacheBilling
+    const wrapper = mount(UsageTable, {
+      props: { data: [{ ...baseImageRow, cache_billing: cacheBilling }], columns: [], showCacheBilling: true },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    try {
+      await wrapper.get('button[aria-label="Cost Breakdown"]').trigger('click')
+      const detail = () => wrapper.get('[data-testid="cache-billing-detail"]')
+      expect(detail().findAll('thead th').map(el => el.text())).toEqual([labels.upstream, labels.charged])
+      const cells = () => detail().findAll('tbody tr').map(row => row.findAll('th,td').map(cell => cell.text()))
+      expect(cells()).toEqual([
+        [labels.totalInput, '1,000', '1,000'], [labels.uncachedInput, '950', '350'],
+        [labels.cacheRead, '0', '600'], [labels.cacheWrite, '50', '50'],
+        [labels.output, '40', '40'], [labels.hitRate, '0%', '60.0%'],
+      ])
+      expect(detail().text()).toContain('anchor_latest_v1')
+      expect(detail().text()).toContain('$0.00000000')
+
+      const fallback = {
+        ...cacheBilling, upstream: { ...cacheBilling.upstream, cache_read_tokens: null },
+        effective: cacheBilling.upstream, simulated_cache_read_tokens: null,
+        upstream_base_cost: null, applied: false, fallback_reason: 'upstream_cache_unknown',
+      }
+      await wrapper.setProps({ data: [{ ...baseImageRow, cache_billing: fallback }] })
+      await wrapper.get('button[aria-label="Cost Breakdown"]').trigger('click')
+      expect(cells()).toContainEqual([labels.cacheRead, 'common.unknown', '0'])
+      expect(cells()).toContainEqual([labels.uncachedInput, 'common.unknown', '950'])
+      expect(cells()).toContainEqual([labels.hitRate, 'common.unknown', '0%'])
+      expect(detail().text()).toContain(labels.simulated + 'common.unknown')
+      expect(detail().text()).toContain(labels.upstreamBaseCost + 'common.unknown')
+      expect(detail().text()).toContain('upstream_cache_unknown')
+
+      await wrapper.setProps({ data: [baseImageRow] })
+      await wrapper.get('button[aria-label="Cost Breakdown"]').trigger('click')
+      expect(detail().text()).toContain(labels.missing)
+      expect(detail().find('table').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      locale = 'en'
+    }
+  })
+
+  it.each([false, true])('keeps cache decisions out of the shared popover (observer=%s)', async observer => {
+    const wrapper = mount(UsageTable, {
+      props: { data: [{ ...baseImageRow, cache_billing: cacheBilling }], columns: [], showCacheBilling: observer },
+      global: {
+        provide: { [observerUsageContext]: observer },
+        stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true },
+      },
+    })
+    try {
+      await wrapper.get('button[aria-label="Cost Breakdown"]').trigger('click')
+      expect(wrapper.get('[role="tooltip"]').text()).not.toContain('anchor_latest_v1')
+      expect(wrapper.find('[data-testid="cache-billing-detail"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('shows the two OpenAI cache-write buckets without Anthropic lifetime labels', async () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
     const wrapper = mount(UsageTable, {

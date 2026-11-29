@@ -482,11 +482,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 		}
 
+		responseCtx := ctx
 		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.RequestGateway().MaxLineSize > 0 {
 				maxLineSize = s.cfg.RequestGateway().MaxLineSize
 			}
+			responseCtx = captureResponsesToolBillingSource(ctx, resp, maxLineSize)
 			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize)
 		}
 
@@ -497,12 +499,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			s.noteOpenAICodexTurnStateProvenance(c, account)
 		}
 
+		responseCtx = withResponsesBillingModels(responseCtx, "", actualModel, extractOpenAIServiceTierFromBody(body), reasoningEffort)
 		if reqStream {
 			effort := ""
 			if reasoningEffort != nil {
 				effort = *reasoningEffort
 			}
-			result, handleErr := s.handleStreamingResponsePassthroughWithImage(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel, imageBillingModel, effort)
+			result, handleErr := s.handleStreamingResponsePassthroughWithImage(responseCtx, resp, c, account, startTime, reqModel, upstreamPassthroughModel, imageBillingModel, effort)
 			if phaseErr := openAIHTTPPhaseError(resp); phaseErr != nil {
 				return nil, handleOpenAIHTTPPhaseError(c, account, phaseErr)
 			}
@@ -551,7 +554,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
 		} else {
-			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
+			result, handleErr := s.handleNonStreamingResponsePassthrough(responseCtx, resp, c, account, reqModel, upstreamPassthroughModel)
 			if phaseErr := openAIHTTPPhaseError(resp); phaseErr != nil {
 				return nil, handleOpenAIHTTPPhaseError(c, account, phaseErr)
 			}
@@ -2177,6 +2180,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	// SSE headers
+	c.Writer.Header().Del("Content-Length")
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
@@ -2305,7 +2309,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	}()
 	writePendingLines := func() bool {
 		for _, pending := range pendingLines {
-			if _, err := fmt.Fprintln(w, pending); err != nil {
+			if _, err := io.WriteString(w, pending); err != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
 				return false
@@ -2352,7 +2356,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	if s.cfg != nil && s.cfg.RequestGateway().MaxLineSize > 0 {
 		maxLineSize = s.cfg.RequestGateway().MaxLineSize
 	}
-	documentScanner := newOpenAISSEReadPump(resp.Body, maxLineSize)
+	billing := newResponsesClientBilling(ctx, c, resp, originalModel, mappedModel, true)
+	documentScanner := newResponsesClientReadPump(resp.Body, maxLineSize, billing)
 	defer documentScanner.Close()
 	if account != nil && account.Platform == PlatformOpenAI {
 		effort := ""
@@ -2401,8 +2406,15 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	// read before usage/terminal events can be collected and settled.
 	upstreamReadCtx, releaseUpstreamReadCtx := openAIPassthroughContext(ctx, account)
 	defer releaseUpstreamReadCtx()
-	for documentScanner.Next(upstreamReadCtx, streamInterval, keepaliveCh, heartbeat) {
-		line := documentScanner.Text()
+	lines := responsesBillingLines{enabled: billing != nil, text: documentScanner.Text, next: func() bool {
+		return documentScanner.Next(upstreamReadCtx, streamInterval, keepaliveCh, heartbeat)
+	}}
+	hasSearch := 0
+	for lines.scan() {
+		line := lines.line
+		if billing != nil && responsesBillingAmbiguousLine(line) {
+			billing.reject("unsupported_sse_framing")
+		}
 		pluginEventOpen = line != ""
 		if _, dataLine := extractOpenAISSEDataLine(line); !dataLine {
 			metricEvent.observeLine(line)
@@ -2417,7 +2429,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			trimmedData := strings.TrimSpace(data)
-			rawEventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			originalData := dataBytes
+			rawEventType := effectiveOpenAISSEEventType(originalData, pendingSSEEventType)
+			s.parseSSEUsageBytesWithType(originalData, rawEventType, usage)
+			if billing != nil && hasSearch == 0 {
+				hasSearch = countGrokNativeSearchCallsInSSEData(originalData)
+			}
 			observer.ObserveOpenAI(dataBytes, rawEventType)
 			if needModelReplace {
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
@@ -2480,7 +2497,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				// response.failed 自带上游已消耗的 usage（input token 通常已扣）；必须先解析
 				// 再打 cyber 标记，否则 mark 记到的是解析前的 0，导致流式 cyber 按 0 token 计费
 				// 而漏记真实用量。对齐 WS V2 / Chat 流式路径（均先解析 usage 再 Mark）。
-				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 				if hit, code, msg := detectOpenAICyberPolicy(dataBytes); hit {
 					cyberHit = true
 					MarkOpsCyberPolicy(c, CyberPolicyMark{
@@ -2635,7 +2651,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
 			}
-			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+			if billing != nil && !clientDisconnected && !failureDelivered && !suppressCurrentEvent {
+				billing.observeClientData(metricPayload, pendingSSEEventType)
+				if lines.complete && !sawFailedEvent {
+					line = billing.projectLine(line, originalData, rawEventType, *usage, responseID, imageCounter.Count(), hasSearch)
+				}
+			}
 		}
 		if line == "" {
 			earlyMetadataPending = pluginMetadataEvent.boundary() && earlyPluginEvents
@@ -2663,7 +2684,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				if lineBytes > openAIFirstOutputStageMaxBytes-pluginPendingBytes {
 					return resultWithUsage(), errors.New("plugin SSE event exceeds guarded staging limit")
 				}
-				pendingLines = append(pendingLines, line)
+				pendingLines = append(pendingLines, line+lines.end)
 				pluginPendingBytes += lineBytes
 				continue
 			}
@@ -2677,7 +2698,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 					}
 					pluginPendingBytes += lineBytes
 				}
-				pendingLines = append(pendingLines, line)
+				pendingLines = append(pendingLines, line+lines.end)
 				continue
 			}
 			// 真实输出开始，心跳的使命结束。停拍是幂等的，且会与心跳 goroutine
@@ -2690,7 +2711,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 					continue
 				}
 			}
-			if _, err := fmt.Fprintln(w, line); err != nil {
+			if _, err := io.WriteString(w, line+lines.end); err != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
 			} else {
@@ -2822,6 +2843,38 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	return resultWithUsage(), nil
 }
 
+// Preserve physical line endings for the terminal proof. Use the same
+// activity reader, bounded queue, deadlines, cancellation and shutdown as
+// the ordinary passthrough pump.
+func newResponsesClientReadPump(body io.ReadCloser, limit int, billing *responsesClientBilling) *openAISSEReadPump {
+	if billing == nil {
+		return newOpenAISSEReadPump(body, limit)
+	}
+	p := &openAISSEReadPump{body: body, events: make(chan openAISSEReadEvent, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	p.lastRead.Store(time.Now().UnixNano())
+	go func() {
+		defer close(p.done)
+		buf := getSSEScannerBuf64K()
+		defer putSSEScannerBuf64K(buf)
+		scanner := bufio.NewScanner(openAISSEActivityReader{pump: p})
+		scanner.Buffer(buf[:0], limit)
+		documents := newOpenAISSEJSONDocumentScanner(scanner)
+		next, line := responsesBillingScan(billing.ctx, documents, bufio.ScanLines)
+		for next() {
+			select {
+			case p.events <- openAISSEReadEvent{line: line()}:
+			case <-p.stop:
+				return
+			}
+		}
+		select {
+		case p.events <- openAISSEReadEvent{err: documents.Err(), eof: true}:
+		case <-p.stop:
+		}
+	}()
+	return p
+}
+
 func (s *OpenAIGatewayService) openAIPassthroughStreamDataInterval(imageBillingModel string) time.Duration {
 	if imageBillingModel != "" {
 		// Image-generation passthroughs can legitimately remain silent much
@@ -2870,7 +2923,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	// OpenAI SetupToken credentials and preserve legacy OAuth accounts whose
 	// platform is implicit (same rule as handleNonStreamingResponse).
 	if isEventStreamResponse(resp.Header) || (account != nil && (account.Type == AccountTypeOAuth || account.IsOpenAIOAuthLike()) && bodyHasSSEFraming(body)) {
-		return s.handlePassthroughSSEToJSON(resp, c, account, body, originalModel, mappedModel)
+		return s.handlePassthroughSSEToJSONWithContext(ctx, resp, c, account, body, originalModel, mappedModel)
 	}
 
 	usage := &OpenAIUsage{}
@@ -2899,6 +2952,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if contentType == "" {
 		contentType = "application/json"
 	}
+	originalBody := body
 	if originalModel != "" && mappedModel != "" && originalModel != mappedModel {
 		body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
 	}
@@ -2911,16 +2965,23 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if err != nil {
 		return nil, fmt.Errorf("restore OpenAI Responses client tools: %w", err)
 	}
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		c.Data(resp.StatusCode, contentType, body)
-	}
-	return &openaiNonStreamingResultPassthrough{
+	result := &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
 		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
-	}, nil
+	}
+	billing := newResponsesClientBilling(ctx, c, resp, originalModel, mappedModel, false)
+	if billing != nil {
+		body = billing.project(originalBody, body, "json", *usage, result.responseID, result.imageCount, countGrokNativeSearchCallsFromJSONBytes(originalBody))
+	}
+	c.Writer.Header().Del("Content-Length")
+	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+		c.Writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		c.Data(resp.StatusCode, contentType, body)
+	}
+	return result, nil
 }
 
 // handlePassthroughSSEToJSON converts an SSE response body into a JSON
@@ -2928,6 +2989,10 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 // preserving passthrough payloads, except compact-only model remapping may
 // rewrite model fields back to the original requested model.
 func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel string, mappedModel string) (*openaiNonStreamingResultPassthrough, error) {
+	return s.handlePassthroughSSEToJSONWithContext(cacheBillingResponseContext(c, resp), resp, c, account, body, originalModel, mappedModel)
+}
+
+func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithContext(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel string, mappedModel string) (*openaiNonStreamingResultPassthrough, error) {
 	bodyText := string(body)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.completed" || terminalType == "response.done") {
@@ -2962,17 +3027,14 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		}
 		return nil, writeErr
 	}
-	finalResponse, ok := extractCodexFinalResponse(bodyText)
+	finalResponse, receipt, ok := extractBufferedResponsesFinal(bodyText)
 	if !ok && terminalOK {
 		finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
+		receipt = finalResponse
 	}
 
-	usage := s.parseSSEUsageFromBody(bodyText)
+	usage := s.parseBufferedResponsesUsage(bodyText, receipt)
 	if ok {
-		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse); parsed {
-			mergeOpenAIProtectionUsageEvidence(*usage, &parsedUsage)
-			*usage = parsedUsage
-		}
 		// When the terminal event has an empty output array, reconstruct
 		// output from accumulated delta events so the client gets full content.
 		if len(gjson.GetBytes(finalResponse, "output").Array()) == 0 {
@@ -3012,20 +3074,27 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 			contentType = "text/event-stream"
 		}
 	}
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data
-		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
-		c.Writer.Header().Set("Content-Type", contentType)
-		c.Data(resp.StatusCode, contentType, body)
-	}
-
-	return &openaiNonStreamingResultPassthrough{
+	result := &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),
 		imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
-	}, nil
+	}
+	billing := newResponsesClientBilling(ctx, c, resp, originalModel, mappedModel, false)
+	if ok && billing.bufferedTerminal(bodyText, terminalPayload) {
+		body = billing.project(terminalPayload, body, terminalType, *usage, result.responseID, result.imageCount, countGrokNativeSearchCallsFromSSEBody(bodyText))
+	}
+	c.Writer.Header().Del("Content-Length")
+	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data
+		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
+		c.Writer.Header().Set("Content-Type", contentType)
+		c.Writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		c.Data(resp.StatusCode, contentType, body)
+	}
+
+	return result, nil
 }
 
 func writeOpenAIPassthroughResponseHeaders(dst http.Header, src http.Header, filter *responseheaders.CompiledHeaderFilter) {

@@ -241,6 +241,7 @@ type tokenPriceOverrides struct {
 // LiteLLMModelPricing LiteLLM价格数据结构
 // 只保留我们需要的字段，使用指针来处理可能缺失的值
 type LiteLLMModelPricing struct {
+	zeroTokenRates                      cacheBillingZeroRates
 	CacheCreationInputTokenCost12h      *float64 `json:"cache_creation_input_token_cost_12h,omitempty"`
 	CacheCreationInputTokenCostExplicit bool     `json:"-"`
 	InputCostPerToken                   float64  `json:"input_cost_per_token"`
@@ -734,6 +735,9 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 		}
 
 		pricing := &LiteLLMModelPricing{
+			zeroTokenRates: cacheBillingZeroRates{input: explicitZeroRate(entry.InputCostPerToken), output: explicitZeroRate(entry.OutputCostPerToken),
+				read: explicitZeroRate(entry.CacheReadInputTokenCost), write: explicitZeroRate(entry.CacheCreationInputTokenCost),
+				write1h: explicitZeroRate(entry.CacheCreationInputTokenCostAbove1hr)},
 			priceOverrides:        priceOverrides[modelName],
 			LiteLLMProvider:       entry.LiteLLMProvider,
 			Mode:                  entry.Mode,
