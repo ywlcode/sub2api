@@ -10,6 +10,21 @@ func usageLogUpstreamInputTokensSQL(alias string) string {
 	END`, alias, alias, alias, alias, alias, alias)
 }
 
+// usageLogUpstreamOrdinaryInputTokensSQL returns input tokens with the cache
+// read and creation counters kept in their own columns. When an immutable
+// billing snapshot has an unknown cache-read counter, retain the stored
+// ordinary-input value rather than inventing a split from the inclusive total.
+func usageLogUpstreamOrdinaryInputTokensSQL(alias string) string {
+	return fmt.Sprintf(`CASE
+		WHEN %[1]s.cache_billing IS NULL THEN COALESCE(%[1]s.input_tokens, 0)
+		WHEN %[2]s.cache_billing #>> '{upstream,cache_read_known}' = 'true'
+			AND jsonb_typeof(%[1]s.cache_billing #> '{upstream,total_input_tokens}') = 'number'
+			THEN GREATEST((%[1]s.cache_billing #>> '{upstream,total_input_tokens}')::bigint
+				- COALESCE(%[3]s, 0) - COALESCE(%[4]s, 0), 0)
+		ELSE COALESCE(%[1]s.input_tokens, 0)
+	END`, alias, alias, usageLogUpstreamCacheReadTokensSQL(alias), usageLogUpstreamCacheCreationTokensSQL(alias))
+}
+
 func usageLogUpstreamOutputTokensSQL(alias string) string {
 	return fmt.Sprintf(`CASE
 		WHEN %s.cache_billing IS NULL THEN %s.output_tokens

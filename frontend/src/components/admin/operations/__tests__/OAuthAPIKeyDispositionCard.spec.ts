@@ -59,7 +59,7 @@ it('validates default off, delayed pause and permanent disable', () => {
  p.delay_minutes = 5; p.action = 'disable'; expect(oauthAPIKeyDispositionError(p)).toBeNull()
 })
 it('keeps A dismissed, shares B dismissal, reloads B and leaves future C visible', async () => {
- const pinia = createPinia(), id = NEW_FEATURE_NOTICES.oauthAPIKeyDisposition, old = NEW_FEATURE_NOTICES.oauthInitialWSSettings
+ const pinia = createPinia(), old = NEW_FEATURE_NOTICES.oauthInitialWSSettings
  useNewFeatureNoticeStore(pinia).dismiss(41, old)
  const a = card(pinia), b = card(pinia); await flushPromises()
  expect(a.find('[data-testid="new-feature-badge"]').exists()).toBe(true)

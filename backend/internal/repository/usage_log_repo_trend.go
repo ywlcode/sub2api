@@ -479,11 +479,13 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 	cacheCreationTokensSQL, cacheReadTokensSQL := "cache_creation_tokens", "cache_read_tokens"
 	totalTokensSQL := "input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens"
 	if accountID > 0 {
-		inputTokensSQL = usageLogUpstreamInputTokensSQL("usage_logs")
+		inputTokensSQL = usageLogUpstreamOrdinaryInputTokensSQL("usage_logs")
 		outputTokensSQL = usageLogUpstreamOutputTokensSQL("usage_logs")
 		cacheCreationTokensSQL = usageLogUpstreamCacheCreationTokensSQL("usage_logs")
 		cacheReadTokensSQL = `CASE WHEN ` + usageLogUpstreamCacheReadKnownSQL("usage_logs") + ` THEN ` + usageLogUpstreamCacheReadTokensSQL("usage_logs") + ` END`
-		totalTokensSQL = inputTokensSQL + ` + ` + outputTokensSQL
+		// Keep the inclusive upstream total independent of the displayed input
+		// split, which reports ordinary input and cache buckets separately.
+		totalTokensSQL = usageLogUpstreamInputTokensSQL("usage_logs") + ` + ` + outputTokensSQL
 	}
 
 	query := fmt.Sprintf(`

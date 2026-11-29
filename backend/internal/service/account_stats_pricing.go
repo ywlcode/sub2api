@@ -90,18 +90,6 @@ func (e accountStatsEvidence) resolve(ctx context.Context, channelService *Chann
 	return nil
 }
 
-// tryModelFilePricing 使用模型定价文件（LiteLLM/fallback）中的价格计算费用。
-// 与用户计费共用同一条定价管线，避免这里维护第二份"单价 × token 数"实现后，
-// 每加一个定价特性都要手工镜像一次。解析器不配置渠道或分组，保持优先级 3 的
-// 语义：只取模型定价文件，不引入自定义售价。
-func tryModelFilePricing(billingService *BillingService, model string, tokens UsageTokens, serviceTier string, pricingAt time.Time, longContextPricingEnabled bool, reasoningEfforts ...string) *float64 {
-	reasoningEffort := ""
-	if len(reasoningEfforts) > 0 {
-		reasoningEffort = reasoningEfforts[0]
-	}
-	return (accountStatsEvidence{}).modelFile(billingService, model, tokens, serviceTier, pricingAt, longContextPricingEnabled, reasoningEffort)
-}
-
 func (e accountStatsEvidence) modelFile(billingService *BillingService, model string, tokens UsageTokens, serviceTier string, pricingAt time.Time, longContextPricingEnabled bool, reasoningEffort string) *float64 {
 	resolver := NewModelPricingResolver(nil, billingService)
 	resolved := resolver.Resolve(context.Background(), PricingInput{Model: model})
@@ -123,20 +111,6 @@ func (e accountStatsEvidence) modelFile(billingService *BillingService, model st
 		return nil
 	}
 	return &breakdown.TotalCost
-}
-
-// tryCustomRules 遍历自定义规则，按数组顺序先命中为准。
-func tryCustomRules(
-	channel *Channel, accountID, groupID int64,
-	platform, model string, tokens UsageTokens, requestCount int,
-	reasoningEfforts ...string,
-) *float64 {
-	reasoningEffort := ""
-	if len(reasoningEfforts) > 0 {
-		reasoningEffort = reasoningEfforts[0]
-	}
-	cost, _ := (accountStatsEvidence{}).customRules(channel, accountID, groupID, platform, model, tokens, requestCount, reasoningEffort)
-	return cost
 }
 
 func (e accountStatsEvidence) customRules(channel *Channel, accountID, groupID int64, platform, model string, tokens UsageTokens, requestCount int, reasoningEffort string) (*float64, bool) {

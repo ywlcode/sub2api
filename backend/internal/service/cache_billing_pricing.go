@@ -34,6 +34,38 @@ type cacheBillingQuote struct {
 
 var errCacheBillingTariff = errors.New("cache billing: unsupported token tariff")
 
+const cacheBillingLookupLimit = 5 * time.Second
+
+// Price resolution can touch database-backed credentials and model pricing.
+// Let bounded background work finish warming shared caches without making the
+// response wait past its decision budget.
+func awaitCacheBillingWork(ctx context.Context, limit time.Duration, work func(context.Context)) string {
+	if ctx.Err() != nil {
+		return cacheBillingTimeoutReason
+	}
+	done := make(chan bool, 1)
+	go func() {
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		defer cancel()
+		defer func() {
+			if recover() != nil {
+				done <- false
+			}
+		}()
+		work(workCtx)
+		done <- true
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			return "billing_internal_error"
+		}
+		return ""
+	case <-ctx.Done():
+		return cacheBillingTimeoutReason
+	}
+}
+
 func validCacheBillingAmount(v float64) bool {
 	return v >= 0 && !math.IsInf(v, 0)
 }
@@ -186,32 +218,50 @@ func (s *OpenAIGatewayService) freezeCacheBillingQuote(ctx context.Context, c *g
 	if account.IsShadow() && s.accountRepo == nil {
 		return "credential_pricing_unavailable"
 	}
-	credential, err := resolveCredentialAccount(ctx, s.accountRepo, account)
-	if err != nil {
-		return "credential_pricing_unavailable"
-	}
 	wire := *result
 	wire.HeaderTimeoutRetries = binding.HeaderTimeoutRetries
-	tier := ApplyOpenAIServiceTierBillingResolution(credential, &wire)
-	input := &OpenAIRecordUsageInput{Result: &wire, APIKey: key, User: &User{ID: userID}, Account: account,
+	var quote *cacheBillingQuote
+	var quoteReason string
+	if reason := awaitCacheBillingWork(ctx, cacheBillingLookupLimit, func(workCtx context.Context) {
+		quote, quoteReason = s.lookupCacheBillingQuote(workCtx, binding, key, userID, account, &wire, raw, effective)
+	}); reason != "" {
+		return reason
+	}
+	if quoteReason != "" {
+		return quoteReason
+	}
+	d.quote = quote
+	base := quote.upstream.cost.TotalCost
+	d.UpstreamBaseCost = &base
+	return ""
+}
+
+func (s *OpenAIGatewayService) lookupCacheBillingQuote(ctx context.Context, binding CacheBillingRequestPricing, key *APIKey, userID int64,
+	account *Account, wire *OpenAIForwardResult, raw, effective OpenAIUsage) (*cacheBillingQuote, string) {
+	credential, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	if err != nil {
+		return nil, "credential_pricing_unavailable"
+	}
+	tier := ApplyOpenAIServiceTierBillingResolution(credential, wire)
+	input := &OpenAIRecordUsageInput{Result: wire, APIKey: key, User: &User{ID: userID}, Account: account,
 		Subscription: binding.Subscription, PricingAt: binding.PricingAt, ChannelUsageFields: binding.ChannelUsageFields}
 	ctx = context.WithValue(ctx, cacheBillingPriceBookKey{}, make(cacheBillingPriceBook))
 	p := s.newOpenAIUsagePricer(ctx, input, credential)
 	up, err := p.quote(raw, true)
 	if err != nil {
-		return cacheBillingQuoteFailure(err)
+		return nil, cacheBillingQuoteFailure(err)
 	}
 	eff, err := p.quote(effective, true)
 	if err != nil {
-		return cacheBillingQuoteFailure(err)
+		return nil, cacheBillingQuoteFailure(err)
 	}
 	if !certifiedCacheTokenCost(up.cost) || !certifiedCacheTokenCost(eff.cost) ||
 		!validCacheBillingAmount(eff.rateMultiplier) || !validCacheBillingAmount(eff.accountRateMultiplier) ||
 		!validCacheBillingAmount(up.cost.TotalCost*eff.accountRateMultiplier) {
-		return "invalid_cache_quote"
+		return nil, "invalid_cache_quote"
 	}
 	if eff.cost.ActualCost > up.cost.ActualCost || eff.cost.TotalCost > up.cost.TotalCost {
-		return "cache_quote_increased"
+		return nil, "cache_quote_increased"
 	}
 	// Normalized creation is the aggregate exposed in the usage row even if
 	// a legacy upstream supplied only the 5m/1h counters.
@@ -237,10 +287,7 @@ func (s *OpenAIGatewayService) freezeCacheBillingQuote(ctx context.Context, c *g
 	if q.fields.ModelMappingChain == "" || q.fields.ModelMappingChain == mapping.BuildModelMappingChain(q.fields.OriginalModel, "") {
 		q.fields.ModelMappingChain = mapping.BuildModelMappingChain(q.fields.OriginalModel, wire.UpstreamModel)
 	}
-	d.quote = q
-	base := up.cost.TotalCost
-	d.UpstreamBaseCost = &base
-	return ""
+	return q, ""
 }
 
 func (q *cacheBillingQuote) matchesUsage(raw OpenAIUsage, d *CacheBillingDecision) bool {

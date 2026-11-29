@@ -112,7 +112,7 @@ func TestCacheBillingPrepareLostCommitAck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			defer db.Close()
+			t.Cleanup(func() { _ = db.Close() }) // sqlmock rejects Close unless an explicit ExpectClose is installed.
 			holds := &PrimaryRequests{DB: db, SettleCacheScope: func(context.Context, *sql.Tx, Event) error { t.Fatal("prepare must not debit"); return nil }}
 			mock.ExpectBegin()
 			mock.ExpectQuery("SELECT request,state,event").WithArgs(r.RequestID).WillReturnRows(sqlmock.NewRows([]string{"request", "state", "event"}).AddRow(request, "started", nil))

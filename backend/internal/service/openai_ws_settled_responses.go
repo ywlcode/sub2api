@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"sync"
 
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
@@ -11,44 +10,54 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// A physical socket never evicts a settlement and then accepts a new turn.
+// Settled response IDs only protect max_cache projection from a late duplicate
+// terminal. They are bounded because a physical socket may serve many turns.
 // Digests bound storage even for providers returning unusually long IDs.
 const openAIWSSettledResponseLimit = 1024
-
-var errOpenAIWSResponseHistoryFull = errors.New("upstream websocket cannot track further responses; reconnect")
-var errOpenAIWSMixedResponseHistory = errors.New("upstream websocket frame mixes settled and new responses")
 
 type openAIWSSettledResponses struct {
 	mu      sync.Mutex
 	ids     map[[sha256.Size]byte]struct{}
-	retired bool
+	order   [][sha256.Size]byte
+	next    int
+	enabled bool
 }
 
-func (h *openAIWSSettledResponses) reusable() bool {
+// setEnabled scopes filtering history to the current cache-billing mode. A
+// mode transition drops the old history so an upstream-billed turn can never
+// inherit filtering from an earlier projected turn.
+func (h *openAIWSSettledResponses) setEnabled(enabled bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.retired
+	if h.enabled == enabled {
+		return
+	}
+	h.enabled = enabled
+	h.ids = nil
+	h.order = nil
+	h.next = 0
 }
 
-func (h *openAIWSSettledResponses) stale(frame []byte) (bool, error) {
+func (h *openAIWSSettledResponses) stale(frame []byte) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.ids) == 0 {
-		return false, nil
+	if !h.enabled || len(h.ids) == 0 {
+		return false
 	}
 	if docs, repaired := splitOpenAIConcatenatedJSONDocuments(frame); repaired {
-		staleCount := 0
+		if len(docs) == 0 {
+			return false
+		}
 		for _, doc := range docs {
-			if h.knownDocument(doc) {
-				staleCount++
+			if !h.knownDocument(doc) {
+				// A mixed frame may contain the next turn's actual response.
+				// Deliver the complete provider frame unchanged.
+				return false
 			}
 		}
-		if staleCount > 0 && staleCount < len(docs) {
-			return false, errOpenAIWSMixedResponseHistory
-		}
-		return staleCount == len(docs), nil
+		return true
 	}
-	return h.knownDocument(frame), nil
+	return h.knownDocument(frame)
 }
 
 // gjson.Get nominates a candidate cheaply on the streaming path. A match
@@ -73,20 +82,29 @@ func (h *openAIWSSettledResponses) knownDocument(frame []byte) bool {
 }
 
 func (h *openAIWSSettledResponses) remember(id string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.retired {
+	if id == "" {
 		return
 	}
-	if id == "" {
-		h.retired = true
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.enabled {
+		return
+	}
+	key := sha256.Sum256([]byte(id))
+	if _, exists := h.ids[key]; exists {
 		return
 	}
 	if h.ids == nil {
 		h.ids = make(map[[sha256.Size]byte]struct{})
 	}
-	h.ids[sha256.Sum256([]byte(id))] = struct{}{}
-	h.retired = len(h.ids) >= openAIWSSettledResponseLimit
+	if len(h.order) < openAIWSSettledResponseLimit {
+		h.order = append(h.order, key)
+	} else {
+		delete(h.ids, h.order[h.next])
+		h.order[h.next] = key
+		h.next = (h.next + 1) % len(h.order)
+	}
+	h.ids[key] = struct{}{}
 }
 
 func (h *openAIWSSettledResponses) rememberTerminal(frame []byte) {
@@ -105,23 +123,12 @@ type openAIWSHistoryFrameConn struct {
 func (c *openAIWSHistoryFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
 	for {
 		kind, payload, err := c.FrameConn.ReadFrame(ctx)
-		if err != nil {
+		if err != nil || !c.settled.stale(payload) {
 			return kind, payload, err
 		}
-		stale, err := c.settled.stale(payload)
-		if err != nil {
-			return kind, nil, err
-		}
-		if stale {
-			continue
-		}
-		return kind, payload, nil
 	}
 }
 
 func (c *openAIWSHistoryFrameConn) WriteFrame(ctx context.Context, kind coderws.MessageType, payload []byte) error {
-	if !c.settled.reusable() && gjson.GetBytes(payload, "type").Str == "response.create" {
-		return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "please reconnect before starting another turn", errOpenAIWSResponseHistoryFull)
-	}
 	return c.FrameConn.WriteFrame(ctx, kind, payload)
 }

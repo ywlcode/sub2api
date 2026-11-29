@@ -19,7 +19,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const wsCacheUsage = `{"input_tokens":100,"output_tokens":6,"total_tokens":106,"input_tokens_details":{"cached_tokens":3}}`
+const wsCacheUsage = `{"input_tokens":5000,"output_tokens":6,"total_tokens":5006,"input_tokens_details":{"cached_tokens":3}}`
 
 func wsCacheTerminal(id, usage string) string {
 	return fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"object":"response","model":"gpt-5.1","status":"completed","output":[],"usage":%s}}`, id, usage)
@@ -50,7 +50,7 @@ func requireWSCacheDecision(t *testing.T, rec *cacheBillingWireTestDecision, res
 	require.True(t, rec.Result.OpenAIWSMode)
 	require.Equal(t, "response.completed", rec.Result.UpstreamTerminalEvent)
 	require.Same(t, rec.Result.CacheBilling, result.CacheBilling)
-	require.Equal(t, 100, result.Usage.InputTokens)
+	require.Equal(t, 5000, result.Usage.InputTokens)
 	require.Equal(t, 6, result.Usage.OutputTokens)
 	require.Equal(t, 3, result.Usage.CacheReadInputTokens)
 	require.Equal(t, rec.Raw, result.Usage)
@@ -127,9 +127,9 @@ func TestOpenAIWSCacheBillingIngressTurns(t *testing.T) {
 			account := passthroughLifecycleAccount()
 			account.Extra["openai_apikey_responses_websockets_v2_mode"] = mode
 			account.Credentials["base_url"] = up.URL + "/v1"
-			ctx1, rec1 := cacheBillingWireTestContext(t, 31)
+			ctx1, rec1 := cacheBillingWireTestContext(t, 2048)
 			ctx2, rec2 := cacheBillingWireTestContext(t, 52)
-			ctx3, rec3 := cacheBillingWireTestContext(t, 72)
+			ctx3, rec3 := cacheBillingWireTestContext(t, 3072)
 			ctx4, rec4 := cacheBillingWireTestContext(t, 82)
 			var observed []string
 			var observedRequests [][]byte
@@ -186,7 +186,7 @@ func TestOpenAIWSCacheBillingIngressTurns(t *testing.T) {
 			client := dialPassthroughLifecycleClientWithPayload(t, server, request(1))
 			defer client.CloseNow()
 			idless := strings.Replace(wsCacheTerminal("resp_4", wsCacheUsage), `"id":"resp_4",`, "", 1)
-			for turn, want := range []int{31, 3, 72, 3} {
+			for turn, want := range []int{2048, 3, 3072, 3} {
 				if turn > 0 {
 					require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(request(turn+1))))
 				}
@@ -231,12 +231,12 @@ func TestOpenAIWSCacheBillingIngressTurns(t *testing.T) {
 			for i, result := range results {
 				require.NotNil(t, result)
 				require.Equal(t, fmt.Sprintf("resp_%d", i+1), result.RequestID)
-				require.Equal(t, 100, result.Usage.InputTokens)
+				require.Equal(t, 5000, result.Usage.InputTokens)
 				require.Equal(t, 3, result.Usage.CacheReadInputTokens)
 			}
-			requireWSCacheDecision(t, rec1, results[0], 31)
+			requireWSCacheDecision(t, rec1, results[0], 2048)
 			requireWSCacheEarlyFallback(t, rec2, results[1])
-			requireWSCacheDecision(t, rec3, results[2], 72)
+			requireWSCacheDecision(t, rec3, results[2], 3072)
 			rec4.finish(results[3])
 			require.Equal(t, "conflicting_or_missing_response_identity", rec4.Reason)
 			require.Zero(t, rec4.Calls)
@@ -277,14 +277,14 @@ func TestOpenAIWSCacheBillingHTTPBridge(t *testing.T) {
 		{"early_usage", wsCacheUsage, false},
 		{"conflicting_event", wsCacheUsage, false},
 		{"undispatched_terminal", wsCacheUsage, false},
-		{"mismatched_total", strings.Replace(wsCacheUsage, `"total_tokens":106`, `"total_tokens":105`, 1), false},
+		{"mismatched_total", strings.Replace(wsCacheUsage, `"total_tokens":5006`, `"total_tokens":5005`, 1), false},
 		{"cache_alias_conflict", strings.Replace(wsCacheUsage, `"input_tokens":`, `"cache_read_input_tokens":17,"input_tokens":`, 1), false},
-		{"missing_total", strings.Replace(wsCacheUsage, `"total_tokens":106,`, "", 1), false},
+		{"missing_total", strings.Replace(wsCacheUsage, `"total_tokens":5006,`, "", 1), false},
 		{"missing_output", strings.Replace(wsCacheUsage, `"output_tokens":6,`, "", 1), false},
 		{"duplicate_cache_before_tool_mapping", strings.Replace(wsCacheUsage, `"cached_tokens":3`, `"cached_tokens":5,"cached_tokens":3`, 1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			turnCtx, rec := cacheBillingWireTestContext(t, 77)
+			turnCtx, rec := cacheBillingWireTestContext(t, 2048)
 			raw := strings.Replace(wsCacheTerminal("resp_bridge", tc.usage), `"output":[]`, `"output":[{"type":"function_call","name":"exec","id":"call_1","call_id":"id_1","arguments":"{\"input\":\"hi\"}"}]`, 1)
 			sse := "data: " + raw + "\n\n"
 			switch tc.name {
@@ -319,8 +319,8 @@ func TestOpenAIWSCacheBillingHTTPBridge(t *testing.T) {
 			require.Equal(t, "function", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
 			require.Equal(t, "custom_tool_call", gjson.GetBytes(client, "response.output.0.type").String())
 			if tc.valid {
-				requireWSCacheDecision(t, rec, result, 77)
-				require.EqualValues(t, 77, gjson.GetBytes(client, "response.usage.input_tokens_details.cached_tokens").Int())
+				requireWSCacheDecision(t, rec, result, 2048)
+				require.EqualValues(t, 2048, gjson.GetBytes(client, "response.usage.input_tokens_details.cached_tokens").Int())
 			} else if tc.name == "early_usage" {
 				requireWSCacheEarlyFallback(t, rec, result)
 				require.EqualValues(t, 3, gjson.GetBytes(client, "response.usage.input_tokens_details.cached_tokens").Int())
@@ -355,7 +355,7 @@ func TestOpenAIWSCacheBillingHTTPClient(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := tc.stream
-			ctx, rec := cacheBillingWireTestContext(t, 68)
+			ctx, rec := cacheBillingWireTestContext(t, 2048)
 			event := wsCacheTerminal("resp_http", wsCacheUsage)
 			frames := [][]byte{[]byte(event)}
 			if tc.early {
@@ -371,12 +371,12 @@ func TestOpenAIWSCacheBillingHTTPClient(t *testing.T) {
 			body := map[string]any{"model": "gpt-5.1", "input": "hi", "stream": stream}
 			result, err := svc.forwardOpenAIWSV2(ctx, c, account, body, "", "", "token", OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2}, false, stream, "gpt-5.1", "gpt-5.1", time.Now(), 1, "", nil)
 			require.NoError(t, err)
-			want := 68
+			want := 2048
 			if tc.early && stream {
 				want = 3
 				requireWSCacheEarlyFallback(t, rec, result)
 			} else {
-				requireWSCacheDecision(t, rec, result, 68)
+				requireWSCacheDecision(t, rec, result, 2048)
 			}
 			require.Empty(t, w.Result().Header.Get("Content-Length"))
 			text := w.Body.String()
@@ -406,6 +406,7 @@ func TestOpenAIWSSettledResponsesAcrossLeases(t *testing.T) {
 		first, second, third,
 	}}, nil)
 	defer physical.close()
+	physical.settledResponses.setEnabled(true)
 
 	for _, want := range [][]byte{first, second, third} {
 		require.True(t, physical.tryAcquire())
@@ -418,29 +419,28 @@ func TestOpenAIWSSettledResponsesAcrossLeases(t *testing.T) {
 	}
 }
 
-func TestOpenAIWSSettledResponseHistoryBound(t *testing.T) {
+func TestOpenAIWSSettledResponseHistoryBoundDoesNotRetireConnection(t *testing.T) {
 	ctx := t.Context()
 	upstream := &openAIWSCaptureConn{}
 	physical := newOpenAIWSConn("physical", 7, upstream, nil)
 	defer physical.close()
 	dedicated := &openAIWSHistoryFrameConn{FrameConn: upstream}
 	for _, history := range []*openAIWSSettledResponses{&physical.settledResponses, &dedicated.settled} {
+		history.setEnabled(true)
 		for i := range openAIWSSettledResponseLimit {
-			require.True(t, history.reusable())
 			history.remember(fmt.Sprintf("resp_%d", i))
 		}
-		require.False(t, history.reusable())
 		history.remember("resp_beyond_limit")
 		require.Len(t, history.ids, openAIWSSettledResponseLimit)
-		old, err := history.stale([]byte(wsCacheTerminal("resp_0", wsCacheUsage)))
-		require.NoError(t, err)
-		require.True(t, old)
+		require.False(t, history.stale([]byte(wsCacheTerminal("resp_0", wsCacheUsage))), "the oldest digest is evicted from the bounded FIFO")
+		require.True(t, history.stale([]byte(wsCacheTerminal("resp_beyond_limit", wsCacheUsage))))
 	}
 	request := []byte(`{"type":"response.create","model":"gpt-5.1"}`)
-	require.False(t, physical.tryAcquire())
-	require.ErrorIs(t, physical.writeJSON(request, ctx), errOpenAIWSResponseHistoryFull)
-	require.ErrorIs(t, dedicated.WriteFrame(ctx, coderws.MessageText, request), errOpenAIWSResponseHistoryFull)
-	require.Empty(t, upstream.writes)
+	require.True(t, physical.tryAcquire(), "a full bounded history does not retire a pooled socket")
+	physical.release()
+	require.NoError(t, physical.writeJSON(request, ctx))
+	require.NoError(t, dedicated.WriteFrame(ctx, coderws.MessageText, request))
+	require.Len(t, upstream.writes, 2)
 }
 
 func TestOpenAIWSSettledResponseUnknownIdentityPassesThrough(t *testing.T) {
@@ -455,12 +455,12 @@ func TestOpenAIWSSettledResponseUnknownIdentityPassesThrough(t *testing.T) {
 			original := []byte(tc.frame)
 			upstream := &openAIWSCaptureConn{events: [][]byte{original}}
 			c := &openAIWSHistoryFrameConn{FrameConn: upstream}
+			c.settled.setEnabled(true)
 			c.settled.remember("resp_1")
 			_, got, err := c.ReadFrame(t.Context())
 			require.NoError(t, err)
 			require.Equal(t, original, got)
 			c.settled.rememberTerminal(got)
-			require.False(t, c.settled.reusable())
 			require.Len(t, c.settled.ids, 1)
 
 			// The same frame on an unused connection cannot seed a false ID.
@@ -469,4 +469,25 @@ func TestOpenAIWSSettledResponseUnknownIdentityPassesThrough(t *testing.T) {
 			require.Empty(t, fresh.ids)
 		})
 	}
+}
+
+func TestOpenAIWSSettledResponseFilteringIsProjectionScoped(t *testing.T) {
+	frame := []byte(wsCacheTerminal("resp_prior", wsCacheUsage))
+	var history openAIWSSettledResponses
+	history.setEnabled(true)
+	history.rememberTerminal(frame)
+	require.True(t, history.stale(frame), "a late duplicate is hidden after a projected response")
+
+	history.setEnabled(false)
+	require.False(t, history.stale(frame), "upstream billing passes every frame through unchanged")
+	require.Empty(t, history.ids, "switching modes clears old response IDs")
+
+	history.setEnabled(true)
+	history.remember("resp_prior")
+	mixed := append(append([]byte(nil), frame...), []byte(wsCacheTerminal("resp_new", wsCacheUsage))...)
+	require.False(t, history.stale(mixed), "mixed stale and new documents must be delivered as one unchanged frame")
+
+	unknown := []byte(`{"type":"response.completed","response":{"usage":{}}}`)
+	history.rememberTerminal(unknown)
+	require.False(t, history.stale(unknown), "an ID-less terminal cannot hide later frames")
 }

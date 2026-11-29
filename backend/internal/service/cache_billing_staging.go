@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -20,6 +21,31 @@ type preparedCacheBilling struct {
 	stageUnconfirmed bool
 }
 type stagingCacheBillingKey struct{}
+
+var ErrUsageBillingCommitAbandoned = errors.New("usage billing stage abandoned before commit")
+
+const (
+	usageBillingCommitOpen int32 = iota
+	usageBillingCommitStarted
+	usageBillingCommitAbandoned
+)
+
+type usageBillingCommitGate struct{ state atomic.Int32 }
+type usageBillingCommitGateKey struct{}
+
+// BeginUsageBillingCommit must be called by a durable repository immediately
+// before COMMIT. If the handler timed out first, the transaction must roll back.
+func BeginUsageBillingCommit(ctx context.Context) error {
+	gate, _ := ctx.Value(usageBillingCommitGateKey{}).(*usageBillingCommitGate)
+	if gate == nil || gate.state.CompareAndSwap(usageBillingCommitOpen, usageBillingCommitStarted) {
+		return nil
+	}
+	return ErrUsageBillingCommitAbandoned
+}
+
+func (gate *usageBillingCommitGate) abandon() bool {
+	return gate.state.CompareAndSwap(usageBillingCommitOpen, usageBillingCommitAbandoned)
+}
 
 func stagingCacheBilling(ctx context.Context) *preparedCacheBilling {
 	p, _ := ctx.Value(stagingCacheBillingKey{}).(*preparedCacheBilling)
@@ -43,10 +69,44 @@ func (s *OpenAIGatewayService) stageCacheBillingDiscount(ctx context.Context, ac
 	if err := s.RecordUsage(buildCtx, &in); err != nil || p.cmd == nil || p.row == nil || p.params == nil {
 		return "durable_billing_unavailable"
 	}
-	stageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	if ctx.Err() != nil {
+		return cacheBillingTimeoutReason
+	}
+	cmd, row, snapshot := *p.cmd, *p.row, *d
+	row.CacheBilling = &snapshot
+	if err := cmd.BindCacheBilling(&row); err != nil {
+		return "billing_stage_failed"
+	}
+	cmd.Normalize()
+	p.cmd, p.row = &cmd, &row
+	gate := new(usageBillingCommitGate)
+	stageCtx, cancel := context.WithTimeout(context.WithValue(context.WithoutCancel(ctx), usageBillingCommitGateKey{}, gate), 2*time.Second)
 	defer cancel()
-	err := store.StageUsageBilling(stageCtx, p.cmd, p.row)
-	if err != nil && !errors.Is(err, ErrUsageBillingOutcomeUnknown) {
+	staged := make(chan error, 1)
+	go func() {
+		err := store.StageUsageBilling(stageCtx, &cmd, &row)
+		if err == nil && gate.state.Load() == usageBillingCommitAbandoned {
+			logger.L().Error("cache_billing.stage_commit_after_timeout", zap.String("request_id", cmd.RequestID), zap.Int64("api_key_id", cmd.APIKeyID))
+		}
+		staged <- err
+	}()
+	var err error
+	select {
+	case err = <-staged:
+	case <-ctx.Done():
+		if gate.abandon() {
+			cancel()
+			return cacheBillingTimeoutReason
+		}
+		select {
+		case err = <-staged:
+		default:
+			err = ErrUsageBillingOutcomeUnknown
+		}
+	}
+	committing := gate.state.Load() == usageBillingCommitStarted
+	if err != nil && !errors.Is(err, ErrUsageBillingOutcomeUnknown) &&
+		(!committing || errors.Is(err, ErrUsageBillingRequestConflict)) {
 		// No commit or a definite identity conflict. The discount has not
 		// been published and cannot be recovered as a new charge.
 		return "billing_stage_failed"

@@ -159,7 +159,7 @@ func cacheWireUsageNode(body []byte, protocol, event string) (gjson.Result, bool
 			}
 			usagePath = "response.usage"
 		} else if event != "" && event != "json" || object != "" && object != "response" ||
-			(root.Get("status").String() != "completed" && !(root.Get("id").Type == gjson.String && root.Get("output").IsArray())) {
+			(root.Get("status").String() != "completed" && (root.Get("id").Type != gjson.String || !root.Get("output").IsArray())) {
 			return gjson.Result{}, false
 		}
 		for _, obj := range []gjson.Result{root, response} {
@@ -467,7 +467,7 @@ func rewriteCacheBillingClientSSE(ctx context.Context, sse, protocol string, raw
 		}
 		start += len(line) + 1
 	}
-	if at < 0 || !(strings.HasSuffix(sse, "\n\n") || strings.HasSuffix(sse, "\r\n\r\n")) {
+	if at < 0 || (!strings.HasSuffix(sse, "\n\n") && !strings.HasSuffix(sse, "\r\n\r\n")) {
 		disableCacheBilling(ctx, "unsupported_sse_frame")
 		return sse
 	}

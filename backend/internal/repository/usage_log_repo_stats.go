@@ -109,7 +109,7 @@ func (r *usageLogRepository) GetAccountStatsAggregated(ctx context.Context, acco
 	query := `
 		SELECT
 			COUNT(*) as total_requests,
-			COALESCE(SUM(` + usageLogUpstreamInputTokensSQL("usage_logs") + `), 0) as total_input_tokens,
+			COALESCE(SUM(` + usageLogUpstreamOrdinaryInputTokensSQL("usage_logs") + `), 0) as total_input_tokens,
 			COALESCE(SUM(` + usageLogUpstreamOutputTokensSQL("usage_logs") + `), 0) as total_output_tokens,
 			COALESCE(SUM(` + usageLogUpstreamCacheCreationTokensSQL("usage_logs") + ` + COALESCE(` + usageLogUpstreamCacheReadTokensSQL("usage_logs") + `, 0)), 0) as total_cache_tokens,
 			COALESCE(SUM(` + usageLogUpstreamCacheCreationTokensSQL("usage_logs") + `), 0) as total_cache_creation_tokens,
@@ -139,7 +139,7 @@ func (r *usageLogRepository) GetAccountStatsAggregated(ctx context.Context, acco
 	); err != nil {
 		return nil, err
 	}
-	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
 	return &stats, nil
 }
 
@@ -709,7 +709,7 @@ func (r *usageLogRepository) getStatsWithConditions(ctx context.Context, filters
 	inputTokensSQL, outputTokensSQL := "input_tokens", "output_tokens"
 	cacheCreationTokensSQL, cacheReadTokensSQL := "cache_creation_tokens", "cache_read_tokens"
 	if filters.AccountID > 0 {
-		inputTokensSQL = usageLogUpstreamInputTokensSQL("usage_logs")
+		inputTokensSQL = usageLogUpstreamOrdinaryInputTokensSQL("usage_logs")
 		outputTokensSQL = usageLogUpstreamOutputTokensSQL("usage_logs")
 		cacheCreationTokensSQL = usageLogUpstreamCacheCreationTokensSQL("usage_logs")
 		cacheReadTokensSQL = `CASE WHEN ` + usageLogUpstreamCacheReadKnownSQL("usage_logs") + ` THEN ` + usageLogUpstreamCacheReadTokensSQL("usage_logs") + ` END`

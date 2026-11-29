@@ -35,3 +35,13 @@ func TestUsageLogUpstreamCounterSQLUsesInclusiveInputAndRetainsKnownZero(t *test
 	require.Contains(t, cacheReadKnown, "WHEN u.cache_billing IS NULL THEN u.cache_read_tokens IS NOT NULL")
 	require.Contains(t, cacheReadKnown, "ELSE COALESCE(u.cache_billing #>> '{upstream,cache_read_known}' = 'true', false) END")
 }
+
+func TestUsageLogUpstreamOrdinaryInputSQLSeparatesKnownCacheBuckets(t *testing.T) {
+	ordinary := strings.Join(strings.Fields(usageLogUpstreamOrdinaryInputTokensSQL("u")), " ")
+	require.Contains(t, ordinary, "WHEN u.cache_billing IS NULL THEN COALESCE(u.input_tokens, 0)")
+	require.Contains(t, ordinary, "u.cache_billing #>> '{upstream,cache_read_known}' = 'true'")
+	require.Contains(t, ordinary, "jsonb_typeof(u.cache_billing #> '{upstream,total_input_tokens}') = 'number'")
+	require.Contains(t, ordinary, "THEN GREATEST((u.cache_billing #>> '{upstream,total_input_tokens}')::bigint")
+	require.Contains(t, ordinary, "ELSE COALESCE(u.input_tokens, 0) END",
+		"unknown cache-read snapshots keep the stored ordinary-input count instead of deriving one from incomplete buckets")
+}

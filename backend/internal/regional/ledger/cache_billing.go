@@ -64,7 +64,7 @@ func (e Event) legacyUsage() bool {
 func (e Event) CacheCharges(p Price) (upstream, customer regional.Amount, err error) {
 	d := e.CacheBilling
 	if e.Usage.SchemaVersion != CacheBillingEventVersion || e.Usage.LeaseID != "" ||
-		d == nil || !d.CachePolicy.Valid() || !d.CacheReadKnown || p.CacheRead > p.Input ||
+		d == nil || !d.Valid() || !d.CacheReadKnown || p.CacheRead > p.Input ||
 		p.Model != e.Model || CachePricingVersion(p.Version()) != e.PricingVersion {
 		return 0, 0, ErrConflict
 	}

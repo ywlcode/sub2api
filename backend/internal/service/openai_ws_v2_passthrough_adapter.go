@@ -1498,6 +1498,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		return boundBillingCtx
 	}
+	// The first generation was submitted before the relay started, so it never
+	// passes through BeforeWriteUpstream. Arm history filtering for its billing
+	// mode now, before its terminal can be remembered.
+	historyUpstream.settled.setEnabled(cacheBillingProjectionEnabled(billingForTurn(1)))
 	var modelUnavailable atomic.Bool
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
@@ -1517,10 +1521,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if (kind != coderws.MessageText && kind != coderws.MessageBinary) || gjson.GetBytes(payload, "type").String() != "response.create" {
 					return nil
 				}
-				if !historyUpstream.settled.reusable() {
-					err := NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "please reconnect before starting another turn", errOpenAIWSResponseHistoryFull)
-					return openAIWSUnsentTurn(err, pendingAgentSource, usageMeta.requestModelForFrame(pendingAgentSource), max(2, int(completedTurns.Load())+1))
+				turnID := activeTurn.Load()
+				if turnID < 1 {
+					turnID = completedTurns.Load() + 1
 				}
+				historyUpstream.settled.setEnabled(cacheBillingProjectionEnabled(billingForTurn(turnID)))
 				model := gjson.GetBytes(payload, "model").String()
 				latest, err := s.admitOpenAITurn(ctx, c, account, model, payload)
 				if err == nil {
@@ -1574,11 +1579,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if owner == 0 || !activeTurn.CompareAndSwap(owner, 0) {
 					return clientTerminal
 				}
-				if turn.TerminalEventType == "error" {
-					// A bare error is provisional until the relay settles it.
-					historyUpstream.settled.remember(bareErrorID)
-				} else {
-					historyUpstream.settled.remember(terminalID)
+				if cacheBillingProjectionEnabled(billingForTurn(owner)) {
+					if turn.TerminalEventType == "error" {
+						// A bare error is provisional until the relay settles it.
+						historyUpstream.settled.remember(bareErrorID)
+					} else {
+						historyUpstream.settled.remember(terminalID)
+					}
 				}
 				turnNo := int(owner)
 				completedTurns.Add(1)

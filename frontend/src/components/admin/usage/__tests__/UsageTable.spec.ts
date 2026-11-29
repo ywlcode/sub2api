@@ -264,7 +264,8 @@ describe('admin UsageTable tooltip', () => {
   it.each([
     { name: 'discounted row uses the upstream cost', cache_billing: { ...cacheBilling, upstream_base_cost: 0.004 }, account_stats_cost: null, expected: '$0.006000' },
     { name: 'saved account cost wins', cache_billing: { ...cacheBilling, upstream_base_cost: 0.004 }, account_stats_cost: 0.002, expected: '$0.003000' },
-    { name: 'fallback row keeps total cost', cache_billing: { ...cacheBilling, applied: false, upstream_base_cost: null }, account_stats_cost: null, expected: '$0.001500' },
+    { name: 'unapplied decision uses its upstream cost', cache_billing: { ...cacheBilling, applied: false, upstream_base_cost: 0.004 }, account_stats_cost: null, expected: '$0.006000' },
+    { name: 'unapplied row with unknown upstream cost stays unknown', cache_billing: { ...cacheBilling, applied: false, upstream_base_cost: null }, account_stats_cost: null, expected: 'A common.unknown' },
     { name: 'discounted row without upstream cost is unknown', cache_billing: { ...cacheBilling, upstream_base_cost: null }, account_stats_cost: null, expected: 'A common.unknown' },
   ])('bills the account at upstream cost: $name', ({ cache_billing, account_stats_cost, expected }) => {
     const row = { ...baseImageRow, total_cost: 0.001, account_rate_multiplier: 1.5, account_stats_cost, cache_billing }

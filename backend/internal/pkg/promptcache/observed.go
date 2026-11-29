@@ -74,7 +74,9 @@ type observedMatch struct {
 	anchors                  []frozenAnchor // ascending position. Last is the preferred usable evidence.
 }
 
-func (a *Attempt) rememberObservedRaw(p point) {
+func (a *Attempt) rememberObservedRaw(p point) { a.observedMatch.rememberObservedRaw(p) }
+
+func (a *observedMatch) rememberObservedRaw(p point) {
 	if p.tokens > a.rawLocal {
 		a.rawLocal, a.rawTailPlain = p.tokens, p.tailPlain
 	} else if p.tokens == a.rawLocal && p.tailPlain {
@@ -83,6 +85,10 @@ func (a *Attempt) rememberObservedRaw(p point) {
 }
 
 func (a *Attempt) addObservedBoundary(p point, b boundarySources) {
+	a.observedMatch.addObservedBoundary(p, b)
+}
+
+func (a *observedMatch) addObservedBoundary(p point, b boundarySources) {
 	if b == (boundarySources{}) {
 		return
 	}
@@ -128,9 +134,9 @@ func (a *Attempt) FrozenBillingPrediction() func(int) ObservedEstimate {
 	if a == nil || a.SkipReason != "" {
 		return nil
 	}
-	view := Attempt{observedMatch: a.observedMatch, engine: a.engine,
-		EstimatedInputTokens: a.EstimatedInputTokens, MatchedPrefixTokens: a.MatchedPrefixTokens,
-		SharedPrefixTokens: a.SharedPrefixTokens, MatchedInputTokens: a.MatchedInputTokens, OpaqueBlocks: a.OpaqueBlocks}
+	view := Attempt{observedMatch: a.billingMatch, engine: a.engine,
+		EstimatedInputTokens: a.EstimatedInputTokens, MatchedPrefixTokens: a.billingMatchedPrefixTokens,
+		MatchedInputTokens: a.billingMatchedInputTokens, OpaqueBlocks: a.OpaqueBlocks}
 	return view.CompareObserved
 }
 

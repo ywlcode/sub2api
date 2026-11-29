@@ -214,7 +214,11 @@ func (a *regionalMeterAttempt) finish(ctx context.Context, result *OpenAIForward
 		a.finalEvent = &event
 	}
 	if a.unconfirmed != nil {
-		return a.ledger.(ledger.CacheBillingPreparer).CompleteRawAfterPrepareError(settle, *a.finalEvent, *a.unconfirmed)
+		preparer, ok := a.ledger.(ledger.CacheBillingPreparer)
+		if !ok {
+			return errors.New("regional ledger cannot complete cache billing after prepare error")
+		}
+		return preparer.CompleteRawAfterPrepareError(settle, *a.finalEvent, *a.unconfirmed)
 	}
 	return a.ledger.Complete(settle, *a.finalEvent)
 }

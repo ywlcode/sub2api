@@ -293,7 +293,6 @@ func (j *shadowLookupJob) run(engine *promptcache.Engine, scope promptcache.Scop
 	defer s.jobs.Done()
 	defer func() { <-s.liveJobs; close(j.done) }()
 	p, model := j.calculate(engine, scope, wire, load, sent)
-	load = nil // the independent replay/owned wire must not survive a long generation
 	j.result = p
 	if j.forBilling && j.billingSkip == "" {
 		j.billingSkip = p.SkipReason

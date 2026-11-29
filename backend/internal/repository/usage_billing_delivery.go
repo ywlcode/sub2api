@@ -78,6 +78,11 @@ func (r *usageBillingRepository) StageUsageBilling(ctx context.Context, cmd *ser
 	if !same {
 		return service.ErrUsageBillingRequestConflict
 	}
+	// If the handler has already returned raw usage, this transaction must not
+	// create a discounted recovery event after the response has been shown.
+	if err = service.BeginUsageBillingCommit(ctx); err != nil {
+		return err
+	}
 	if err = tx.Commit(); err == nil {
 		return nil
 	}

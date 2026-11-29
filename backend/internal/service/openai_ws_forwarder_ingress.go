@@ -1944,6 +1944,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketTurns(ctx context.Context,
 		turnCtx, startDrain, finishDrain := openAIWSDrainContext(ctx)
 		defer finishDrain()
 		ctx := turnCtx
+		billingCtx := hooks.cacheBillingContext(ctx, turn)
+		billingEnabled := cacheBillingProjectionEnabled(billingCtx)
+		lease.conn.settledResponses.setEnabled(billingEnabled)
 		wroteDownstream := false
 		if err := s.acquireOpenAIRPMForSend(ctx, latest); err != nil {
 			return nil, err
@@ -1992,8 +1995,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketTurns(ctx context.Context,
 		responseID := ""
 		usage := OpenAIUsage{}
 		usageObserved := false
-		billingCtx := hooks.cacheBillingContext(ctx, turn)
-		billingEnabled := cacheBillingProjectionEnabled(billingCtx)
 		earlyUsage := false
 		var cacheDecision *CacheBillingDecision
 		imageCounter := newOpenAIImageOutputCounter()
@@ -2255,7 +2256,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketTurns(ctx context.Context,
 			}
 			isTerminalEvent := isOpenAIWSTerminalEvent(eventType)
 			if isTerminalEvent {
-				lease.conn.settledResponses.rememberTerminal(rawFrame)
+				if billingEnabled {
+					lease.conn.settledResponses.rememberTerminal(rawFrame)
+				}
 				terminalEventCount++
 			}
 			if firstTokenMs == nil && openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx))(eventType, upstreamMessage) {
@@ -2866,12 +2869,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketTurns(ctx context.Context,
 				return err
 			}
 			forcePreferredConn = true
-		}
-		if sessionLease != nil && !sessionLease.conn.settledResponses.reusable() {
-			if forcePreferredConn {
-				return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "please reconnect with complete context", errOpenAIWSResponseHistoryFull)
-			}
-			resetSessionLease(true)
 		}
 		if sessionLease == nil {
 			acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, turnRetry > 0)

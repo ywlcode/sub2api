@@ -573,6 +573,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			capturePromptCacheShadowOwnedWire(ctx, raw, lease.conn.agentRecoveryHeaders)
 		}}
 	}
+	billingEnabled := cacheBillingProjectionEnabled(ctx)
+	lease.conn.settledResponses.setEnabled(billingEnabled)
 	if err := lease.WriteJSONWithContextTimeout(ctx, value, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
 		logOpenAIWSModeInfo(
@@ -596,7 +598,6 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	usage := &OpenAIUsage{}
 	var cacheDecision *CacheBillingDecision
 	earlyUsage := false
-	billingEnabled := cacheBillingProjectionEnabled(ctx)
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	responseID := ""
@@ -925,7 +926,9 @@ readLoop:
 		}
 		isTerminalEvent := isOpenAIWSTerminalEvent(eventType)
 		if isTerminalEvent {
-			lease.conn.settledResponses.rememberTerminal(rawFrame)
+			if billingEnabled {
+				lease.conn.settledResponses.rememberTerminal(rawFrame)
+			}
 			terminalEventCount++
 		}
 		startsSemanticOutput := false

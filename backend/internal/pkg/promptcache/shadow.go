@@ -19,6 +19,11 @@ import (
 // DefaultMaxRetainedPoints bounds the fingerprints held by all active attempts on one engine.
 const DefaultMaxRetainedPoints = 65536
 
+// Billing evidence is intentionally much shorter lived than diagnostic
+// fingerprints. Upstream prompt caches may expire after only a few idle
+// minutes, so a long local TTL must never create a billing discount.
+const billingEvidenceMaxAge = 5 * time.Minute
+
 type Options struct {
 	TraceFullHits                                               bool // Primary-only, bounded diagnostics; never consulted by Compare.
 	TTL                                                         time.Duration
@@ -144,6 +149,7 @@ func (e *Engine) RoutingFingerprint(session, conversation string) string {
 type Attempt struct {
 	traceAttempt
 	observedMatch
+	billingMatch                                                observedMatch
 	engine                                                      *Engine
 	points                                                      []point
 	accountNamespace, sharedNamespace, warmNamespace            [32]byte
@@ -152,6 +158,7 @@ type Attempt struct {
 	MatchedPrefixTokens                                         int
 	SharedPrefixTokens                                          int
 	MatchedInputTokens                                          int
+	billingMatchedPrefixTokens, billingMatchedInputTokens       int
 	OpaqueBlocks                                                int
 	OutputIndexed                                               bool
 	recordHash, outputHash                                      [32]byte
@@ -316,6 +323,10 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 			a.MatchedPrefixTokens = a.points[i].tokens
 			a.rememberObservedRaw(a.points[i])
 			a.rememberLocalMatch(a.points[i], item, "account")
+			if freshBillingEvidence(item.written, now) {
+				a.billingMatch.rememberObservedRaw(a.points[i])
+				a.billingMatchedPrefixTokens = a.points[i].tokens
+			}
 			a.CacheAge = now.Sub(item.written)
 			a.Decision = "hit"
 			break
@@ -383,6 +394,17 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 					source = sourceAccount
 				}
 				boundary.add(item.latest, source, e.options.MinPrefixTokens)
+				if candidate.cache == &e.prefixCache && freshBillingEvidence(item.written, now) {
+					if p.hash == a.recordHash {
+						a.billingMatch.fullRecord = true
+					}
+					if item.latest != nil && item.latest.value > 0 && freshBillingEvidence(item.latest.at, now) {
+						var billingBoundary boundarySources
+						billingBoundary.add(item.latest, sourceAccount, e.options.MinPrefixTokens)
+						a.billingMatch.addObservedBoundary(p, billingBoundary)
+						a.billingMatchedInputTokens = max(a.billingMatchedInputTokens, int(item.latest.value))
+					}
+				}
 				if item.inputTokens < e.options.MinPrefixTokens {
 					continue
 				}
@@ -418,6 +440,13 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 		}
 	}
 	return a
+}
+
+func freshBillingEvidence(at, now time.Time) bool {
+	if at.IsZero() || at.After(now) {
+		return false
+	}
+	return now.Sub(at) <= billingEvidenceMaxAge
 }
 
 // Commit only follows a successful, metered completion. The observer never

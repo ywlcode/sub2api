@@ -17,6 +17,37 @@ type cacheBillingStageJournal struct {
 	stages, deliveries int
 }
 
+type cacheBillingCommitGateStageRepo struct {
+	cacheBillingStageJournal
+	entered chan struct{}
+	release chan struct{}
+	result  chan error
+	started bool
+}
+
+func (r *cacheBillingCommitGateStageRepo) StageUsageBilling(ctx context.Context, cmd *UsageBillingCommand, u *UsageLog) error {
+	if r.started {
+		return r.cacheBillingStageJournal.StageUsageBilling(ctx, cmd, u)
+	}
+	r.started = true
+	if r.release == nil {
+		close(r.entered)
+		<-ctx.Done()
+		err := BeginUsageBillingCommit(ctx)
+		r.result <- err
+		return err
+	}
+	if err := BeginUsageBillingCommit(ctx); err != nil {
+		r.result <- err
+		return err
+	}
+	close(r.entered)
+	<-r.release
+	err := r.cacheBillingStageJournal.StageUsageBilling(ctx, cmd, u)
+	r.result <- err
+	return err
+}
+
 func (j *cacheBillingStageJournal) StageUsageBilling(ctx context.Context, cmd *UsageBillingCommand, u *UsageLog) error {
 	j.stages++
 	if j.stages == 1 && j.firstError != nil && !errors.Is(j.firstError, ErrUsageBillingOutcomeUnknown) {
@@ -108,5 +139,67 @@ func TestCacheBillingStageBeforeProjection(t *testing.T) {
 			require.ErrorIs(t, f.svc.RecordUsage(context.Background(), &other), ErrUsageBillingRequestConflict)
 			require.Equal(t, 1, j.deliveries)
 		})
+	}
+}
+
+func TestCacheBillingStageTimeoutCannotCommitAfterRawFallback(t *testing.T) {
+	f := newCachePricingFixture(t)
+	repo := &cacheBillingCommitGateStageRepo{entered: make(chan struct{}), result: make(chan error, 1)}
+	f.svc.usageBillingRepo = repo
+	f.bind.RecordMetadata = func(*OpenAIForwardResult) OpenAIRecordUsageInput { return *f.in }
+	require.Empty(t, f.freeze())
+	pricing := WithCacheBillingPricing(context.Background(), f.bind)
+	ctx, cancel := context.WithCancel(pricing)
+	started := time.Now()
+	finished := make(chan string, 1)
+	go func() { finished <- f.svc.stageCacheBillingDiscount(ctx, f.in.Account, f.in.Result, f.d) }()
+	select {
+	case <-repo.entered:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("stage worker did not start")
+	}
+	cancel()
+	reason := <-finished
+	require.Equal(t, cacheBillingTimeoutReason, reason)
+	require.Less(t, time.Since(started), 500*time.Millisecond)
+	require.Nil(t, f.d.prepared)
+	select {
+	case err := <-repo.result:
+		require.ErrorIs(t, err, ErrUsageBillingCommitAbandoned)
+	case <-time.After(time.Second):
+		t.Fatal("stage worker did not reach the commit gate")
+	}
+}
+
+func TestCacheBillingStageTimeoutAfterCommitStartKeepsSameDiscountEvent(t *testing.T) {
+	f := newCachePricingFixture(t)
+	repo := &cacheBillingCommitGateStageRepo{entered: make(chan struct{}), release: make(chan struct{}), result: make(chan error, 1)}
+	f.svc.usageBillingRepo = repo
+	f.bind.RecordMetadata = func(*OpenAIForwardResult) OpenAIRecordUsageInput { return *f.in }
+	require.Empty(t, f.freeze())
+	pricing := WithCacheBillingPricing(context.Background(), f.bind)
+	ctx, cancel := context.WithCancel(pricing)
+	started := time.Now()
+	finished := make(chan string, 1)
+	go func() { finished <- f.svc.stageCacheBillingDiscount(ctx, f.in.Account, f.in.Result, f.d) }()
+	select {
+	case <-repo.entered:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("stage worker did not reach commit")
+	}
+	cancel()
+	reason := <-finished
+	require.Empty(t, reason)
+	require.Less(t, time.Since(started), 500*time.Millisecond)
+	require.NotNil(t, f.d.prepared)
+	require.True(t, f.d.prepared.stageUnconfirmed)
+	close(repo.release)
+	select {
+	case err := <-repo.result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("stage worker did not finish the already-started commit")
 	}
 }

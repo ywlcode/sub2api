@@ -371,7 +371,9 @@ func TestShadowInputAndOutputShareRetainedPoints(t *testing.T) {
 		t.Fatal("over-budget output partially installed or charged")
 	}
 	a.Release()
-	if !b.ObserveOutput(two) || !b.ObserveOutput(two) || e.retainedPoints != 5 {
+	firstRetry := b.ObserveOutput(two)
+	duplicateRetry := b.ObserveOutput(two)
+	if !firstRetry || !duplicateRetry || e.retainedPoints != 5 {
 		t.Fatal("output retry failed to reuse released points or duplicate output was charged")
 	}
 	skipped := e.Begin(scope, opaqueBody, byteEncoder, now)

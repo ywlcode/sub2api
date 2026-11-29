@@ -43,6 +43,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	if !s.isOpenAIWSGeneratePrewarmEnabled() {
 		return nil
 	}
+	lease.conn.settledResponses.setEnabled(cacheBillingProjectionEnabled(ctx))
 	if decision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
 		logOpenAIWSModeInfo(
 			"prewarm_skip account_id=%d conn_id=%s reason=transport_not_v2 transport=%s",
@@ -179,7 +180,9 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		}
 
 		if isOpenAIWSTerminalEvent(eventType) {
-			lease.conn.settledResponses.rememberTerminal(message)
+			if cacheBillingProjectionEnabled(ctx) {
+				lease.conn.settledResponses.rememberTerminal(message)
+			}
 			prewarmTerminalCount++
 			break
 		}

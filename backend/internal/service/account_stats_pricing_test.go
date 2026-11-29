@@ -11,6 +11,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Test-only wrappers keep pricing scenarios concise without exporting helpers
+// that have no production callers.
+func tryModelFilePricing(billingService *BillingService, model string, tokens UsageTokens, serviceTier string, pricingAt time.Time, longContextPricingEnabled bool, reasoningEfforts ...string) *float64 {
+	reasoningEffort := ""
+	if len(reasoningEfforts) > 0 {
+		reasoningEffort = reasoningEfforts[0]
+	}
+	return (accountStatsEvidence{}).modelFile(billingService, model, tokens, serviceTier, pricingAt, longContextPricingEnabled, reasoningEffort)
+}
+
+func tryCustomRules(channel *Channel, accountID, groupID int64, platform, model string, tokens UsageTokens, requestCount int, reasoningEfforts ...string) *float64 {
+	reasoningEffort := ""
+	if len(reasoningEfforts) > 0 {
+		reasoningEffort = reasoningEfforts[0]
+	}
+	cost, _ := (accountStatsEvidence{}).customRules(channel, accountID, groupID, platform, model, tokens, requestCount, reasoningEffort)
+	return cost
+}
+
 // ---------------------------------------------------------------------------
 // matchAccountStatsRule
 // ---------------------------------------------------------------------------

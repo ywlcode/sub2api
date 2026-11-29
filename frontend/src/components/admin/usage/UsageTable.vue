@@ -640,12 +640,13 @@ type AccountBilledRow = { total_cost?: number | null; account_stats_cost?: numbe
 
 /**
  * Compute the account-billed cost for display with the backend's account cost basis:
- * account_stats_cost, else the upstream cost of a discounted row, else total_cost; times rate_multiplier.
- * A discounted row's total_cost is the customer's charge, so it is never used as the account cost.
+ * account_stats_cost, else the snapshot's upstream_base_cost, else historical total_cost; times rate_multiplier.
+ * A cache-billing row's total_cost may be the customer's charge or an unpriced zero, so keep an absent upstream
+ * cost unknown even when the snapshot records a fallback rather than an applied discount.
  */
 function accountBilled(row: AccountBilledRow): number | null {
   let base = row.account_stats_cost
-  if (base == null) base = row.cache_billing?.applied ? row.cache_billing.upstream_base_cost : (row.total_cost ?? 0)
+  if (base == null) base = row.cache_billing ? row.cache_billing.upstream_base_cost : (row.total_cost ?? 0)
   if (base == null) return null
   const result = base * (row.account_rate_multiplier ?? 1)
   return Number.isNaN(result) ? 0 : result

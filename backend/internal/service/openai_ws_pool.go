@@ -451,10 +451,6 @@ func (c *openAIWSConn) leaseTokenUsable() bool {
 		return false
 	default:
 	}
-	if !c.settledResponses.reusable() {
-		c.unusable.Store(true)
-		return false
-	}
 	if c.readerLoopPending() {
 		// 只记事件类型，不记报文原文，避免模型输出进日志。
 		eventType := ""
@@ -636,9 +632,6 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	if writeCtx == nil {
 		writeCtx = context.Background()
 	}
-	if !c.settledResponses.reusable() {
-		return errOpenAIWSResponseHistoryFull
-	}
 	if err := writeOpenAIWSRequest(writeCtx, c.ws, value); err != nil {
 		return err
 	}
@@ -691,11 +684,7 @@ func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		stale, err := c.settledResponses.stale(payload)
-		if err != nil {
-			return nil, err
-		}
-		if !stale {
+		if !c.settledResponses.stale(payload) {
 			c.touch()
 			return payload, nil
 		}

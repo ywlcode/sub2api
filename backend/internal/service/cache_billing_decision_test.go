@@ -8,6 +8,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/promptcache"
 	"github.com/Wei-Shaw/sub2api/internal/site"
@@ -33,7 +34,7 @@ func TestCacheBillingRealLookupAndRawReceipt(t *testing.T) {
 	s.cfg.Gateway.PromptCacheShadow.Enabled = false
 	body := shadowTestBody()
 	raw := OpenAIUsage{InputTokens: 10000, OutputTokens: 7, CacheReadKnown: true, CacheCreationInputTokens: 200, CacheCreation5mTokens: 200}
-	samples := []int{0, 9800}
+	samples := []int{0, 9728}
 	for i, want := range samples {
 		ctx, a := s.beginPromptCacheShadow(context.Background(), c, acct)
 		require.NotNil(t, a)
@@ -58,6 +59,26 @@ func TestCacheBillingRealLookupAndRawReceipt(t *testing.T) {
 	require.Empty(t, *events)
 }
 
+func TestOpenAICacheReadPredictionUsesProviderBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		tokens, input, maxRead int
+		want                   int
+	}{
+		{name: "below minimum", tokens: 1023, input: 10000, maxRead: 10000, want: 0},
+		{name: "minimum", tokens: 1024, input: 5000, maxRead: 5000, want: 1024},
+		{name: "round down", tokens: 1151, input: 5000, maxRead: 5000, want: 1024},
+		{name: "next boundary", tokens: 1152, input: 5000, maxRead: 5000, want: 1152},
+		{name: "exclude final input token", tokens: 5000, input: 1024, maxRead: 1024, want: 0},
+		{name: "one token above minimum", tokens: 5000, input: 1025, maxRead: 1025, want: 1024},
+		{name: "creation tokens reduce read ceiling", tokens: 5000, input: 5000, maxRead: 4000, want: 3968},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, openAICacheReadPrediction(tc.tokens, tc.input, tc.maxRead))
+		})
+	}
+}
+
 func TestCacheBillingPendingIsFinalWithoutWaiting(t *testing.T) {
 	s, acct, c, _ := configureTestMaxChannel(t)
 	ctx, a := s.beginPromptCacheShadow(context.Background(), c, acct)
@@ -77,6 +98,40 @@ func TestCacheBillingPendingIsFinalWithoutWaiting(t *testing.T) {
 	disableCacheBilling(ctx, "too_late")
 	require.Same(t, d, decideCacheBilling(ctx, r.Usage, r))
 	a.finishForTest(t, r, nil)
+}
+
+func TestCacheBillingDecisionBudgetDoesNotHoldAttemptMutex(t *testing.T) {
+	ctx, rec := cacheBillingWireTestContext(t, 2048)
+	result := shadowTestResult()
+	result.Usage.InputTokens = 5000
+	result.Usage.CacheReadInputTokens = 3
+	entered := make(chan struct{})
+	rec.attempt.billing.price = func(ctx context.Context, _ *OpenAIForwardResult, _ *CacheBillingDecision) string {
+		close(entered)
+		<-ctx.Done()
+		return cacheBillingTimeoutReason
+	}
+	decided := make(chan *CacheBillingDecision, 1)
+	started := time.Now()
+	go func() { decided <- decideCacheBilling(ctx, result.Usage, result) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("billing work did not start")
+	}
+	// Cleanup can still mark a concurrent attempt while pricing is blocked.
+	disableCacheBilling(ctx, "late_cleanup")
+	select {
+	case d := <-decided:
+		require.Less(t, time.Since(started), time.Second)
+		require.Same(t, d, result.CacheBilling)
+		require.Equal(t, cacheBillingTimeoutReason, d.FallbackReason)
+		require.False(t, d.Applied)
+		require.Equal(t, d.Upstream, d.Effective)
+		require.Same(t, d, decideCacheBilling(ctx, result.Usage, result))
+	case <-time.After(time.Second):
+		t.Fatal("terminal decision exceeded its bounded wait")
+	}
 }
 
 func TestCacheBillingHistoryRequiresCompleteTextUsage(t *testing.T) {

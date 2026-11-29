@@ -112,7 +112,10 @@ func TestPromptCachePolicyForAccount(t *testing.T) {
 func TestPromptCachePolicyFrozenAcrossHTTPFailover(t *testing.T) {
 	svc, account, c, events := shadowTestService(t)
 	c.Set("api_key", &APIKey{ID: 7, UserID: 42})
-	repo := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	repo, ok := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	if !ok {
+		t.Fatal("channel repository has unexpected type")
+	}
 	setAccounts := func(rows ...UpstreamChannelPromptCacheShadowAccount) {
 		repo.set(rows, nil)
 		svc.channelService.InvalidatePromptCacheShadowPolicy()
@@ -149,7 +152,10 @@ func TestPromptCachePolicyFrozenPerWebSocketTurn(t *testing.T) {
 	svc, account, c, events := shadowTestService(t)
 	c.Set("api_key", &APIKey{ID: 7, UserID: 42})
 	svc.cfg.Gateway.PromptCacheShadow.Enabled = false
-	repo := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	repo, ok := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	if !ok {
+		t.Fatal("channel repository has unexpected type")
+	}
 	setPolicy := func(channelID, revision int64, mode string) {
 		t.Helper()
 		repo.set([]UpstreamChannelPromptCacheShadowAccount{{AccountID: account.ID, ChannelID: channelID, Revision: revision, Mode: mode}}, nil)

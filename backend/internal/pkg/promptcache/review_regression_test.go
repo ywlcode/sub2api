@@ -1,11 +1,77 @@
 package promptcache
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func bodyWithCacheKey(t *testing.T, text, cacheKey string) []byte {
+	t.Helper()
+	var body map[string]any
+	if err := json.Unmarshal(testBody(text), &body); err != nil {
+		t.Fatal(err)
+	}
+	body["prompt_cache_key"] = cacheKey
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func TestShadowBillingPredictionRequiresFreshAccountAndCacheKeyEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*Scope) time.Duration
+		wantTokens int
+	}{
+		{name: "same account route and key", wantTokens: 2048},
+		{name: "different account", mutate: func(s *Scope) time.Duration { s.AccountID++; return 0 }},
+		{name: "different route", mutate: func(s *Scope) time.Duration { s.RoutingFingerprint = "other-route"; return 0 }},
+		{name: "different cache key", mutate: func(s *Scope) time.Duration { return 0 }, wantTokens: 0},
+		{name: "stale despite diagnostic TTL", mutate: func(*Scope) time.Duration { return 6 * time.Minute }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := New(Options{TTL: time.Hour, MinPrefixTokens: 16, PrefixTokensStep: 8, MaxEntries: 2000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			body := bodyWithCacheKey(t, strings.Repeat("shared prompt ", 50), "cache-A")
+			scope := testScope()
+			seed := e.Begin(scope, body, byteEncoder, now)
+			if !seed.CommitUsage(2048, 0, now) {
+				t.Fatal("seed commit failed")
+			}
+
+			queryScope := scope
+			age := time.Duration(0)
+			queryBody := body
+			if tc.mutate != nil {
+				age = tc.mutate(&queryScope)
+				if tc.name == "different cache key" {
+					queryBody = bodyWithCacheKey(t, strings.Repeat("shared prompt ", 50), "cache-B")
+				}
+			}
+			attempt := e.Begin(queryScope, queryBody, byteEncoder, now.Add(age))
+			defer attempt.Release()
+			if diagnostic := attempt.CompareObserved(2048); !diagnostic.FullRecordMatched {
+				t.Fatalf("fixture must retain a diagnostic full match: %+v", diagnostic)
+			}
+			predict := attempt.FrozenBillingPrediction()
+			if predict == nil {
+				t.Fatal("billing prediction missing")
+			}
+			got := predict(2048)
+			if !got.Known || got.Tokens != tc.wantTokens {
+				t.Fatalf("billing prediction=%+v want known %d tokens", got, tc.wantTokens)
+			}
+		})
+	}
+}
 
 func TestShadowReviewShortRequestsDoNotOccupyProtectedAnchors(t *testing.T) {
 	for _, tc := range []struct{ input, output, want int }{{8, 7, 0}, {16, 0, 2}, {8, 8, 1}} {

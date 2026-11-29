@@ -153,7 +153,24 @@ type cacheBillingAttempt struct {
 	revision int64
 	disabled string
 	decision *CacheBillingDecision
+	deciding chan struct{}
 	price    func(context.Context, *OpenAIForwardResult, *CacheBillingDecision) string
+}
+
+const (
+	cacheBillingDecisionBudget = 500 * time.Millisecond
+	cacheBillingTimeoutReason  = "billing_stage_timeout"
+)
+
+// awaitLocked waits without holding the attempt mutex, so a slow price lookup
+// or durable write cannot block response cleanup and fallback bookkeeping.
+func (b *cacheBillingAttempt) awaitLocked() {
+	for b.deciding != nil {
+		done := b.deciding
+		b.mu.Unlock()
+		<-done
+		b.mu.Lock()
+	}
 }
 
 func cacheBillingAttemptFromContext(ctx context.Context) *promptCacheShadowAttempt {
@@ -172,7 +189,7 @@ func disableCacheBilling(ctx context.Context, reason string) {
 		b := a.billing
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if b.decision == nil && b.disabled == "" {
+		if b.decision == nil && b.deciding == nil && b.disabled == "" {
 			b.disabled = reason
 		}
 	}
@@ -190,6 +207,7 @@ func (a *promptCacheShadowAttempt) attachBilling(r *OpenAIForwardResult) {
 	b := a.billing
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.awaitLocked()
 	if b.decision == nil {
 		reason := b.disabled
 		if reason == "" {
@@ -228,6 +246,21 @@ func validCacheBillingBuckets(u OpenAIUsage) bool {
 	return split == 0 || split == w
 }
 
+// OpenAI prompt-cache reads start at 1024 tokens, grow in 128-token
+// increments, and never include the final input token. Keep simulated billing
+// hits inside those provider-visible boundaries even when the local tokenizer
+// predicts an exact full-prefix match.
+func openAICacheReadPrediction(tokens, inputTokens, maxReadTokens int) int {
+	if tokens <= 0 || inputTokens <= 0 || maxReadTokens < 1024 {
+		return 0
+	}
+	limit := min(tokens, min(maxReadTokens, inputTokens-1))
+	if limit < 1024 {
+		return 0
+	}
+	return 1024 + (limit-1024)/128*128
+}
+
 func cacheBillingTextResult(r *OpenAIForwardResult, u OpenAIUsage) bool {
 	return r != nil && !r.UsageUnavailable && !r.ClientDisconnect && !r.ObservedUsageOnError && r.SucceededForScheduling() && !r.UpstreamResponseModelConflict &&
 		!r.ImageEndpoint && r.ImageCount == 0 && r.VideoCount == 0 && r.AudioUsage == nil && r.WebSearchCalls == 0 && r.SearchCount == 0 && r.MiniMaxH3BaseCost == nil &&
@@ -241,12 +274,17 @@ func decideCacheBilling(ctx context.Context, raw OpenAIUsage, result *OpenAIForw
 	if a == nil || result == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b := a.billing
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.awaitLocked()
 	if b.decision != nil {
-		result.CacheBilling = b.decision
-		return b.decision
+		d := b.decision
+		b.mu.Unlock()
+		result.CacheBilling = d
+		return d
 	}
 	d := a.rawBillingDecision(raw, b.disabled)
 	if d.FallbackReason == "" {
@@ -259,25 +297,49 @@ func decideCacheBilling(ctx context.Context, raw OpenAIUsage, result *OpenAIForw
 			d.FallbackReason = "upstream_cache_unknown"
 		default:
 			p, reason := a.predictBilling(raw.InputTokens)
-			d.SimulatedCacheReadTokens, d.FallbackReason = p, reason
 			if p != nil && reason == "" {
-				e := min(*p, raw.InputTokens-raw.billingUsageTokens().CacheCreationTokens)
+				predicted := openAICacheReadPrediction(*p, raw.InputTokens, raw.InputTokens-raw.billingUsageTokens().CacheCreationTokens)
+				d.SimulatedCacheReadTokens = &predicted
+				e := predicted
 				if e > d.Upstream.CacheReadInputTokens {
 					d.Effective.CacheReadInputTokens = e
 					d.Applied = true
 				}
+			} else {
+				d.SimulatedCacheReadTokens = p
+				d.FallbackReason = reason
 			}
 		}
 	}
-	if handled, reason := regionalCacheBillingGate(ctx, b.service, raw, result, d); handled {
+	done := make(chan struct{})
+	b.deciding = done
+	b.mu.Unlock()
+	final := (*CacheBillingDecision)(nil)
+	defer func() {
+		b.mu.Lock()
+		if final != nil {
+			b.decision = final
+		}
+		b.deciding = nil
+		b.mu.Unlock()
+		close(done)
+	}()
+	budget, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheBillingDecisionBudget)
+	defer cancel()
+	if handled, reason := regionalCacheBillingGate(budget, b.service, raw, result, d); handled {
 		if reason != "" {
 			d.FallbackReason, d.Applied, d.Effective = reason, false, d.Upstream
 		}
 	} else if d.Applied {
-		if reason := b.price(ctx, result, d); reason != "" {
+		if b.price == nil {
+			d.FallbackReason, d.Applied, d.Effective = "billing_pricing_unavailable", false, d.Upstream
+		} else if reason := b.price(budget, result, d); reason != "" {
 			d.FallbackReason, d.Applied, d.Effective = reason, false, d.Upstream
 		}
 	}
-	b.decision, result.CacheBilling = d, d
+	if errors.Is(budget.Err(), context.DeadlineExceeded) && !d.Applied {
+		d.FallbackReason, d.Effective = cacheBillingTimeoutReason, d.Upstream
+	}
+	final, result.CacheBilling = d, d
 	return d
 }

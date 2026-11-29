@@ -45,8 +45,8 @@ func (l *cacheMeterTestLedger) CompleteRawAfterPrepareError(ctx context.Context,
 }
 
 func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
-	const receipt = `{"object":"response","id":"resp_regional","model":"mock-text","status":"completed","output":[],"usage":{"input_tokens":20,"output_tokens":3,"total_tokens":23,"input_tokens_details":{"cached_tokens":2}}}`
-	const chatUsage = `{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,"prompt_tokens_details":{"cached_tokens":2},"prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":18}`
+	const receipt = `{"object":"response","id":"resp_regional","model":"mock-text","status":"completed","output":[],"usage":{"input_tokens":1200,"output_tokens":3,"total_tokens":1203,"input_tokens_details":{"cached_tokens":2}}}`
+	const chatUsage = `{"prompt_tokens":1200,"completion_tokens":3,"total_tokens":1203,"prompt_tokens_details":{"cached_tokens":2},"prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":1198}`
 	chatBody := strings.ReplaceAll(strings.Replace(cacheChatJSON, cacheChatUsage, chatUsage, 1), `"provider"`, `"mock-text"`)
 	chatStream := strings.ReplaceAll(strings.Replace(cacheChatFirst+cacheChatStop+cacheChatLast+cacheChatDone, cacheChatUsage, chatUsage, 1), `"provider"`, `"mock-text"`)
 	for _, tc := range []struct {
@@ -58,13 +58,13 @@ func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
 		read       int
 		chat       bool
 	}{
-		{"primary v2", 2, false, nil, receipt, 12, false},
+		{"primary v2", 2, false, nil, receipt, 1024, false},
 		{"unconfirmed prepare", 2, false, errors.New("lost ACK"), receipt, 2, false},
 		{"old verifier", 1, false, nil, receipt, 2, false},
 		{"remote lease", 2, true, nil, receipt, 2, false},
-		{"raw alias conflict", 2, false, nil, strings.Replace(receipt, `"total_tokens":23`, `"total_tokens":23,"cache_read_tokens":9`, 1), 2, false},
-		{"chat JSON", 2, false, nil, chatBody, 12, true},
-		{"chat stream", 2, false, nil, chatStream, 12, true},
+		{"raw alias conflict", 2, false, nil, strings.Replace(receipt, `"total_tokens":1203`, `"total_tokens":1203,"cache_read_tokens":9`, 1), 2, false},
+		{"chat JSON", 2, false, nil, chatBody, 1024, true},
+		{"chat stream", 2, false, nil, chatStream, 1024, true},
 		{"chat stream with remote lease", 2, true, nil, chatStream, 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,6 +75,7 @@ func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
 			admit := s.regionalMetering.Admit
 			s.regionalMetering.Admit = func(ctx context.Context, k *APIKey, a *Account, b []byte) (ledger.Reservation, ledger.Price, error) {
 				r, p, err := admit(ctx, k, a, b)
+				p.MaxInput = 2048
 				if tc.lease {
 					r.LeaseID = "remote"
 				}
@@ -83,7 +84,7 @@ func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
 			account := newOpenAIRejectedFieldTestAccount()
 			s.channelService = &ChannelService{}
 			s.channelService.promptCacheShadowPolicy.snapshot.Store(&upstreamPromptCacheShadowSnapshot{loadedAt: time.Now(), accounts: map[int64]UpstreamChannelPromptCacheShadowAccount{account.ID: {AccountID: account.ID, ChannelID: 11, Revision: 1, Mode: PromptCacheBillingModeMaxCache}}})
-			ctx, trace := cacheBillingWireTestContext(t, 12)
+			ctx, trace := cacheBillingWireTestContext(t, 1024)
 			trace.attempt.scope.AccountID = account.ID
 			trace.attempt.billing.service = s
 			stream := tc.chat && strings.HasPrefix(tc.wire, "data:")
@@ -128,24 +129,24 @@ func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
 			require.True(t, visible.Exists())
 			require.EqualValues(t, tc.read, visible.Int())
 			require.Equal(t, 2, result.Usage.CacheReadInputTokens, "provider receipt stays raw")
-			require.EqualValues(t, 1_020_000, l.hold.Maximum)
+			require.EqualValues(t, 2_068_000, l.hold.Maximum)
 			require.Zero(t, l.completed, "preparation cannot debit money")
 			require.NoError(t, finish(result, nil))
 			require.True(t, result.RegionalMetered)
 			require.Zero(t, trace.Calls, "ordinary settlement must be bypassed")
-			require.EqualValues(t, 18, l.event.InputTokens)
+			require.EqualValues(t, 1198, l.event.InputTokens, "ledger keeps raw ordinary input")
 			require.EqualValues(t, 2, l.event.CacheReadTokens)
-			if tc.read == 12 {
+			if tc.read == 1024 {
 				require.Equal(t, *l.quote, l.event)
-				require.EqualValues(t, 14_000, l.event.Usage.Charge)
-				require.EqualValues(t, 24_000, l.event.CacheBilling.UpstreamCharge)
-				require.Equal(t, 12, result.CacheBilling.Effective.CacheReadInputTokens)
+				require.EqualValues(t, 182_000, l.event.Usage.Charge)
+				require.EqualValues(t, 1_204_000, l.event.CacheBilling.UpstreamCharge)
+				require.Equal(t, 1024, result.CacheBilling.Effective.CacheReadInputTokens)
 				require.NoError(t, finish(nil, context.Canceled))
 				require.Equal(t, *l.quote, l.event, "disconnected retry retains exact timestamp and price")
 			} else {
 				require.Nil(t, l.event.CacheBilling)
 				require.Equal(t, 1, l.event.Usage.SchemaVersion)
-				require.EqualValues(t, 24_000, l.event.Usage.Charge)
+				require.EqualValues(t, 1_204_000, l.event.Usage.Charge)
 				require.False(t, result.CacheBilling.Applied)
 				if tc.prepareErr != nil {
 					require.Equal(t, l.quote, l.rawAfterError)
