@@ -552,7 +552,6 @@ export default {
       outputCost: '输出费用',
       cacheBilling: {
         title: '缓存计费',
-        missing: '此记录未保存缓存计费决策。',
         upstream: '上游原始用量',
         charged: '用户计费用量',
         totalInput: '总输入',

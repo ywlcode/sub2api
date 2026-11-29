@@ -242,7 +242,7 @@
               </span>
             </span>
             <span v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 block text-[11px] text-orange-500 dark:text-orange-400">
-              A ${{ accountBilled(row).toFixed(6) }}
+              A {{ formatAccountBilled(row, 6) }}
             </span>
           </button>
         </template>
@@ -553,8 +553,9 @@
             <span class="text-gray-400">{{ t('usage.userBilled') }}</span>
             <span class="font-semibold text-green-400">${{ tooltipData?.actual_cost?.toFixed(8) || '0.00000000' }}</span>
           </div>
+          <!-- Only max_cache channels record a decision; other rows have nothing to compare. -->
           <UsageCacheBillingDetail
-            v-if="showCacheBilling && !observerMode && tooltipData"
+            v-if="showCacheBilling && !observerMode && tooltipData?.cache_billing"
             :decision="tooltipData.cache_billing"
             :show-cache-rate="showCacheRate"
           />
@@ -567,11 +568,12 @@
             <div class="flex items-center justify-between gap-6">
               <span class="text-gray-400">{{ t('usage.accountBilled') }}</span>
               <span class="font-semibold text-green-400">
-                ${{ accountBilled({
+                {{ formatAccountBilled({
                   total_cost: tooltipData?.total_cost,
                   account_stats_cost: tooltipData?.account_stats_cost,
                   account_rate_multiplier: tooltipData?.account_rate_multiplier,
-                }).toFixed(8) }}
+                  cache_billing: tooltipData?.cache_billing,
+                }, 8) }}
               </span>
             </div>
           </template>
@@ -634,11 +636,24 @@ import {
   hasImageInputCost,
 } from '@/utils/imageUsage'
 
-/** Compute the account-billed cost for display: (account_stats_cost ?? total_cost) * rate_multiplier */
-function accountBilled(row: { total_cost?: number | null; account_stats_cost?: number | null; account_rate_multiplier?: number | null }): number {
-  const base = row.account_stats_cost != null ? row.account_stats_cost : (row.total_cost ?? 0)
+type AccountBilledRow = { total_cost?: number | null; account_stats_cost?: number | null; account_rate_multiplier?: number | null; cache_billing?: AdminCacheBillingDecision }
+
+/**
+ * Compute the account-billed cost for display with the backend's account cost basis:
+ * account_stats_cost, else the upstream cost of a discounted row, else total_cost; times rate_multiplier.
+ * A discounted row's total_cost is the customer's charge, so it is never used as the account cost.
+ */
+function accountBilled(row: AccountBilledRow): number | null {
+  let base = row.account_stats_cost
+  if (base == null) base = row.cache_billing?.applied ? row.cache_billing.upstream_base_cost : (row.total_cost ?? 0)
+  if (base == null) return null
   const result = base * (row.account_rate_multiplier ?? 1)
   return Number.isNaN(result) ? 0 : result
+}
+
+function formatAccountBilled(row: AccountBilledRow, digits: number): string {
+  const cost = accountBilled(row)
+  return cost == null ? t('common.unknown') : `$${cost.toFixed(digits)}`
 }
 
 
@@ -649,7 +664,7 @@ import IpGeoCell from '@/components/common/IpGeoCell.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { fetchBatch, getEntry } from '@/utils/ipGeoLookup'
 import { userVisibleUpstreamResponseModel } from '@/utils/upstreamResponseModel'
-import type { AdminUsageLog, FullAdminUsageLog, CustomerCacheCostKind } from '@/types'
+import type { AdminCacheBillingDecision, AdminUsageLog, FullAdminUsageLog, CustomerCacheCostKind } from '@/types'
 import { customerCostSnapshot, customerCostsUnknown, customerCachePrices, type CostComponent } from '@/utils/customerCostDetails'
 import type { Column } from '@/components/common/types'
 

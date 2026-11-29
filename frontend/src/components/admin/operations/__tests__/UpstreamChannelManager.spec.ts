@@ -147,6 +147,40 @@ it('does not retry a conflict, preserves the draft on reread, and shows the late
  w.unmount()
 })
 
+it('takes another admin\'s saved policy on reread for fields this draft did not change', async () => {
+ const current = { ...entity, prompt_cache_billing_supported: true, prompt_cache_billing_mode: 'upstream' } as const
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(current)
+ const w = mount(UpstreamChannelManager, { props: { expanded: true } })
+ await flushPromises()
+ await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
+ await flushPromises()
+ await w.get('[data-testid="channel-remark"]').setValue('只改备注')
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ vi.mocked(saveUpstreamChannel).mockRejectedValueOnce({ response: { status: 409 } })
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(w.get('[data-testid="channel-entity-error"]').text()).toBe('upstreamEntities.conflict')
+
+ const other = { ...current, name: '别人名称', prompt_cache_billing_mode: 'max_cache' as const, prompt_cache_shadow_enabled: false, revision: 8 }
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(other)
+ await w.findAll('button').find(b => b.text() === 'upstreamEntities.readLatest')!.trigger('click')
+ await flushPromises()
+ expect(w.get<HTMLInputElement>('[data-testid="channel-name"]').element.value).toBe('别人名称')
+ expect(w.get<HTMLTextAreaElement>('[data-testid="channel-remark"]').element.value).toBe('只改备注')
+ expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.checked).toBe(false)
+ expect(w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]').element.value).toBe('max_cache')
+
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ const written = { ...other, remark: '只改备注', revision: 9 }
+ vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(written)
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(written)
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(saveUpstreamChannel).toHaveBeenLastCalledWith(7, { code: entity.code, name: '别人名称', remark: '只改备注', revision: 8, confirm: true, prompt_cache_shadow_enabled: false, prompt_cache_billing_mode: 'max_cache' })
+ expect(w.emitted('changed')).toHaveLength(1)
+ w.unmount()
+})
+
 it.each([
  { requested: false, actual: true },
  { requested: true, actual: false },
@@ -311,7 +345,10 @@ it.each([
  await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
  await flushPromises()
  expect(w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]').element.disabled).toBe(true)
- expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.disabled).toBe(false)
+ // A replica rejects the shadow switch too; other servers still accept it.
+ const replica = _case === 'replica'
+ expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.disabled).toBe(replica)
+ expect(w.find('[data-testid="channel-shadow-unavailable"]').exists()).toBe(replica)
  await w.get('[data-testid="channel-remark"]').setValue('updated')
  await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
  const written = { ...detail, remark: 'updated', revision: 4 }
@@ -319,8 +356,19 @@ it.each([
  vi.mocked(getUpstreamChannel).mockResolvedValueOnce(written)
  await w.get('[data-testid="save-upstream-channel"]').trigger('click')
  await flushPromises()
- expect(saveUpstreamChannel).toHaveBeenCalledWith(7, { code: entity.code, name: entity.name, remark: 'updated', revision: 3, confirm: true, prompt_cache_shadow_enabled: true })
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(7, { code: entity.code, name: entity.name, remark: 'updated', revision: 3, confirm: true, ...(replica ? {} : { prompt_cache_shadow_enabled: true }) })
  expect(w.emitted('changed')).toHaveLength(1)
+ w.unmount()
+})
+
+it('shows the shadow switch as unavailable on a replica list and keeps new channels off', async () => {
+ vi.mocked(listUpstreamChannels).mockResolvedValue({ items: [entity], total: 1, prompt_cache_billing_supported: false })
+ const w = mount(UpstreamChannelManager, { props: { expanded: true } })
+ await flushPromises()
+ expect(w.get('[data-testid="channel-shadow-status"]').text()).toBe('upstreamEntities.promptCacheShadowNotAvailable')
+ await w.get('[data-testid="new-upstream-channel"]').trigger('click')
+ expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.disabled).toBe(true)
+ expect(w.find('[data-testid="channel-shadow-unavailable"]').exists()).toBe(true)
  w.unmount()
 })
 

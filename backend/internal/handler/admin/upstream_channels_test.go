@@ -106,6 +106,10 @@ func TestUpstreamChannelBillingAdmin(t *testing.T) {
 	denied := request("POST", "/channels", create, 403)
 	require.Equal(t, "UPSTREAM_CHANNEL_BILLING_UNSUPPORTED", denied.Get("reason").String())
 	request("PUT", "/channels/7", `{"name":"Alpha","revision":4,"confirm":true,"prompt_cache_billing_mode":"max_cache"}`, 403)
-	require.Equal(t, 3, notifications.count)
+	shadow := request("PUT", "/channels/7", `{"name":"Alpha","revision":4,"confirm":true,"prompt_cache_shadow_enabled":true}`, 403)
+	require.Equal(t, "UPSTREAM_CHANNEL_BILLING_UNSUPPORTED", shadow.Get("reason").String())
+	mock.ExpectQuery("UPDATE upstream_channels").WithArgs(int64(7), "Alpha", "", int64(4), "", nil, nil).WillReturnRows(row(5))
+	request("PUT", "/channels/7", `{"name":"Alpha","revision":4,"confirm":true}`, 200)
+	require.Equal(t, 4, notifications.count, "replicas can still rename channels")
 	require.NoError(t, mock.ExpectationsWereMet())
 }

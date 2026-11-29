@@ -555,7 +555,6 @@ export default {
       outputCost: 'Output Cost',
       cacheBilling: {
         title: 'Cache billing',
-        missing: 'No cache billing decision was recorded.',
         upstream: 'Upstream',
         charged: 'User billing',
         totalInput: 'Total input',

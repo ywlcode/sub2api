@@ -254,12 +254,25 @@ describe('admin UsageTable tooltip', () => {
 
       await wrapper.setProps({ data: [baseImageRow] })
       await wrapper.get('button[aria-label="Cost Breakdown"]').trigger('click')
-      expect(detail().text()).toContain(labels.missing)
-      expect(detail().find('table').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="cache-billing-detail"]').exists()).toBe(false)
     } finally {
       wrapper.unmount()
       locale = 'en'
     }
+  })
+
+  it.each([
+    { name: 'discounted row uses the upstream cost', cache_billing: { ...cacheBilling, upstream_base_cost: 0.004 }, account_stats_cost: null, expected: '$0.006000' },
+    { name: 'saved account cost wins', cache_billing: { ...cacheBilling, upstream_base_cost: 0.004 }, account_stats_cost: 0.002, expected: '$0.003000' },
+    { name: 'fallback row keeps total cost', cache_billing: { ...cacheBilling, applied: false, upstream_base_cost: null }, account_stats_cost: null, expected: '$0.001500' },
+    { name: 'discounted row without upstream cost is unknown', cache_billing: { ...cacheBilling, upstream_base_cost: null }, account_stats_cost: null, expected: 'A common.unknown' },
+  ])('bills the account at upstream cost: $name', ({ cache_billing, account_stats_cost, expected }) => {
+    const row = { ...baseImageRow, total_cost: 0.001, account_rate_multiplier: 1.5, account_stats_cost, cache_billing }
+    const wrapper = mount(UsageTable, {
+      props: { data: [row], loading: false, columns: [], showAccountBilling: true },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    try { expect(wrapper.text()).toContain(expected) } finally { wrapper.unmount() }
   })
 
   it.each([false, true])('keeps cache decisions out of the shared popover (observer=%s)', async observer => {

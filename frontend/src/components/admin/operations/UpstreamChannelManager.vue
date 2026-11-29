@@ -15,7 +15,7 @@
           <tbody><tr v-for="c in items" :key="c.id" class="border-t">
             <td class="p-2">#{{ c.id }} · {{ c.code }}</td><td>{{ c.name }}</td>
             <td class="max-w-80 whitespace-pre-wrap break-words">{{ c.remark || t('upstreamEntities.noRemark') }}</td>
-            <td data-testid="channel-shadow-status">{{ shadowStatus(c.prompt_cache_shadow_enabled) }}</td>
+            <td data-testid="channel-shadow-status">{{ shadowStatus(listShadowBlocked ? undefined : c.prompt_cache_shadow_enabled) }}</td>
             <td data-testid="channel-billing-status">{{ billingStatus(c.prompt_cache_billing_mode) }}</td>
             <td>{{ c.members }}</td>
             <td><button type="button" class="btn btn-secondary" data-testid="edit-upstream-channel" :disabled="busy" @click="begin(c.id)">{{ t('upstreamEntities.edit') }}</button><button type="button" class="btn btn-secondary" :disabled="busy" @click="showMembers(c)">{{ t('upstreamEntities.members') }}</button></td>
@@ -43,7 +43,7 @@
         <p class="text-sm text-gray-500">{{ t('upstreamEntities.cacheBillingHint') }}</p>
         <p v-if="!billingSupported" class="text-sm text-gray-500">{{ t('upstreamEntities.cacheBillingUnavailable') }}</p>
         <p v-if="latestSaved" class="whitespace-pre-wrap text-sm">{{ t('upstreamEntities.currentRemark') }}：{{ latestSaved }}</p>
-        <p v-if="latestChannel" class="text-sm" data-testid="channel-shadow-latest">{{ t('upstreamEntities.promptCacheShadowCurrent') }}：{{ shadowStatus(latestChannel.prompt_cache_shadow_enabled) }}</p>
+        <p v-if="latestChannel" class="text-sm" data-testid="channel-shadow-latest">{{ t('upstreamEntities.promptCacheShadowCurrent') }}：{{ shadowStatus(shadowEditable(latestChannel) ? latestChannel.prompt_cache_shadow_enabled : undefined) }}</p>
         <p v-if="latestChannel" class="text-sm" data-testid="channel-billing-latest">{{ t('upstreamEntities.cacheBillingCurrent', { mode: billingStatus(latestChannel.prompt_cache_billing_mode) }) }}</p>
         <p>{{ t('upstreamEntities.impact') }} {{ draft.members }} {{ t('upstreamEntities.accountsUnit') }}</p>
         <label class="flex gap-2"><input :key="confirmationVersion" v-model="confirmed" type="checkbox" :disabled="busy || needsRead" data-testid="confirm-channel-edit" />{{ t(draft.id ? 'upstreamEntities.confirmEdit' : 'upstreamEntities.confirmNewChannel') }}</label>
@@ -69,7 +69,9 @@ const latestSaved = ref('')
 const confirmationVersion = ref(0)
 const shadowSupported = ref(false), latestChannel = ref<UpstreamChannelDetail | null>(null)
 const listBillingSupported = ref(false)
-const observedShadowSupport = ref(false)
+const observedShadowSupport = ref(false), listShadowBlocked = ref(false)
+// Values the draft started from; fields still equal to them are not the admin's edits.
+const draftBase = ref<UpstreamChannel | null>(null)
 const draft = ref<UpstreamChannel | null>(null), memberChannel = ref<UpstreamChannel | null>(null), members = ref<ChannelBinding[]>([]), membersTotal = ref(0), memberPage = ref(1), selectedIds = ref<number[]>([])
 const invalid = computed(() => !draft.value || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(draft.value.code) || !draft.value.name.trim() || Array.from(draft.value.name.trim()).length > 100 || Array.from(draft.value.remark.trim()).length > 500)
 function shadowStatus(value: unknown) { return t(typeof value !== 'boolean' ? 'upstreamEntities.promptCacheShadowNotAvailable' : value ? 'upstreamEntities.promptCacheShadowEnabled' : 'upstreamEntities.promptCacheShadowDisabled') }
@@ -80,6 +82,11 @@ function billingStatus(mode: unknown) {
  if (mode === 'max_cache') return t('upstreamEntities.cacheBillingMax')
  if (mode === 'upstream') return t('upstreamEntities.cacheBillingUpstream')
  return t('upstreamEntities.cacheBillingUnknown')
+}
+// Replicas report billing as unsupported and never observe prompt caches either.
+// Older servers omit the flag and still accept the shadow switch.
+function shadowEditable(channel: UpstreamChannelDetail) {
+ return typeof channel.prompt_cache_shadow_enabled === 'boolean' && channel.prompt_cache_billing_supported !== false
 }
 function editableBillingMode(channel: UpstreamChannelDetail | null) {
  if (channel?.prompt_cache_billing_supported === true && isBillingMode(channel.prompt_cache_billing_mode)) return channel.prompt_cache_billing_mode
@@ -104,6 +111,7 @@ async function load(next = page.value) {
   total.value = result.total
   page.value = next
   listBillingSupported.value = result.prompt_cache_billing_supported === true
+  listShadowBlocked.value = result.prompt_cache_billing_supported === false
   if (result.items.length > 0) observedShadowSupport.value = result.items.every(c => typeof c.prompt_cache_shadow_enabled === 'boolean')
  } catch {
   listBillingSupported.value = false
@@ -111,23 +119,24 @@ async function load(next = page.value) {
  } finally { busy.value = false }
 }
 function open() { opened.value = true; void load(1) }
+function editableChannel(channel: UpstreamChannelDetail): UpstreamChannel {
+ return { ...channel, prompt_cache_shadow_enabled: channel.prompt_cache_shadow_enabled === true, prompt_cache_billing_mode: editableBillingMode(channel) }
+}
 async function begin(id = 0) {
  error.value = ''; saved.value = false; resetConfirmation()
  if (!id) {
-  latestSaved.value = ''; latestChannel.value = null; needsRead.value = false
-  shadowSupported.value = observedShadowSupport.value
+  latestSaved.value = ''; latestChannel.value = null; needsRead.value = false; draftBase.value = null
+  shadowSupported.value = observedShadowSupport.value && !listShadowBlocked.value
   draft.value = { id: 0, code: '', name: '', remark: '', revision: 0, members: 0, prompt_cache_shadow_enabled: false, prompt_cache_billing_mode: 'upstream' }; return
  }
  busy.value = true
  try {
   const fresh = await getUpstreamChannel(id)
   latestSaved.value = ''; needsRead.value = false
-  shadowSupported.value = observedShadowSupport.value = typeof fresh.prompt_cache_shadow_enabled === 'boolean'; latestChannel.value = fresh
-  draft.value = {
-   ...fresh,
-   prompt_cache_shadow_enabled: fresh.prompt_cache_shadow_enabled === true,
-   prompt_cache_billing_mode: editableBillingMode(fresh)
-  }
+  observedShadowSupport.value = typeof fresh.prompt_cache_shadow_enabled === 'boolean'
+  shadowSupported.value = shadowEditable(fresh); latestChannel.value = fresh
+  draft.value = editableChannel(fresh)
+  draftBase.value = editableChannel(fresh)
  } catch { error.value = t('upstreamEntities.failed') } finally { busy.value = false }
 }
 async function readLatest() {
@@ -137,10 +146,17 @@ async function readLatest() {
  try {
   const fresh = await getUpstreamChannel(draft.value.id)
   latestSaved.value = `${fresh.name} · ${fresh.remark}`
-  const persistedMode = editableBillingMode(fresh)
-  if (!persistedMode || !isBillingMode(draft.value.prompt_cache_billing_mode)) draft.value.prompt_cache_billing_mode = persistedMode
+  // Keep only what this admin changed. Untouched fields follow the latest save,
+  // so retrying after a conflict cannot silently revert another admin's policy.
+  const latest = editableChannel(fresh), base = draftBase.value, edit = draft.value
+  if (edit.name === base?.name) edit.name = latest.name
+  if (edit.remark === base?.remark) edit.remark = latest.remark
+  if (typeof fresh.prompt_cache_shadow_enabled !== 'boolean' || edit.prompt_cache_shadow_enabled === base?.prompt_cache_shadow_enabled) edit.prompt_cache_shadow_enabled = latest.prompt_cache_shadow_enabled
+  if (!latest.prompt_cache_billing_mode || !isBillingMode(edit.prompt_cache_billing_mode) || edit.prompt_cache_billing_mode === base?.prompt_cache_billing_mode) edit.prompt_cache_billing_mode = latest.prompt_cache_billing_mode
+  draftBase.value = latest
   latestChannel.value = fresh
-  shadowSupported.value = observedShadowSupport.value = typeof fresh.prompt_cache_shadow_enabled === 'boolean'
+  observedShadowSupport.value = typeof fresh.prompt_cache_shadow_enabled === 'boolean'
+  shadowSupported.value = shadowEditable(fresh)
   draft.value.revision = fresh.revision
   draft.value.members = fresh.members
   needsRead.value = false
