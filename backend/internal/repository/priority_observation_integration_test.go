@@ -36,8 +36,8 @@ func TestPriorityObservationPersistedPublicAliasAndGroup(t *testing.T) {
 	add("observation-unknown", "public-composite", &group.ID, nil)
 	add("observation-other-model", "other-public", &group.ID, &ttft)
 	add("observation-other-group", "public-composite", nil, &ttft)
-	// Quality remains the route/account probe population, independently of the
-	// public usage alias. This must exercise the SQL QualityModel parameter.
+	// Historical probe rows must not cause the ordinary financial reader to
+	// resume performance collection, regardless of public alias or quality model.
 	rows, err := tx.QueryContext(ctx, `INSERT INTO scheduled_test_plans(account_id,model_id,cron_expression,enabled,pelican_config,updated_at) VALUES($1,'channel-route','*/30 * * * *',true,'{"quality":{},"parallel_count":1}',NOW()-INTERVAL '1 hour') RETURNING id`, account.ID)
 	require.NoError(t, err)
 	var plan int64
@@ -73,13 +73,12 @@ func TestPriorityObservationPersistedPublicAliasAndGroup(t *testing.T) {
 	got, err := committedReader.ReadPrioritySchedulingSignals(ctx, query)
 	require.NoError(t, err)
 	require.Equal(t, 2, got[account.ID].ProfitSamples)
-	require.NotNil(t, got[account.ID].Performance)
-	require.Nil(t, got[account.ID].Performance.AvgTTFTMs, "untraced legacy usage is not valid performance evidence")
-	require.Equal(t, 1, got[account.ID].Performance.QualitySamples)
+	require.Nil(t, got[account.ID].Performance)
 	query.QualityModel = "different-route"
 	qualityOther, err := committedReader.ReadPrioritySchedulingSignals(ctx, query)
 	require.NoError(t, err)
-	require.Equal(t, got[account.ID].Performance.QualitySamples, qualityOther[account.ID].Performance.QualitySamples, "account performance pools probe models")
+	require.Nil(t, qualityOther[account.ID].Performance)
+	require.Equal(t, got[account.ID].ProfitSamples, qualityOther[account.ID].ProfitSamples, "quality model does not change the public-model financial population")
 	query.Model = "other-public"
 	other, err := committedReader.ReadPrioritySchedulingSignals(ctx, query)
 	require.NoError(t, err)

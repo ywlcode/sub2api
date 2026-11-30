@@ -76,6 +76,7 @@ func TestOAuthDegradationGroupOutboxSchedulerChain(t *testing.T) {
 	ops.SetNotificationDependencies(repo, nil, false, "UTC")
 	ops.Start()
 	defer ops.Stop()
+	require.NoError(t, repo.EvaluateOAuthDegradation(ctx, a.ID, time.Now()), "explicit legacy fixture action; production worker remains retired")
 	require.Eventually(t, func() bool {
 		var applied, bound bool
 		err := integrationDB.QueryRowContext(ctx, "SELECT extra ? 'oauth_degradation_action',EXISTS(SELECT 1 FROM account_groups WHERE account_id=$1 AND group_id=$2) FROM accounts WHERE id=$1", a.ID, closed.ID).Scan(&applied, &bound)

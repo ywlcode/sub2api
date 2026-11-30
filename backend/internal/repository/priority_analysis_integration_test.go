@@ -63,7 +63,7 @@ func TestPriorityAnalysisPostgresScopeWindowAndCompletePool(t *testing.T) {
 	got, err := service.ReadPriorityAnalysis(ctx, accounts, usage, cfg, q)
 	require.NoError(t, err)
 	require.Len(t, got.Snapshot.Candidates, 105, "full configured pool must exceed the old 100-row snapshot limit")
-	require.Empty(t, got.Latency.Accounts, "shared performance replaces the parallel latency series")
+	require.Empty(t, got.Latency.Accounts, "retired performance must not populate the parallel latency series")
 	for _, row := range got.Snapshot.Candidates {
 		require.NotEqual(t, excluded.ID, row.AccountID)
 		require.NotEqual(t, blocked.ID, row.AccountID)
@@ -78,9 +78,8 @@ func TestPriorityAnalysisPostgresScopeWindowAndCompletePool(t *testing.T) {
 		return service.PrioritySchedulingScore{}
 	}
 	require.Equal(t, 1, find(got).ProfitSamples)
-	require.Equal(t, 4, find(got).Samples, "account performance includes all models and groups in its global window")
-	require.NotNil(t, find(got).SelectedTTFTMs)
-	require.InDelta(t, 5274.5, *find(got).SelectedTTFTMs, .01)
+	require.Zero(t, find(got).Samples, "normal priority analysis no longer reads account performance")
+	require.Nil(t, find(got).SelectedTTFTMs)
 	q.Minutes = 60
 	wide, err := service.ReadPriorityAnalysis(ctx, accounts, usage, cfg, q)
 	require.NoError(t, err)
@@ -93,7 +92,7 @@ func TestPriorityAnalysisPostgresScopeWindowAndCompletePool(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ready", empty.Snapshot.HistoryStatus)
 	require.Zero(t, find(empty).ProfitSamples)
-	require.Equal(t, find(got).Samples, find(empty).Samples, "changing the financial model must not erase shared account evidence")
+	require.Zero(t, find(empty).Samples, "changing the financial model must not revive performance reads")
 	// Enforce a true read-only PostgreSQL session after fixture setup. No data
 	// mutator can hide behind a successful GET implementation in this assertion.
 	_, err = tx.ExecContext(ctx, `SET LOCAL transaction_read_only = on`)
@@ -147,7 +146,7 @@ func TestPriorityAnalysisPostgresPublicAliasAndRouteQuality(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got.Snapshot.Candidates, 1)
 	require.Equal(t, "public-alias", got.Snapshot.Model)
-	require.Equal(t, 1, got.Snapshot.Candidates[0].Samples)
-	require.Equal(t, 1, got.Snapshot.Candidates[0].QualitySamples)
-	require.Equal(t, 1, got.Snapshot.Candidates[0].QualityPassed)
+	require.Zero(t, got.Snapshot.Candidates[0].Samples)
+	require.Zero(t, got.Snapshot.Candidates[0].QualitySamples)
+	require.Zero(t, got.Snapshot.Candidates[0].QualityPassed)
 }

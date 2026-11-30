@@ -17,11 +17,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Real account handlers/platform services send through the repository HTTP
-// transport. No mocked response DTO supplies the error evidence.
-func TestAccountUpstreamErrorsRealPlatformChain(t *testing.T) {
+// Real account handlers/platform services must still parse failed and successful
+// upstream responses without reviving the retired HTTP performance sampler.
+// Account usage error counts are read separately from persisted ops_error_logs.
+func TestRetiredPerformanceSamplingDoesNotResumeThroughAccountTests(t *testing.T) {
 	for _, platform := range []string{service.PlatformOpenAI, service.PlatformAnthropic} {
 		t.Run(platform, func(t *testing.T) {
+			original := upstreamstats.Default
+			upstreamstats.Default = upstreamstats.NewStore(100, time.Now())
+			t.Cleanup(func() { upstreamstats.Default = original })
 			id := int64(89101)
 			if platform == service.PlatformAnthropic {
 				id++
@@ -62,14 +66,15 @@ func TestAccountUpstreamErrorsRealPlatformChain(t *testing.T) {
 				require.NoError(t, response.Body.Close())
 				if calls == 2 {
 					require.Contains(t, string(body), "\"success\":true", "legal successful stream must complete the real parser")
+				} else {
+					require.NotContains(t, string(body), "\"success\":true", "upstream 503 must not be reported as a successful account test")
 				}
 			}
 			require.Equal(t, 2, calls)
 			evidence := upstreamstats.Default.Snapshot([]int64{id}, since, time.Now())[id]
-			require.Equal(t, int64(2), evidence.Total)
-			require.Equal(t, int64(1), evidence.Failures)
-			require.NotNil(t, evidence.Percent)
-			require.Equal(t, 50.0, *evidence.Percent)
+			require.Zero(t, evidence.Total, "even an explicitly active collector must receive no retired transport samples")
+			require.Zero(t, evidence.Failures)
+			require.Nil(t, evidence.Percent)
 		})
 	}
 }

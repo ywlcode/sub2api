@@ -20,8 +20,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This file also runs unchanged against production before the feature existed.
-// Use the existing worker API and JSON policy, not new degradation-only symbols.
+// Exercise retained legacy repository state and scheduler outbox recovery.
+// The retired evaluator is invoked explicitly by fixtures, never by a worker.
 func degradationChainFixture(t *testing.T, current int, empty bool) (*service.Account, *service.Group) {
 	t.Helper()
 	ctx := context.Background()
@@ -272,12 +272,13 @@ func TestOAuthDegradationOutboxSchedulerChain(t *testing.T) {
 			}
 			ops := startOps()
 			defer ops.Stop()
+			require.NoError(t, repo.EvaluateOAuthDegradation(ctx, a.ID, time.Now()), "explicit legacy fixture action; production worker no longer evaluates degradation")
 			require.Eventually(t, func() bool {
 				var marker bool
 				var current int
 				err := integrationDB.QueryRowContext(ctx, "SELECT concurrency,extra ? 'oauth_degradation_action' FROM accounts WHERE id=$1", a.ID).Scan(&current, &marker)
 				return err == nil && marker && current == min(tc.current, 10)
-			}, 8*time.Second, 20*time.Millisecond, "real degradation worker must commit treatment before cache compensation")
+			}, 8*time.Second, 20*time.Millisecond, "explicit legacy action must commit before cache compensation")
 			ops.Stop()
 			require.Greater(t, observed.denied.Load(), int64(0), "real Redis must have rejected the post-commit cache publication with NOPERM")
 			var eventID int64

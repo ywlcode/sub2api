@@ -146,14 +146,13 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 	require.Nil(t, metrics[empty.ID].AvgTTFTMs)
 	require.Nil(t, metrics[empty.ID].DegradationPercent)
 
-	// Priority scheduling must consume exactly the existing account metrics,
-	// independent of its public model and financial window.
+	// Legacy metrics remain readable explicitly for history, but normal priority
+	// scheduling must never attach the retired performance population.
 	for _, model := range []string{"synthetic-performance", "other-public-model"} {
 		signals, readErr := usage.ReadPrioritySchedulingSignals(ctx, service.PrioritySchedulingQuery{AccountIDs: []int64{account.ID, empty.ID}, Model: model, UsageSince: now.Add(-15 * time.Minute), UsageUntil: now})
 		require.NoError(t, readErr)
-		for id, expected := range metrics {
-			require.NotNil(t, signals[id].Performance)
-			require.Equal(t, expected, *signals[id].Performance)
+		for id := range metrics {
+			require.Nil(t, signals[id].Performance)
 		}
 	}
 

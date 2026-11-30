@@ -94,7 +94,7 @@ func TestAccountPerformancePostgresAccountLockBlocksSoftDelete(t *testing.T) {
 	require.ErrorContains(t, err, "lock timeout", "non-key soft deletion must wait until the monitor transaction ends")
 }
 
-func TestAccountPerformancePostgresRegionalSlotsRejectPausedAccount(t *testing.T) {
+func TestRetiredPerformanceMonitorDoesNotChangeRegionalSlotAuthority(t *testing.T) {
 	ctx := context.Background()
 	id := performanceCommittedAccount(t)
 	tx, err := integrationDB.BeginTx(ctx, &sql.TxOptions{})
@@ -109,5 +109,15 @@ func TestAccountPerformancePostgresRegionalSlotsRejectPausedAccount(t *testing.T
 	require.NoError(t, err)
 	limit, err = primary.Limit(ctx, tx, resource)
 	require.NoError(t, err)
-	require.Zero(t, limit, "new grants, renewals and primary acquisitions must deny paused accounts")
+	require.Equal(t, 4, limit, "retired monitor pauses must not change ordinary capacity")
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET concurrency=2 WHERE id=$1`, id)
+	require.NoError(t, err)
+	limit, err = primary.Limit(ctx, tx, resource)
+	require.NoError(t, err)
+	require.Equal(t, 2, limit, "ordinary concurrency changes remain authoritative")
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET schedulable=false WHERE id=$1`, id)
+	require.NoError(t, err)
+	limit, err = primary.Limit(ctx, tx, resource)
+	require.ErrorIs(t, err, sql.ErrNoRows, "manual scheduling disable still denies grants")
+	require.Zero(t, limit)
 }

@@ -14,9 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// No monitor is enabled: the actual startup worker must find every root OAuth
-// account and consume the same PostgreSQL quality evidence as the performance UI.
-func TestOAuthDegradationStartupPostgres(t *testing.T) {
+// Explicit historical evaluation preserves existing treatment metadata and
+// one-time ledger semantics; the production worker no longer invokes it.
+func TestLegacyOAuthDegradationExplicitEvaluationPostgres(t *testing.T) {
 	ctx := context.Background()
 	suffix := fmt.Sprint(time.Now().UnixNano())
 	cfg := service.DefaultOAuthAutoConfig()
@@ -68,24 +68,17 @@ func TestOAuthDegradationStartupPostgres(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
-	settings := NewSettingRepository(integrationEntClient)
-	start := func() *service.AccountOpsService {
-		s := service.NewAccountOpsService(settings, NewAccountOpsRepository(integrationDB), nil)
-		s.SetNotificationDependencies(repo, nil, false, "UTC")
-		s.Start()
-		return s
+	evaluateFixture := func() {
+		for _, id := range ids {
+			require.NoError(t, repo.EvaluateOAuthDegradation(ctx, id, time.Now()))
+		}
 	}
-	// Two real workers simulate independent replicas; both share only PostgreSQL.
-	one, two := start(), start()
-	defer one.Stop()
-	defer two.Stop()
+	evaluateFixture()
+	evaluateFixture()
 	require.Eventually(t, func() bool {
 		a, e := repo.GetByID(ctx, ids[0])
 		return e == nil && a.Concurrency == 10
-	}, 8*time.Second, 50*time.Millisecond, "OAuth degradation startup must apply threshold equality without a separate monitor")
-	for _, s := range []*service.AccountOpsService{one, two} {
-		s.Stop()
-	}
+	}, 8*time.Second, 50*time.Millisecond, "explicit historical evaluation still honors threshold equality")
 	a, err := repo.GetByID(ctx, ids[0])
 	require.NoError(t, err)
 	require.Equal(t, "credential", a.Credentials["keep"])
@@ -97,9 +90,8 @@ func TestOAuthDegradationStartupPostgres(t *testing.T) {
 	require.Equal(t, 20, nonOAuth.Concurrency)
 	var count int
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM account_auto_config_events WHERE account_id=$1 AND kind='degradation_applied'", ids[0]).Scan(&count))
-	require.Equal(t, 1, count, "multiple nodes must write one history record")
-	restart := start()
-	restart.Stop()
+	require.Equal(t, 1, count, "repeated historical evaluations must write one history record")
+	evaluateFixture()
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM account_auto_config_events WHERE account_id=$1 AND kind='degradation_applied'", ids[0]).Scan(&count))
 	require.Equal(t, 1, count, "restart must not punish twice")
 }

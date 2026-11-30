@@ -13,6 +13,11 @@ import (
 )
 
 func TestOAuthDegradation429PostgresWithoutProbeVerdicts(t *testing.T) {
+	// Only this explicit historical evaluator fixture supplies samples. The
+	// production default and HTTP transports remain inactive.
+	original := upstreamstats.Default
+	upstreamstats.Default = upstreamstats.NewStore(1000, time.Now())
+	t.Cleanup(func() { upstreamstats.Default = original })
 	repo, c := degradationPolicyFixture(t)
 	ctx := t.Context()
 	off := false

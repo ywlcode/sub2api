@@ -5,15 +5,80 @@ package repository
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/site"
 	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
+
+type retiredDegradationObserver struct {
+	service.AccountRepository
+	concurrency service.AccountConcurrencyRepository
+	reads       atomic.Int64
+	processed   chan struct{}
+}
+
+func (r *retiredDegradationObserver) OAuthDegradationIDs(context.Context, int64, int) ([]int64, error) {
+	r.reads.Add(1)
+	return nil, nil
+}
+
+func (r *retiredDegradationObserver) EvaluateOAuthDegradation(context.Context, int64, time.Time) error {
+	r.reads.Add(1)
+	return nil
+}
+
+func (r *retiredDegradationObserver) RecordConcurrencyResult(ctx context.Context, result service.AccountConcurrencyResult, config service.OAuthAutoConfig) error {
+	err := r.concurrency.RecordConcurrencyResult(ctx, result, config)
+	if err == nil {
+		select {
+		case r.processed <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+func TestRetiredDegradationWorkerDoesNotReadOrApplyLegacyPolicy(t *testing.T) {
+	ctx := t.Context()
+	account, group := degradationChainFixture(t, 20, false)
+	// Prove the normal result worker has actually run, instead of relying on a
+	// sleep or passing because every background action happened to be disabled.
+	_, err := integrationDB.ExecContext(ctx, `UPDATE settings SET value=jsonb_set(jsonb_set(jsonb_set(value::jsonb,'{upgrade_enabled}','true'),'{successes_per_step}','100'),'{upgrade_group_ids}',jsonb_build_array($2::bigint))::text WHERE key=$1`, service.SettingKeyOAuthAutoConfig, group.ID)
+	require.NoError(t, err)
+	_, err = service.GetOAuthAutoConfig(ctx, NewSettingRepository(integrationEntClient))
+	require.NoError(t, err, "the fixture must load a valid ordinary upgrade configuration")
+	repo := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, nil)
+	observed := &retiredDegradationObserver{AccountRepository: repo, concurrency: repo, processed: make(chan struct{}, 32)}
+	cfg := &config.Config{Timezone: "UTC"}
+	cfg.Runtime.Role = config.RuntimeRoleGateway
+	ops := service.ProvideAccountOpsService(NewSettingRepository(integrationEntClient), NewAccountOpsRepository(integrationDB), nil,
+		observed, NewGroupRepository(integrationEntClient, integrationDB), cfg, nil, nil, nil, nil, nil)
+	t.Cleanup(ops.Stop)
+	require.Eventually(t, func() bool {
+		select {
+		case <-observed.processed:
+			return true
+		default:
+			ops.ObserveConcurrencyResult(service.AccountConcurrencyResult{AccountID: account.ID, StartedAt: time.Now(), Success: true})
+			return false
+		}
+	}, 5*time.Second, 20*time.Millisecond, "ordinary result processing remains active")
+	ops.Stop()
+	require.Zero(t, observed.reads.Load(), "enabled historical degradation policy must not cause background performance reads")
+	current, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, 20, current.Concurrency)
+	require.NotContains(t, current.Extra, service.OAuthDegradationActionExtraKey)
+	require.Equal(t, []int64{group.ID}, current.GroupIDs)
+	require.Equal(t, "gpt-6.1-terra", current.GetMappedModel("gpt-6.1-terra"))
+}
 
 func TestRetiredAutomationMigrationPreservesMoneyAndIndependentPauses(t *testing.T) {
 	ctx := context.Background()
@@ -67,6 +132,12 @@ func TestRetiredCreditCannotIssueThroughOrdinaryBilling(t *testing.T) {
 	ctx := context.Background()
 	client := testEntClient(t)
 	user := mustCreateUser(t, client, &service.User{Email: uuid.NewString() + "@example.test", Balance: 10})
+	t.Cleanup(func() {
+		// This legacy table intentionally retains its user FK. A committed test
+		// configuration must not prevent later suites from clearing their users.
+		_, cleanupErr := integrationDB.ExecContext(context.Background(), `DELETE FROM auto_credit_config WHERE user_id=$1`, user.ID)
+		require.NoError(t, cleanupErr)
+	})
 	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-retired-" + uuid.NewString(), Name: "retired-credit"})
 	account := mustCreateAccount(t, client, &service.Account{Name: "retired-credit-" + uuid.NewString(), Type: service.AccountTypeAPIKey})
 	// Simulate an enabled legacy row even after the upgrade transition.
