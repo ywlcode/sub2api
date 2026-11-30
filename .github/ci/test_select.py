@@ -208,6 +208,11 @@ class SelectionTests(unittest.TestCase):
 
 
 class WiringTests(unittest.TestCase):
+    def test_redis_installer_is_an_input_to_both_backend_suites(self):
+        config = json.loads((REPO / '.github/ci/scopes.json').read_text())['backend-ci.yml']
+        for job in ('unit-test', 'integration-test'):
+            self.assertTrue(ci.matches('.github/ci/install_redis.py', config[job]), job)
+
     def test_deployment_branch_triggers_all_release_workflows(self):
         workflows = json.loads((REPO / '.github/ci/scopes.json').read_text())
         for filename in [*workflows, 'ci-selection.yml']:

@@ -29,6 +29,8 @@ python3 -m unittest discover -s .github/ci -p 'test_*.py' -v
 
 单元分片仍经过 backend Makefile：`test-unit-packages` 接收包列表，嵌套收款模块的 `test-collection` 在第 0 片执行一次，保留 Go 测试结果缓存。每个集成分片都有自己的 PostgreSQL、Redis、Docker testcontainers 和本机 redis-server；`GOFLAGS=-p=1` 保持片内串行。集成使用与 `make test-integration` 相同的 `-tags=integration -timeout=30m` 及 CI 的 `-json -count=1`；helper 测试对照 Makefile 验证这些参数。本地不指定分片仍运行原 Make 目标。两项 Compose 环境检查在第 0 片各执行一次。
 
+本机 Redis 由 `install_redis.py` 从固定 digest 的官方 Redis 7 Alpine 镜像提取预编译程序、musl 和共享库，不使用 apt，也不现场编译。集成分片复用已拉取的同一服务镜像；单元分片缺少镜像时拉取一次。提取容器从不启动，使用 `--network none`，完成或失败都会移除容器及其匿名卷。测试仍启动可直接 Kill/Wait 的宿主机 Redis 进程，各自使用隔离 Unix socket。更新镜像时同步修改 helper 与服务的 digest。
+
 集成包来自当前提交的 `go list -tags=integration ./...`。除了 `internal/repository`，全部包原样执行；新包默认按 1 秒估算，耗时为零的包也分散编译。[基准 run 46273896732](https://github.com/ywlcode/sub2api/actions/runs/46273896732) 的 160 个包中，repository 单包 718.339 秒。按顶层时间由大至小取能放入一半预算的用例，36 个占 355.58 秒，其余 1,552 个占 355.59 秒。`go-integration-weights.json` 保存包耗时、这 36 个名字及工件摘要。两组使用同一个顶层精确表达式，分别用 `-run` 和 `-skip`；子测试跟随父测试，新增和改名用例自动进入补集。两组各计一次包启动成本，与其他整包按耗时分配后约为 503/503/503 秒，不含 runner 排队、编译或独立枚举的启动时间。
 
 一次 `go test -list` 独立枚举当前 repository 的可运行测试、fuzz 和 example。汇总检查每个整包的完成事件、repository 两组各自的用例归属，并比对顶层结果与枚举清单，漏测、重复、命令失败或分片缺失都会失败。只重跑失败 job 时，汇总取**同一 run 和 SHA** 内每片的最近一次工件，并记录实际 attempt；新失败不会回退到旧成功。

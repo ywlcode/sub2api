@@ -108,13 +108,7 @@ jobs:
             ${{ steps.go-cache.outputs.bootstrap }}${{ hashFiles('backend/go.sum') }}
             ${{ steps.go-cache.outputs.bootstrap }}
       - name: Install Redis for isolated snapshot adapter checks
-        run: |
-          bash .github/scripts/ci-ubuntu-mirrors.sh
-          if ! command -v redis-server >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends redis-server
-          fi
-          redis-server --version
+        run: python3 .github/ci/install_redis.py
       - name: Unit tests with timings
         run: python3 .github/ci/go_tests.py unit --shard ${{ matrix.shard }} --total ${{ strategy.job-total }} --output "$RUNNER_TEMP/go-test-results"
       - name: Upload unit test timings
@@ -147,7 +141,7 @@ jobs:
           --health-cmd "pg_isready -U fixture -d shadow_audit"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports: ['16379:6379']
         options: >-
           --health-cmd "redis-cli ping"
@@ -192,13 +186,7 @@ jobs:
             ${{ steps.go-cache.outputs.bootstrap }}${{ hashFiles('backend/go.sum') }}
             ${{ steps.go-cache.outputs.bootstrap }}
       - name: Install Redis for isolated integration fixtures
-        run: |
-          bash .github/scripts/ci-ubuntu-mirrors.sh
-          if ! command -v redis-server >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends redis-server
-          fi
-          redis-server --version
+        run: python3 .github/ci/install_redis.py
       - name: Integration tests with timings
         env:
           PROMPT_AUDIT_TEST_POSTGRES_DSN: 'postgres://fixture:fixture@127.0.0.1:15432/shadow_audit?sslmode=disable'

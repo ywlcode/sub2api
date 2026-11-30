@@ -83,10 +83,9 @@ class GoTestRunnerTests(unittest.TestCase):
         workflow = yaml.safe_load((runner.ROOT / '.github/workflows/backend-ci.yml').read_text())
         for job in ('unit-test', 'integration-shard'):
             commands = [step.get('run', '') for step in workflow['jobs'][job]['steps']]
-            install = next(i for i, command in enumerate(commands) if 'redis-server --version' in command)
+            install = next(i for i, command in enumerate(commands) if command == 'python3 .github/ci/install_redis.py')
             execute = next(i for i, command in enumerate(commands) if 'python3 .github/ci/go_tests.py' in command)
             self.assertLess(install, execute)
-            self.assertIn('apt-get install -y --no-install-recommends redis-server', commands[install])
 
     def test_gate_rejects_failed_cancelled_or_missing_selected_suites(self):
         workflow = yaml.safe_load((runner.ROOT / '.github/workflows/backend-ci.yml').read_text())
