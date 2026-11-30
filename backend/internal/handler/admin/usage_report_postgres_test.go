@@ -122,6 +122,56 @@ func (r *countedReportQueries) AdminReportRows(ctx context.Context, tx *sql.Tx, 
 	return r.AdminUsageReportReader.AdminReportRows(ctx, tx, filters, start, end, granularity)
 }
 
+type reportJITProbe struct {
+	service.AdminUsageReportReader
+	settings []string
+}
+
+func (p *reportJITProbe) AdminReportRows(ctx context.Context, tx *sql.Tx, f usagestats.UsageLogFilters, a, b time.Time, gran string) ([]usagestats.AdminReportRow, error) {
+	var jit string
+	if err := tx.QueryRowContext(ctx, "SHOW jit").Scan(&jit); err != nil {
+		return nil, err
+	}
+	p.settings = append(p.settings, jit)
+	return p.AdminUsageReportReader.AdminReportRows(ctx, tx, f, a, b, gran)
+}
+
+func TestAdminReportPostgresJITIsLocalToInlineAndWorker(t *testing.T) {
+	db := adminReportFixture(t)
+	db.SetMaxOpenConns(1) // The next query borrows the same physical session.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := db.ExecContext(ctx, "SET jit = on")
+	require.NoError(t, err)
+	s := service.NewUsageService(repository.NewUsageLogRepository(nil, db), nil, nil, nil)
+	probe := &reportJITProbe{AdminUsageReportReader: s.AdminUsageReportReader()}
+	r := adminUsageReports{db: db, reader: probe, phases: func(context.Context, usagestats.UsageLogFilters) usagestats.RequestPhaseAverages {
+		return usagestats.RequestPhaseAverages{}
+	}}
+	a := time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC)
+	spec := usageReportSpec{Version: adminReportVersion, Start: a, End: a.Add(time.Hour), Timezone: "Asia/Shanghai", Granularity: "day"}
+	sessionRestored := func() {
+		t.Helper()
+		var jit string
+		require.NoError(t, db.QueryRowContext(ctx, "SHOW jit").Scan(&jit))
+		require.Equal(t, "on", jit)
+	}
+	job, err := r.inline(ctx, spec)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	sessionRestored()
+	blob, err := json.Marshal(spec)
+	require.NoError(t, err)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = r.readPart(ctx, tx, blob, spec.Start, spec.End)
+	require.NoError(t, err)
+	require.NoError(t, tx.Rollback())
+	sessionRestored()
+	require.Equal(t, []string{"off", "off"}, probe.settings)
+}
+
 func TestAdminReportPostgresColdNinetyDaysAndCoveredRead(t *testing.T) {
 	db := adminReportFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)

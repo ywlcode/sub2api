@@ -171,11 +171,11 @@ type usageReportPart struct {
 	Phases  *usagestats.RequestPhaseAverages `json:"phases,omitempty"`
 }
 
-// The calendar predicates selecting hourly facts and the trend labels both use
-// the PostgreSQL session timezone. Keep the persisted report calendar local to
-// this transaction, including when another server resumes a shard.
-func setReportTimezone(ctx context.Context, tx *sql.Tx, zone string) error {
-	_, err := tx.ExecContext(ctx, "SELECT set_config('TimeZone', $1, true)", zone)
+// Bucket labels and coverage use the report's calendar. Disable JIT here:
+// PostgreSQL can spend seconds compiling the raw fallback even when a covered
+// hour reads only a few fact rows. Both settings expire with this transaction.
+func configureReportTx(ctx context.Context, tx *sql.Tx, zone string) error {
+	_, err := tx.ExecContext(ctx, "SELECT set_config('TimeZone', $1, true), set_config('jit', 'off', true)", zone)
 	return err
 }
 
@@ -187,7 +187,7 @@ func (r *adminUsageReports) readPart(ctx context.Context, tx *sql.Tx, specRaw js
 	if spec.Version != adminReportVersion || start.Before(spec.Start) || end.After(spec.End) || !start.Before(end) {
 		return nil, errors.New("invalid persisted usage report specification")
 	}
-	if err := setReportTimezone(ctx, tx, spec.Timezone); err != nil {
+	if err := configureReportTx(ctx, tx, spec.Timezone); err != nil {
 		return nil, err
 	}
 	rows, err := r.reader.AdminReportRows(ctx, tx, spec.Filters, start, end, spec.Granularity)
@@ -250,7 +250,7 @@ func (r *adminUsageReports) inline(ctx context.Context, spec usageReportSpec) (*
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := setReportTimezone(ctx, tx, spec.Timezone); err != nil {
+	if err := configureReportTx(ctx, tx, spec.Timezone); err != nil {
 		return nil, err
 	}
 	if spec.Filters.RequestID == "" && spec.End.Sub(spec.Start) > time.Hour {
