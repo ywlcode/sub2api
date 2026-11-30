@@ -23,8 +23,7 @@ func APIKeyAuthGoogle(apiKeyService *service.APIKeyService, cfg *config.Config) 
 //
 // It is intended for Gemini native endpoints (/v1beta) to match Gemini SDK expectations.
 func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subscriptionService *service.SubscriptionService, cfg *config.Config) gin.HandlerFunc {
-	var authenticate gin.HandlerFunc
-	authenticate = func(c *gin.Context) {
+	authenticate := func(c *gin.Context) {
 
 		if apiKeyHeadersTooLarge(c) {
 			if rejectAnonymousCredentialFailure(c, apiKeyService, "malformed", true) {

@@ -1,9 +1,7 @@
 package service
 
 import (
-	"context"
 	"encoding/json"
-	"log/slog"
 	"math"
 	"time"
 
@@ -177,38 +175,4 @@ func (a *Account) LimitOAuthDegradationConcurrency(proposed int) int {
 		return ceiling
 	}
 	return min(proposed, ceiling)
-}
-
-type oauthDegradationRepository interface {
-	OAuthDegradationIDs(context.Context, int64, int) ([]int64, error)
-	EvaluateOAuthDegradation(context.Context, int64, time.Time) error
-}
-
-func (s *AccountOpsService) evaluateOAuthDegradation(ctx context.Context) {
-	repo, ok := s.accounts.(oauthDegradationRepository)
-	if !ok {
-		return
-	}
-	// The repository reads and locks the live policy, independently of the
-	// request-upgrade switch, performance monitors and this process's cache.
-	query, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	ids, err := repo.OAuthDegradationIDs(query, s.degradationCursor, 100)
-	if err != nil {
-		slog.Error("oauth_degradation_list", "error", err)
-		return
-	}
-	if len(ids) == 0 {
-		s.degradationCursor = 0
-		return
-	}
-	for _, id := range ids {
-		if query.Err() != nil {
-			return
-		}
-		s.degradationCursor = id
-		if err := repo.EvaluateOAuthDegradation(query, id, time.Now().UTC()); err != nil {
-			slog.Error("oauth_degradation_evaluate", "account_id", id, "error", err)
-		}
-	}
 }
