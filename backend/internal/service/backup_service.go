@@ -133,6 +133,8 @@ type BackupRecord struct {
 	Compact          bool                  `json:"compact,omitempty"`
 	FileName         string                `json:"file_name"`
 	S3Key            string                `json:"s3_key"`
+	SHA256           string                `json:"sha256,omitempty"`
+	ManifestKey      string                `json:"manifest_key,omitempty"`
 	Parts            []BackupPart          `json:"parts,omitempty"`
 	SizeBytes        int64                 `json:"size_bytes"`
 	TriggeredBy      string                `json:"triggered_by"` // manual, scheduled
@@ -165,6 +167,7 @@ type BackupDownloadResponse struct {
 type BackupService struct {
 	settingRepo SettingRepository
 	dbCfg       *config.DatabaseConfig
+	siteID      string
 	encryptor   SecretEncryptor
 	// encryptionKeyConfigured mirrors cfg.Totp.EncryptionKeyConfigured: false
 	// means the secret encryption key was auto-generated and does not survive a
@@ -214,6 +217,7 @@ func NewBackupService(
 	return &BackupService{
 		settingRepo:             settingRepo,
 		dbCfg:                   &cfg.Database,
+		siteID:                  cfg.Site.ID,
 		encryptor:               encryptor,
 		encryptionKeyConfigured: cfg.Totp.EncryptionKeyConfigured,
 		storeFactory:            storeFactory,
@@ -660,12 +664,13 @@ func (s *BackupService) createBackup(ctx context.Context, triggeredBy string, ex
 		Compact:     compact,
 		FileName:    fileName,
 		S3Key:       s3Key,
+		ManifestKey: backupManifestKey(s3Cfg, now, backupID),
 		TriggeredBy: triggeredBy,
 		StartedAt:   now.Format(time.RFC3339),
 		ExpiresAt:   expiresAt,
 	}
 
-	archivePath, sizeBytes, err := s.createCompressedBackupFileWithScope(ctx, compact)
+	archivePath, sizeBytes, checksum, err := s.createCompressedBackupFile(ctx, compact)
 	if err != nil {
 		record.Status = "failed"
 		record.ErrorMsg = err.Error()
@@ -674,7 +679,7 @@ func (s *BackupService) createBackup(ctx context.Context, triggeredBy string, ex
 		return record, err
 	}
 	defer func() { _ = cleanupBackupFiles(archivePath) }()
-	record.SizeBytes = sizeBytes
+	record.SizeBytes, record.SHA256 = sizeBytes, checksum
 	if err := s.saveRecord(ctx, record); err != nil {
 		return nil, fmt.Errorf("save initial record: %w", err)
 	}
@@ -687,7 +692,6 @@ func (s *BackupService) createBackup(ctx context.Context, triggeredBy string, ex
 	}
 
 	record.Status = "completed"
-	record.FinishedAt = time.Now().Format(time.RFC3339)
 	if err := s.saveRecordWithArchive(ctx, record, schedule); err != nil {
 		return record, fmt.Errorf("save completed backup: %w", err)
 	}
@@ -749,6 +753,7 @@ func (s *BackupService) StartBackup(ctx context.Context, triggeredBy string, exp
 		BackupType:  "postgres",
 		FileName:    fileName,
 		S3Key:       s3Key,
+		ManifestKey: backupManifestKey(s3Cfg, now, backupID),
 		TriggeredBy: triggeredBy,
 		StartedAt:   now.Format(time.RFC3339),
 		ExpiresAt:   expiresAt,
@@ -795,7 +800,7 @@ func (s *BackupService) executeBackup(record *BackupRecord, objectStore BackupOb
 	// 阶段1: pg_dump -> gzip 临时文件
 	record.Progress = "dumping"
 	_ = s.saveRecord(ctx, record)
-	archivePath, sizeBytes, err := s.createCompressedBackupFile(ctx)
+	archivePath, sizeBytes, checksum, err := s.createCompressedBackupFile(ctx, record.Compact)
 	if err != nil {
 		record.Status = "failed"
 		record.ErrorMsg = err.Error()
@@ -805,7 +810,7 @@ func (s *BackupService) executeBackup(record *BackupRecord, objectStore BackupOb
 		return
 	}
 	defer func() { _ = cleanupBackupFiles(archivePath) }()
-	record.SizeBytes = sizeBytes
+	record.SizeBytes, record.SHA256 = sizeBytes, checksum
 
 	// 阶段2: 单对象或分卷上传
 	record.Progress = "uploading"
@@ -819,42 +824,37 @@ func (s *BackupService) executeBackup(record *BackupRecord, objectStore BackupOb
 		return
 	}
 
-	record.SizeBytes = sizeBytes
 	record.Status = "completed"
 	record.Progress = ""
-	record.FinishedAt = time.Now().Format(time.RFC3339)
 	if err := s.saveRecord(context.Background(), record); err != nil {
 		logger.LegacyPrintf("service.backup", "[Backup] 保存备份记录失败: %v", err)
 	}
 }
 
-func (s *BackupService) createCompressedBackupFile(ctx context.Context) (string, int64, error) {
-	return s.createCompressedBackupFileWithScope(ctx, false)
-}
-
-func (s *BackupService) createCompressedBackupFileWithScope(ctx context.Context, compact bool) (string, int64, error) {
+func (s *BackupService) createCompressedBackupFile(ctx context.Context, compact bool) (string, int64, string, error) {
 	var dumpReader io.ReadCloser
 	var err error
 	if compact {
 		dumper, ok := s.dumper.(CompactDBDumper)
 		if !ok {
-			return "", 0, errors.New("database dumper does not support compact backups")
+			return "", 0, "", errors.New("database dumper does not support compact backups")
 		}
 		dumpReader, err = dumper.DumpCompact(ctx)
 	} else {
 		dumpReader, err = s.dumper.Dump(ctx)
 	}
 	if err != nil {
-		return "", 0, fmt.Errorf("pg_dump: %w", err)
+		return "", 0, "", fmt.Errorf("pg_dump: %w", err)
 	}
 	archive, err := os.CreateTemp("", "sub2api-backup-*.sql.gz")
 	if err != nil {
 		_ = dumpReader.Close()
-		return "", 0, fmt.Errorf("create backup archive: %w", err)
+		return "", 0, "", fmt.Errorf("create backup archive: %w", err)
 	}
 	archivePath := archive.Name()
 
-	gzWriter := gzip.NewWriter(archive)
+	hash := sha256.New()
+	gzWriter := gzip.NewWriter(io.MultiWriter(archive, hash))
 	_, copyErr := io.Copy(gzWriter, dumpReader)
 	if closeErr := gzWriter.Close(); copyErr == nil && closeErr != nil {
 		copyErr = closeErr
@@ -867,18 +867,18 @@ func (s *BackupService) createCompressedBackupFileWithScope(ctx context.Context,
 	}
 	if copyErr != nil {
 		_ = cleanupBackupFiles(archivePath)
-		return "", 0, fmt.Errorf("gzip/dump failed: %w", copyErr)
+		return "", 0, "", fmt.Errorf("gzip/dump failed: %w", copyErr)
 	}
 
 	info, err := os.Stat(archivePath)
 	if err != nil {
 		_ = cleanupBackupFiles(archivePath)
-		return "", 0, fmt.Errorf("stat backup archive: %w", err)
+		return "", 0, "", fmt.Errorf("stat backup archive: %w", err)
 	}
-	return archivePath, info.Size(), nil
+	return archivePath, info.Size(), hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func (s *BackupService) uploadBackupArchive(ctx context.Context, record *BackupRecord, objectStore BackupObjectStore, cfg *BackupS3Config, archivePath string) error {
+func (s *BackupService) uploadBackupPayload(ctx context.Context, record *BackupRecord, objectStore BackupObjectStore, cfg *BackupS3Config, archivePath string) error {
 	info, err := os.Stat(archivePath)
 	if err != nil {
 		return fmt.Errorf("stat backup archive: %w", err)
@@ -888,11 +888,8 @@ func (s *BackupService) uploadBackupArchive(ctx context.Context, record *BackupR
 		partSize = defaultBackupPartSizeBytes
 	}
 	if info.Size() <= partSize {
-		if _, err := objectStore.UploadFile(ctx, record.S3Key, archivePath, "application/gzip"); err != nil {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), backupObjectCleanupTimeout)
-			cleanupErr := deleteBackupObjectKeys(cleanupCtx, objectStore, record)
-			cleanupCancel()
-			return errors.Join(fmt.Errorf("backup upload: %w", err), cleanupErr)
+		if err := uploadBackupFile(ctx, objectStore, record.S3Key, archivePath, "application/gzip", info.Size()); err != nil {
+			return fmt.Errorf("backup upload: %w", err)
 		}
 		record.Parts = nil
 		return nil
@@ -928,13 +925,8 @@ func (s *BackupService) uploadBackupArchive(ctx context.Context, record *BackupR
 		return fmt.Errorf("save split backup plan: %w", err)
 	}
 	for i, part := range localParts {
-		if _, err := objectStore.UploadFile(ctx, record.Parts[i].S3Key, part.Path, "application/octet-stream"); err != nil {
-			// PUT 可能已经在对象存储端成功、但客户端因超时收到错误；
-			// 因此失败时清理整份分卷计划，而不只清理此前返回成功的卷。
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), backupObjectCleanupTimeout)
-			cleanupErr := deleteBackupObjectKeys(cleanupCtx, objectStore, record)
-			cleanupCancel()
-			return errors.Join(fmt.Errorf("upload backup part %d: %w", part.Index, err), cleanupErr)
+		if err := uploadBackupFile(ctx, objectStore, record.Parts[i].S3Key, part.Path, "application/octet-stream", part.SizeBytes); err != nil {
+			return fmt.Errorf("upload backup part %d: %w", part.Index, err)
 		}
 	}
 	return nil
@@ -1603,6 +1595,7 @@ func backupObjectKeys(record *BackupRecord) []string {
 		seen[key] = struct{}{}
 		keys = append(keys, key)
 	}
+	appendKey(record.ManifestKey)
 	appendKey(record.S3Key)
 	parts := append([]BackupPart(nil), record.Parts...)
 	sort.Slice(parts, func(i, j int) bool { return parts[i].Index < parts[j].Index })
@@ -1640,6 +1633,9 @@ func deleteBackupObjectKeys(ctx context.Context, objectStore BackupObjectStore, 
 	var errs []error
 	for _, key := range keys {
 		if deleteErr := objectStore.Delete(ctx, key); deleteErr != nil {
+			if key == record.ManifestKey {
+				return fmt.Errorf("withdraw backup manifest %q: %w", key, deleteErr)
+			}
 			errs = append(errs, fmt.Errorf("delete backup object %q: %w", key, deleteErr))
 		}
 	}

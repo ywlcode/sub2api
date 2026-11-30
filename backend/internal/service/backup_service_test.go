@@ -516,7 +516,8 @@ func TestBackupService_CreateBackup_Streaming(t *testing.T) {
 
 	// 验证 S3 上确实有文件
 	store.mu.Lock()
-	require.Len(t, store.objects, 1)
+	require.Contains(t, store.objects, record.ManifestKey)
+	require.Contains(t, store.objects, record.S3Key)
 	store.mu.Unlock()
 }
 
@@ -893,7 +894,8 @@ func TestBackupService_DeleteBackup(t *testing.T) {
 
 	// S3 中应有文件
 	store.mu.Lock()
-	require.Len(t, store.objects, 1)
+	require.Contains(t, store.objects, record.ManifestKey)
+	require.Contains(t, store.objects, record.S3Key)
 	store.mu.Unlock()
 
 	// 删除
