@@ -169,6 +169,9 @@ func NewAccountPerformanceService(repo AccountPerformanceRepository) *AccountPer
 	return &AccountPerformanceService{Repo: repo}
 }
 func (s *AccountPerformanceService) Start() {
+	if s == nil || s.Repo == nil {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.wg.Add(1)
@@ -188,6 +191,9 @@ func (s *AccountPerformanceService) Start() {
 	}()
 }
 func (s *AccountPerformanceService) Stop() {
+	if s == nil {
+		return
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -265,7 +271,8 @@ func (s *SchedulerSnapshotService) filterPerformanceAccounts(ctx context.Context
 	}
 	out := make([]Account, 0, len(accounts))
 	for _, a := range accounts {
-		if !a.PerformancePaused && !paused[a.ID] {
+		if !paused[a.ID] {
+			a.PerformancePaused = false
 			out = append(out, a)
 		}
 	}
@@ -291,7 +298,7 @@ func (s *SchedulerSnapshotService) markPerformanceAccounts(ctx context.Context, 
 	for id, a := range accounts {
 		if a != nil {
 			copy := *a
-			copy.PerformancePaused = copy.PerformancePaused || paused[id]
+			copy.PerformancePaused = paused[id]
 			out[id] = &copy
 		}
 	}

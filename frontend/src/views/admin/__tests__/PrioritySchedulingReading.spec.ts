@@ -7,12 +7,12 @@ describe('priority performance reading lifecycle', () => {
     render(); await flushPromises()
     const pager=wrapper!.getComponent('[data-testid="candidate-pagination"]')
     pager.vm.$emit('update:pageSize',10);pager.vm.$emit('update:page',3);await flushPromises()
-    await wrapper!.get('[data-testid="target_tps"]').setValue(45)
+    await wrapper!.get('[data-testid="window_minutes"]').setValue(45)
     await vi.advanceTimersByTimeAsync(30000);await flushPromises()
     expect(reads()).toHaveLength(2)
     expect(pager.props()).toMatchObject({page:3,pageSize:10})
     expect(wrapper!.get('[data-testid="candidate-table"]').text()).toContain('Fixture 21')
-    expect((wrapper!.vm as any).draft.target_tps).toBe(45)
+    expect((wrapper!.vm as any).draft.window_minutes).toBe(45)
   })
 
   it('retains rows through pending reads and reports stale data on failure, then recovers', async () => {
@@ -22,9 +22,9 @@ describe('priority performance reading lifecycle', () => {
     expect(wrapper!.get('[data-testid="candidate-table"]').text()).toContain('Fixture 1')
     pending.reject(Error('fixture unavailable'));await refresh;await flushPromises()
     expect(wrapper!.get('[data-testid="candidate-status"]').text()).toContain('priorityScheduling.reading.stale')
-    expect(wrapper!.get('[data-testid="candidate-table"]').text()).toContain('accountPerformance.unavailable')
+    expect(wrapper!.get('[data-testid="candidate-table"]').text()).toContain('Fixture 1')
     await (wrapper!.vm as any).refresh();await flushPromises()
-    expect(wrapper!.get('[data-testid="candidate-table"]').text()).toContain('25.0 t/s')
+    expect(wrapper!.get('[data-testid="candidate-table"]').text()).toContain('75.0')
   })
 
   it('does not overlap a slow read or restart polling after unmount', async () => {

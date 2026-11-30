@@ -48,7 +48,7 @@ func TestSiteRequestPolicyDependenciesAndQuality(t *testing.T) {
 	require.Equal(t, 2.75, sCfg.RequestBilling().MinimumBalanceReserve)
 	var paused bool
 	require.NoError(t, replica.QueryRow(`SELECT NOT schedulable FROM accounts WHERE id=$1`, a.ID).Scan(&paused))
-	require.True(t, paused)
+	require.False(t, paused, "retired monitor rows must not pause replica accounts")
 	var count int
 	require.NoError(t, replica.QueryRow(`SELECT count(*) FROM tls_fingerprint_profiles WHERE id=$1`, profile).Scan(&count))
 	require.Equal(t, 1, count)
@@ -59,17 +59,16 @@ func TestSiteRequestPolicyDependenciesAndQuality(t *testing.T) {
 	require.NoError(t, err)
 	localSignals, err := newUsageLogRepositoryWithSQL(nil, replica).ReadPrioritySchedulingSignals(ctx, q)
 	require.NoError(t, err)
-	require.Equal(t, 1, mainSignals[a.ID].Performance.QualitySamples)
-	require.Equal(t, mainSignals[a.ID].Performance.DegradationPercent, localSignals[a.ID].Performance.DegradationPercent)
-	require.Equal(t, mainSignals[a.ID].Performance.QualitySamples, localSignals[a.ID].Performance.QualitySamples)
-	// Latest pause decision is separate from the account's ordinary scheduling flag.
-	_, err = db.Exec(`UPDATE account_performance_monitors SET paused=false WHERE account_id=$1`, a.ID)
+	require.Nil(t, mainSignals[a.ID].Performance)
+	require.Nil(t, localSignals[a.ID].Performance)
+	// Independent AI Ops pauses still project to both old and current replicas.
+	_, err = db.Exec(`INSERT INTO ai_ops_controls(account_id,ai_paused) VALUES($1,true)`, a.ID)
 	require.NoError(t, err)
 	snap, err = primary.Export(ctx, peer, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, local.Install(ctx, site.SyncResponse{Full: true, PrimaryID: "main", Version: "2", Rows: snap.Rows}))
 	require.NoError(t, replica.QueryRow(`SELECT NOT schedulable FROM accounts WHERE id=$1`, a.ID).Scan(&paused))
-	require.False(t, paused)
+	require.True(t, paused, "AI Ops authority must remain effective")
 
 	// Random TLS selection needs the primary's full template set, not a dangling -1 reference.
 	_, err = db.Exec(`INSERT INTO tls_fingerprint_profiles(name) VALUES($1)`, uuid.NewString())

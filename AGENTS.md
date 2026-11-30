@@ -2,6 +2,8 @@
 
 本文件适用于本仓库。执行上游 cherry-pick 集成、测试或发布前，阅读 [分支维护与发布](deploy/DEV_YWLCODE.md)、[主从站说明](deploy/SITES.md) 和 [部署入口](deploy/README.md)。`dev-ywlcode` 只从 `upstream/production` 挑选审查通过的功能和修复并 cherry-pick；不 rebase，也不把整条 production 合并进来。用户在当前会话中明确给出的操作范围和要求优先；请求分析、修改文档或准备镜像，不代表已经要求切换生产服务。
 
+“性能 · 近15分钟”、账号性能阈值监控和 VIP 自动垫付已按用户要求停用。后续移植不得重新接入这些页面、轮询、采样、评估或垫付任务；保留历史账务及独立 AI Ops 暂停，具体范围见 [可选功能停用记录](docs/retired-optional-features.md)。
+
 ## 主从站职责
 
 | 节点 | 模式 | 职责 |

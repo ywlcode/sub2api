@@ -1,50 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
-import { client as apiClient, settle as flushPromises, analysis, config, deferred, overrideGet, performance, render, wrapper } from './prioritySchedulingFixture'
+import { client as apiClient, settle as flushPromises, analysis, config, deferred, overrideGet, render, wrapper } from './prioritySchedulingFixture'
 import AccountPerformanceCell from '@/components/account/AccountPerformanceCell.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
 import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 
 describe('priority scheduling shares account performance', () => {
-  it('renders the existing component and the exact evidence used by the server score', async () => {
+  it('retains priority and financial rows without rendering retired performance evidence', async () => {
     render(); await flushPromises()
-    const cells=wrapper!.findAllComponents(AccountPerformanceCell)
-    expect(cells).toHaveLength(3)
-    expect(cells[0]!.props('metrics')).toEqual(performance())
-    expect(cells[0]!.props('canConfigure')).toBe(false)
-    expect(cells[0]!.get('[data-metric="tps"]').text()).toContain('25.0 t/s')
-    expect(cells[0]!.get('[data-metric="degradation"]').text()).toContain('5.0%')
-    expect(cells[0]!.get('[data-metric="ttft"]').text()).toContain('4.00s')
-    expect(cells[0]!.get('[data-metric="cache"]').text()).toContain('86.8%')
-    expect(cells[0]!.get('[data-metric="upstream"]').text()).toContain('0.5%')
-    expect(cells[0]!.get('[data-metric="upstream"]').text()).toContain('accountPerformance.localSample')
+    expect(wrapper!.findAllComponents(AccountPerformanceCell)).toHaveLength(0)
     expect(wrapper!.get('[data-testid="candidate-table"]').text()).toContain('75.0')
     expect(wrapper!.find('[data-testid="latency-panel"]').exists()).toBe(false)
     expect(apiClient.put).not.toHaveBeenCalled(); expect(apiClient.post).not.toHaveBeenCalled()
-  })
-
-  it.each([undefined,null,NaN])('keeps missing or invalid metrics unknown: %s', async invalid => {
-    overrideGet((url,options) => {
-      if(url!=='/admin/priority-scheduling/analysis')return
-      const data=analysis(options.params,1)
-      const m=data.snapshot.candidates[0]!.performance!
-      m.avg_tps=invalid as any; m.avg_ttft_ms=invalid as any; m.degradation_percent=invalid as any
-      m.upstream_error=undefined; m.avg_cache_percent=invalid as any
-      return {data}
-    })
-    render(); await flushPromises()
-    const cell=wrapper!.getComponent(AccountPerformanceCell)
-    for(const name of ['tps','ttft','degradation','cache','upstream'])expect(cell.get(`[data-metric="${name}"]`).text()).toContain('accountPerformance.uncollected')
-  })
-
-  it('distinguishes a measured zero error rate from missing samples', async () => {
-    overrideGet((url,options) => {
-      if(url!=='/admin/priority-scheduling/analysis')return
-      const data=analysis(options.params,1); data.snapshot.candidates[0]!.performance!.upstream_error!.failures=0
-      data.snapshot.candidates[0]!.performance!.upstream_error!.percent=0
-      return {data}
-    })
-    render(); await flushPromises()
-    expect(wrapper!.getComponent(AccountPerformanceCell).get('[data-metric="upstream"]').text()).toContain('0.0%')
   })
 
   it('keeps sticky clearing explicit and scoped to the reviewed actual selection', async () => {
@@ -97,29 +63,14 @@ describe('priority scheduling shares account performance', () => {
 })
 
 
-describe('priority cache weight', () => {
-  it('defaults an old response to zero and persists cache weight in every mode', async () => {
-    render(); await flushPromises()
-    const weight = wrapper!.get<HTMLInputElement>('[data-testid="cache-weight"]')
-    expect(weight.element.value).toBe('0')
-    for (const mode of ['balanced', 'experience', 'profit', 'custom']) {
-      await wrapper!.get('[data-testid="mode"]').setValue(mode)
-      await weight.setValue('25.5')
-      await wrapper!.get('form').trigger('submit')
-      await flushPromises()
-      expect(apiClient.put).toHaveBeenLastCalledWith('/admin/priority-scheduling/config', expect.objectContaining({mode,cache_weight:25.5}))
-    }
-    await weight.setValue('0')
-    await wrapper!.get('form').trigger('submit'); await flushPromises()
-    expect(apiClient.put).toHaveBeenLastCalledWith('/admin/priority-scheduling/config', expect.objectContaining({cache_weight:0}))
-  })
-
-  it('loads a saved weight and keeps header and field notices on the same ID', async () => {
+describe('retired priority performance controls', () => {
+  it('keeps saved legacy settings from restoring removed controls or notices', async () => {
     overrideGet(url => url === '/admin/priority-scheduling/config' ? { data: {...config,cache_weight:40} } : undefined)
     render(); await flushPromises()
-    expect(wrapper!.get<HTMLInputElement>('[data-testid="cache-weight"]').element.value).toBe('40')
-    const badges = wrapper!.findAllComponents(NewFeatureBadge).filter(b => b.props('noticeId') === NEW_FEATURE_NOTICES.priorityCacheWeight)
-    expect(badges).toHaveLength(2)
+    for (const id of ['cache-weight', 'target_tps', 'target_ttft_ms', 'min_quality_percent', 'error-rate-weight', 'latency-penalty-mode']) {
+      expect(wrapper!.find(`[data-testid="${id}"]`).exists()).toBe(false)
+    }
+    expect(wrapper!.findAllComponents(NewFeatureBadge).filter(b => b.props('noticeId') === NEW_FEATURE_NOTICES.priorityCacheWeight)).toHaveLength(0)
     expect(apiClient.put).not.toHaveBeenCalled()
   })
 })

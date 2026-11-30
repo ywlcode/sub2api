@@ -9,9 +9,9 @@ import (
 
 const retention = 24 * time.Hour
 
-// Default is shared by the real HTTP writer and batched account reader.
-// Restarting resets evidence; no cluster-wide completeness is implied.
-var Default = NewStore(65536, time.Now())
+// This branch no longer collects account-performance response samples. Keep an
+// inert store for legacy readers without allocating the 65,536-entry ring.
+var Default = &Store{observedSince: time.Now()}
 
 type Evidence struct {
 	RateLimited    int64     `json:"rate_limited"`
@@ -42,7 +42,7 @@ func NewStore(capacity int, started time.Time) *Store {
 // Record accepts HTTP response headers. Local admission, cancellation and
 // transport errors without a response are not HTTP response samples.
 func (s *Store) Record(account int64, status int, at time.Time) {
-	if account <= 0 || status < 200 || status > 599 {
+	if len(s.samples) == 0 || account <= 0 || status < 200 || status > 599 {
 		return
 	}
 	s.mu.Lock()

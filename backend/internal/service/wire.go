@@ -57,10 +57,9 @@ func ProvideEmailQueueService(emailService *EmailService) *EmailQueueService {
 	return NewEmailQueueService(emailService, 3)
 }
 
-func ProvideAutoCreditEmailWorker(repo AutoCreditEmailOutboxRepository, mail *NotificationEmailService, cfg *config.Config) *AutoCreditEmailWorker {
-	w := NewAutoCreditEmailWorker(repo, mail)
-	startBackgroundService(cfg, w)
-	return w
+// Retained for cleanup compatibility; VIP advances no longer run in this branch.
+func ProvideAutoCreditEmailWorker() *AutoCreditEmailWorker {
+	return NewAutoCreditEmailWorker(nil, nil)
 }
 
 // ProvideAuthService wires the optional captcha providers into AuthService while
@@ -541,6 +540,7 @@ func ProvideDeferredService(accountRepo AccountRepository, timingWheel *TimingWh
 // ProvideConcurrencyService creates ConcurrencyService and starts slot cleanup worker.
 func ProvideConcurrencyService(cache ConcurrencyCache, accountRepo AccountRepository, cfg *config.Config, snapshot *SchedulerSnapshotService) *ConcurrencyService {
 	svc := NewConcurrencyService(cache)
+	// This reader now checks only the independent AI Ops pause authority.
 	svc.performancePauses, _ = accountRepo.(PerformancePauseReader)
 	if snapshot != nil && snapshot.localSnapshotReader != nil {
 		svc.performancePauses = localPerformancePauseReader{reader: snapshot.localSnapshotReader}
@@ -1021,7 +1021,6 @@ func ProvideAPIKeyService(
 	billingCacheService *BillingCacheService,
 	concurrencyService *ConcurrencyService,
 	authority RegionalAuthAuthority,
-	autoCredit AutoCreditRepository,
 ) (*APIKeyService, error) {
 	svc := NewAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, userGroupRateRepo, cache, cfg)
 	svc.SetRateLimitCacheInvalidator(billingCacheService)
@@ -1045,9 +1044,6 @@ func ProvideAPIKeyService(
 			svc.localAuth = reader
 		}
 	}
-	if cfg.RunsBackgroundJobs() {
-		svc.SetAutoCredit(autoCredit, billingCacheService)
-	}
 	return svc, nil
 }
 
@@ -1057,9 +1053,9 @@ func ProvideAPIKeyServiceWithGroupProtection(
 	userSubRepo UserSubscriptionRepository, userGroupRateRepo UserGroupRateRepository,
 	cache APIKeyCache, cfg *config.Config, billingCacheService *BillingCacheService,
 	concurrencyService *ConcurrencyService, authority RegionalAuthAuthority,
-	autoCredit AutoCreditRepository, protection *GroupAntiDistillationService,
+	protection *GroupAntiDistillationService,
 ) (*APIKeyService, error) {
-	svc, err := ProvideAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, userGroupRateRepo, cache, cfg, billingCacheService, concurrencyService, authority, autoCredit)
+	svc, err := ProvideAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, userGroupRateRepo, cache, cfg, billingCacheService, concurrencyService, authority)
 	if err == nil {
 		svc.groupAntiDistillation = protection
 	}
@@ -1401,14 +1397,9 @@ func ProvideContentModerationService(accounts AccountRepository, settings Settin
 	return s
 }
 
-func ProvideAccountPerformanceService(repo AccountPerformanceRepository, cfg *config.Config) *AccountPerformanceService {
-	s := NewAccountPerformanceService(repo)
-	// The publisher may also configure a regional file. Runtime role already
-	// excludes subscriber gateways; the control plane must keep evaluating.
-	if cfg.RunsBackgroundJobs() {
-		s.Start()
-	}
-	return s
+func ProvideAccountPerformanceService() *AccountPerformanceService {
+	// Keep the legacy types for stored history, without a repository or evaluator.
+	return NewAccountPerformanceService(nil)
 }
 
 func ProvideUsageService(repo UsageLogRepository, users UserRepository, client *dbent.Client, invalidator APIKeyAuthCacheInvalidator, phaseCache *UsageRequestPhaseCache) *UsageService {

@@ -158,8 +158,7 @@ const aiOpsAccountsSQL = `SELECT a.id,a.ai_ops_revision,a.concurrency,a.load_fac
  OR COALESCE(a.extra,'{}') ? 'quality_model_isolation' OR COALESCE(a.extra,'{}') ? 'openai_two_fa_admission'
  OR a.parent_account_id IS NOT NULL
  OR EXISTS(SELECT 1 FROM scheduled_test_plans q WHERE q.account_id=a.id AND q.pelican_config->'quality' IS NOT NULL)
- OR EXISTS(SELECT 1 FROM account_schedulable_timers t WHERE t.account_id=a.id AND t.status='pending')
- OR EXISTS(SELECT 1 FROM account_performance_monitors m WHERE m.account_id=a.id AND (m.paused OR m.config->>'enabled'='true'))),
+ OR EXISTS(SELECT 1 FROM account_schedulable_timers t WHERE t.account_id=a.id AND t.status='pending')),
  COALESCE(c.ai_paused,false),COALESCE(c.revision,0),COALESCE(c.owner_action_id::text,''),
  COALESCE((SELECT array_agg(ag.group_id ORDER BY ag.group_id) FROM account_groups ag JOIN groups g ON g.id=ag.group_id WHERE ag.account_id=a.id AND g.deleted_at IS NULL),'{}'),
  md5(COALESCE(a.credentials->>'chatgpt_account_id',a.credentials->>'organization_id',a.credentials->>'base_url','')||'|'||COALESCE(a.platform,'')||'|'||COALESCE(a.type,'')),

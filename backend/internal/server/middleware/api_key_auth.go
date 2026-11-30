@@ -111,11 +111,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		// ── 2. 验证 Key 存在 ─────────────────────────────────────────
 
-		lookup := apiKeyService.GetByKey
-		if c.GetBool("auto_credit.attempted") {
-			lookup = apiKeyService.GetByKeyUncached
-		}
-		apiKey, err := lookup(c.Request.Context(), apiKeyString)
+		apiKey, err := apiKeyService.GetByKey(c.Request.Context(), apiKeyString)
 		if err != nil {
 			if errors.Is(err, service.ErrUserNotFound) {
 				AbortWithError(c, 401, "USER_NOT_FOUND", "User associated with API key not found")
@@ -317,18 +313,6 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			} else {
 				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
 				if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
-					if !c.GetBool("auto_credit.attempted") {
-						c.Set("auto_credit.attempted", true)
-						recovered, recoveryErr := apiKeyService.RecoverAutoCreditAdmission(c.Request.Context(), apiKey)
-						if recoveryErr != nil {
-							AbortWithError(c, 503, "AUTO_CREDIT_UNAVAILABLE", "Credit authorization unavailable")
-							return
-						}
-						if recovered {
-							authenticate(c)
-							return
-						}
-					}
 					apiKeyService.NotifyBalanceRejected(apiKey.User)
 					AbortWithError(c, 403, "INSUFFICIENT_BALANCE", service.InsufficientUserBalanceMessage)
 					return

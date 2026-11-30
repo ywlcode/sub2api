@@ -378,7 +378,18 @@ func (s *SiteStore) refreshProjection(ctx context.Context, tx *sql.Tx, p site.Pe
 	}
 	changed := false
 	for _, t := range s.tables {
-		if siteLegacySchemas[s.projectionSchema(p)] && t.name == "account_performance_monitors" {
+		if t.name == "account_performance_monitors" {
+			if !full && len(dirty[t.name]) == 0 {
+				continue
+			}
+			// Keep the wire contract recognizable to old peers, but retire all
+			// previously published monitor rows without querying the monitor table.
+			result, err := tx.ExecContext(ctx, `UPDATE site_export_rows SET value=NULL,revision=$2 WHERE node_id=$1 AND table_name=$3 AND value IS NOT NULL`, p.ID, revision, t.name)
+			if err != nil {
+				return false, err
+			}
+			n, _ := result.RowsAffected()
+			changed = changed || n > 0
 			continue
 		}
 		keys := dirty[t.name]
@@ -424,7 +435,7 @@ func (s *SiteStore) refreshProjection(ctx context.Context, tx *sql.Tx, p site.Pe
 			projection += ` || jsonb_build_object('context_token_limit',t.context_token_limit)`
 		}
 		if t.name == "accounts" {
-			projection += ` || jsonb_build_object('schedulable',t.schedulable AND NOT EXISTS(SELECT 1 FROM account_performance_monitors m WHERE m.account_id=t.id AND m.paused) AND NOT EXISTS(SELECT 1 FROM ai_ops_controls a WHERE a.account_id=t.id AND a.ai_paused))`
+			projection += ` || jsonb_build_object('schedulable',t.schedulable AND NOT EXISTS(SELECT 1 FROM ai_ops_controls a WHERE a.account_id=t.id AND a.ai_paused))`
 			if legacyPricingUnsupported {
 				projection += ` || CASE WHEN t.platform='openai' THEN jsonb_build_object('schedulable',false,'extra',COALESCE(t.extra,'{}'::jsonb)||'{"site_secondary_enabled":false}'::jsonb) ELSE '{}'::jsonb END`
 			}

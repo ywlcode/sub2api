@@ -4,6 +4,8 @@ This directory contains files for deploying Sub2API on Linux servers and Apple-s
 
 用量看板的小时汇总初始化、缺口回退和定期清理见[用量查询运维](USAGE_REPORTS.md)。
 
+账号性能展示、阈值监控及 VIP 自动垫付已停用，迁移与缓存行为见 [可选功能停用记录](../docs/retired-optional-features.md)。
+
 主站和独立站各自生成 Excel 并按月发给运维邮箱，安装与对账口径见[使用月报](monthly-usage/README.md)。
 
 网页注册额度、登录失败封禁及可信代理升级要求见 [网页认证 IP 防护](AUTH_IP_GUARD.md)。

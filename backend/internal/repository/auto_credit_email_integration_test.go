@@ -72,7 +72,7 @@ func TestVipCreditEmailCommittedLedger(t *testing.T) {
 	cmd := &service.UsageBillingCommand{RequestID: fmt.Sprintf("email-debit-%d", uid), APIKeyID: key, UserID: uid, BalanceCost: 290}
 	applied, err := NewUsageBillingRepository(nil, db).Apply(ctx, cmd)
 	require.NoError(t, err)
-	require.True(t, applied.AutoCreditIssued == false, "cap must still block second 300 credit while 300 pending")
+	require.False(t, applied.AutoCreditIssued, "ordinary debits cannot issue retired credit")
 	state, err := repo.Get(ctx, uid, "all")
 	require.NoError(t, err)
 	_, err = repo.Settle(ctx, uid, state.Entries[0].ID, uid)
@@ -81,10 +81,10 @@ func TestVipCreditEmailCommittedLedger(t *testing.T) {
 	cmd.BalanceCost = 1
 	applied, err = NewUsageBillingRepository(nil, db).Apply(ctx, cmd)
 	require.NoError(t, err)
-	require.True(t, applied.AutoCreditIssued)
+	require.False(t, applied.AutoCreditIssued)
 	applied, err = NewUsageBillingRepository(nil, db).Apply(ctx, cmd)
 	require.NoError(t, err)
 	require.False(t, applied.Applied)
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM auto_credit_email_outbox o JOIN auto_credit_ledger l ON l.id=o.ledger_id WHERE l.user_id=$1`, uid).Scan(&count))
-	require.Equal(t, 2, count, "real debit and duplicate request must retain one receipt per ledger")
+	require.Equal(t, 1, count, "ordinary and duplicate debits retain only the historical receipt")
 }

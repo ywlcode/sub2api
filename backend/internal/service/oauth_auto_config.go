@@ -547,7 +547,6 @@ func (s *AccountOpsService) AutoConfigBlocked() bool { return s.autoBlocked.Load
 func (s *AccountOpsService) runAutoConfig(ctx context.Context) {
 	defer s.wg.Done()
 	s.refreshAutoConfig(ctx)
-	s.evaluateOAuthDegradation(ctx)
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -558,7 +557,6 @@ func (s *AccountOpsService) runAutoConfig(ctx context.Context) {
 			s.processConcurrencyResult(r)
 		case <-ticker.C:
 			s.refreshAutoConfig(ctx)
-			s.evaluateOAuthDegradation(ctx)
 		}
 	}
 }

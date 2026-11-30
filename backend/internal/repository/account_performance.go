@@ -236,7 +236,31 @@ func (r *accountPerformanceRepository) Paused(ctx context.Context, ids []int64) 
 	return performancePaused(ctx, r.db, ids)
 }
 func (r *accountRepository) PerformancePaused(ctx context.Context, ids []int64) (map[int64]bool, error) {
-	return performancePaused(ctx, r.sql, ids)
+	return aiOpsPaused(ctx, r.sql, ids)
+}
+
+// The legacy interface name is retained for scheduler callers. Retired
+// performance monitors must not be queried or block ordinary scheduling.
+func aiOpsPaused(ctx context.Context, db sqlExecutor, ids []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, `SELECT account_id FROM ai_ops_controls WHERE ai_paused AND account_id=ANY($1)`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 func (r *accountPerformanceRepository) Save(ctx context.Context, id int64, c service.PerformanceConfig, revision, actor int64) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

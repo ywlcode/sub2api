@@ -664,16 +664,13 @@ describe('admin UsersView', () => {
     expect(wrapper.find('[data-test="bulk-edit-limits"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="selected-keys"]').text()).toBe('')
   })
-  it('opens the same credit dialog from actions and visible outstanding debt with a shared notice', async () => {
+  it('hides retired VIP controls even when an older response includes debt', async () => {
     listUsers.mockResolvedValue({ items: [createAdminUser({ auto_credit_outstanding: '5.00000001' })], total: 1, page: 1, page_size: 20, pages: 1 })
     const wrapper = mountBulkDeleteView(); await flushPromises()
-    const action = wrapper.get('[data-test="actions-42"]').findAll('button').find(b => b.text() === 'autoCredit.title')
-    expect(action).toBeTruthy(); await action!.trigger('click')
-    expect(wrapper.get('[data-test="credit-dialog"]').text()).toBe('42')
-    const debt = wrapper.get('[data-test="balance-42"]').findAll('button').find(b => b.text() === 'autoCredit.debt')
-    expect(debt).toBeTruthy(); await debt!.trigger('click')
-    expect(wrapper.get('[data-test="credit-dialog"]').text()).toBe('42')
-    expect(wrapper.findAll('[data-notice="vip-auto-credit-initial-announcement"]')).toHaveLength(2)
+    expect(wrapper.get('[data-test="actions-42"]').text()).not.toContain('autoCredit.title')
+    expect(wrapper.get('[data-test="balance-42"]').text()).not.toContain('autoCredit.debt')
+    expect(wrapper.find('[data-test="credit-dialog"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-notice="vip-auto-credit-initial-announcement"]')).toHaveLength(0)
     wrapper.unmount()
   })
 

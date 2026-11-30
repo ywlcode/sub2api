@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,16 +78,17 @@ func TestAccountPerformanceRegionalExportChecksPauseAndFailsClosed(t *testing.T)
 	require.Nil(t, payload, "failed authority must never refresh regional permission")
 }
 
-func TestAccountPerformanceSnapshotPauseCannotBeClearedByEmptyAuthority(t *testing.T) {
+func TestRetiredSnapshotPauseIsClearedByCurrentAuthority(t *testing.T) {
 	r := &performanceAccountRepoStub{paused: map[int64]bool{}}
 	s := NewSchedulerSnapshotService(nil, nil, r, nil, nil)
 	a := &Account{ID: 1, Status: StatusActive, Schedulable: true, PerformancePaused: true}
 	got, err := s.markPerformanceAccounts(context.Background(), map[int64]*Account{1: a})
 	require.NoError(t, err)
-	require.True(t, got[1].PerformancePaused)
+	require.False(t, got[1].PerformancePaused)
 	filtered, err := s.filterPerformanceAccounts(context.Background(), []Account{*a})
 	require.NoError(t, err)
-	require.Empty(t, filtered)
+	require.Len(t, filtered, 1)
+	require.False(t, filtered[0].PerformancePaused)
 }
 
 func TestAccountPerformanceRegionalSlotUsesLocalAuthority(t *testing.T) {
@@ -115,24 +115,10 @@ func TestAccountPerformanceRegionalSlotUsesLocalAuthority(t *testing.T) {
 	require.Nil(t, got)
 }
 
-type performanceStartupRepo struct {
-	AccountPerformanceRepository
-	called chan struct{}
-}
-
-func (r *performanceStartupRepo) EnabledIDs(context.Context) ([]int64, error) {
-	r.called <- struct{}{}
-	return nil, nil
-}
-
-func TestAccountPerformancePublisherStillEvaluates(t *testing.T) {
-	r := &performanceStartupRepo{called: make(chan struct{}, 1)}
-	cfg := &config.Config{Runtime: config.RuntimeConfig{Role: config.RuntimeRoleFull, RegionalSchedulerFile: "publisher-config"}}
-	s := ProvideAccountPerformanceService(r, cfg)
+func TestAccountPerformanceProviderRemainsDormant(t *testing.T) {
+	s := ProvideAccountPerformanceService()
 	defer s.Stop()
-	select {
-	case <-r.called:
-	case <-time.After(time.Second):
-		t.Fatal("regional publisher must retain the control-plane evaluator")
-	}
+	s.Start()
+	require.Nil(t, s.Repo)
+	require.Nil(t, s.cancel, "retired monitoring must not create a background evaluator")
 }

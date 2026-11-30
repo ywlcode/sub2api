@@ -16,7 +16,8 @@ const (
 	apiKeyRateLimitKeyPrefix   = "apikey:ratelimit:"
 	apiKeyRateLimitDuration    = 24 * time.Hour
 	apiKeyCreateCountKeyPrefix = "apikey:create_count:"
-	apiKeyAuthCachePrefix      = "apikey:auth:"
+	// Cold-start user balance snapshots after retiring VIP admission recovery.
+	apiKeyAuthCachePrefix      = "apikey:auth:credit-disabled-v1:"
 	authCacheInvalidateChannel = "auth:cache:invalidate"
 	authCacheSubscriberIdle    = 5 * time.Second
 	authCacheSubscriberProbe   = 2 * time.Second

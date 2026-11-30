@@ -36,8 +36,7 @@ func (s *OpenAIGatewayService) reuseRecheckedOpenAIAccount(ctx context.Context, 
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	// GetAccount normally reapplies this live authority check after decoding
-	// Redis. Preserve it while using the complete, newer DB account instead.
+	// Keep the independent AI Ops authority check when reusing a DB account.
 	accounts, err := s.schedulerSnapshot.markPerformanceAccounts(ctx, map[int64]*Account{account.ID: account})
 	if err != nil {
 		return nil, true, err
@@ -46,8 +45,8 @@ func (s *OpenAIGatewayService) reuseRecheckedOpenAIAccount(ctx context.Context, 
 	if hydrated == nil || !hydrated.IsSchedulable() {
 		return nil, true, fmt.Errorf("%w: selected account %d is no longer schedulable", ErrNoAvailableAccounts, account.ID)
 	}
-	// A non-batch path can hydrate twice in this same selection. The owned
-	// copy still contains the verified DB configuration; recheck pause again.
+	// A non-batch path can hydrate twice in this same selection. Reuse the
+	// complete DB account while preserving ordinary scheduling eligibility.
 	reuse.accounts[hydrated] = struct{}{}
 	return hydrated, true, nil
 }

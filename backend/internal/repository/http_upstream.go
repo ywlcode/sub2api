@@ -505,9 +505,7 @@ func httpClientWithGrokAccessDeniedFallback(client *http.Client) *http.Client {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	// Observe each physical RoundTrip before the compatibility fallback so
-	// a rejected send followed by a successful retry remains two samples.
-	clone.Transport = &grokAccessDeniedFallbackTransport{base: &accountResponseTransport{base: base}}
+	clone.Transport = &grokAccessDeniedFallbackTransport{base: base}
 	return &clone
 }
 

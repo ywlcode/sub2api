@@ -1,5 +1,7 @@
 # VIP auto credit
 
+> 当前 `dev-ywlcode` 已停用 VIP 自动垫付。页面、管理路由、扣费与准入触发、缓存恢复和邮件任务均已断开，历史账务保留。下文为历史实现说明；当前行为及升级迁移见 [停用记录](retired-optional-features.md)。
+
 Auto credit is an administrator-authorized advance recorded as a receivable,
 not a channel payment. It never creates paid orders or changes total_recharged.
 The administrator's user balance history also includes every issued advance,

@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	billingBalanceKeyPrefix   = "billing:balance:"
+	// Do not reuse balances left by retired VIP credit/cache workers on upgrade.
+	billingBalanceKeyPrefix   = "billing:balance:v2:"
 	billingSubKeyPrefix       = "billing:sub:"
 	billingRateLimitKeyPrefix = "apikey:rate:"
 	subCacheInvalidateChannel = "subscription:cache:invalidate"

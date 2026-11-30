@@ -127,11 +127,6 @@ func (s *SiteStore) importEvent(ctx context.Context, tx *sql.Tx, p site.Peer, ev
 					return nil, err
 				}
 				appliedResult := service.UsageBillingApplyResult{Applied: true, APIKeyQuotaExhausted: c.APIKeyQuotaCost > 0}
-				if c.BalanceCost > 0 {
-					if err = advanceAutoCreditAfterDebit(ctx, tx, c, &appliedResult); err != nil {
-						return nil, err
-					}
-				}
 				if err = insertUsageBillingQuote(ctx, tx, c); err != nil {
 					return nil, err
 				}

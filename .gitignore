@@ -188,6 +188,7 @@ docs/*
 !docs/codex-credits.md
 !docs/account-token-guard.md
 !docs/priority-scheduling.md
+!docs/retired-optional-features.md
 !docs/scheduler-publication-contention.md
 !docs/api-key-health-breaker.md
 !docs/account-request-gzip.md

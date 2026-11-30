@@ -216,16 +216,14 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
-  it('refreshes performance evidence every 30 seconds independently of unchanged list ETags', async () => {
+  it('does not poll retired performance metrics on mount or refresh intervals', async () => {
     vi.useFakeTimers()
     const wrapper = mountView()
     await flushPromises()
-    expect(getPerformance).toHaveBeenCalledWith([42], expect.any(AbortSignal))
-    getPerformance.mockClear()
-    await vi.advanceTimersByTimeAsync(30_000)
+    expect(getPerformance).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(90_000)
     await flushPromises()
-    expect(getPerformance).toHaveBeenCalledTimes(1)
-    expect(getPerformance).toHaveBeenCalledWith([42], expect.any(AbortSignal))
+    expect(getPerformance).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

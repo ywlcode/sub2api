@@ -29,7 +29,7 @@ func TestOpenAITurnAdmissionReadTransaction(t *testing.T) {
 			} else {
 				query.WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable"}).
 					AddRow(7, "openai", "oauth", "active", true))
-				paused := mock.ExpectQuery(`SELECT account_id FROM account_performance_monitors WHERE paused AND account_id=ANY\(\$1\) UNION SELECT account_id FROM ai_ops_controls WHERE ai_paused AND account_id=ANY\(\$1\)`).WithArgs("{7}")
+				paused := mock.ExpectQuery(`SELECT account_id FROM ai_ops_controls WHERE ai_paused AND account_id=ANY\(\$1\)`).WithArgs("{7}")
 				if failure == "paused" {
 					paused.WillReturnError(errors.New("pause read failed"))
 					mock.ExpectRollback()
@@ -76,7 +76,7 @@ func TestOpenAITurnAdmissionLoadsOnlyMembershipAndModelRestrictions(t *testing.T
 	mock.ExpectQuery(`SELECT .* FROM "accounts"`).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable"}).
 			AddRow(7, "openai", "oauth", "active", true))
-	mock.ExpectQuery(`SELECT account_id FROM account_performance_monitors WHERE paused AND account_id=ANY\(\$1\) UNION SELECT account_id FROM ai_ops_controls WHERE ai_paused AND account_id=ANY\(\$1\)`).WithArgs("{7}").
+	mock.ExpectQuery(`SELECT account_id FROM ai_ops_controls WHERE ai_paused AND account_id=ANY\(\$1\)`).WithArgs("{7}").
 		WillReturnRows(sqlmock.NewRows([]string{"account_id"}))
 	mock.ExpectQuery(`SELECT .* FROM "account_groups"`).
 		WillReturnRows(sqlmock.NewRows([]string{"account_id", "group_id", "priority", "allowed_models"}).
@@ -109,7 +109,7 @@ func TestOpenAITurnAdmissionPreservesIndependentPause(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM "accounts"`).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable"}).
 			AddRow(7, "openai", "oauth", "active", true))
-	mock.ExpectQuery(`SELECT account_id FROM account_performance_monitors WHERE paused AND account_id=ANY\(\$1\) UNION SELECT account_id FROM ai_ops_controls WHERE ai_paused AND account_id=ANY\(\$1\)`).WithArgs("{7}").
+	mock.ExpectQuery(`SELECT account_id FROM ai_ops_controls WHERE ai_paused AND account_id=ANY\(\$1\)`).WithArgs("{7}").
 		WillReturnRows(sqlmock.NewRows([]string{"account_id"}).AddRow(7))
 	mock.ExpectQuery(`SELECT .* FROM "account_groups"`).
 		WillReturnRows(sqlmock.NewRows([]string{"account_id", "group_id"}))

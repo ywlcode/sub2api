@@ -96,7 +96,7 @@ func configureCredit(t *testing.T, db *sql.DB, uid int64, threshold, amount, cap
 	_, err := NewAutoCreditRepository(db).Save(context.Background(), uid, uid, service.AutoCreditPatch{Enabled: boolPtr(true), Threshold: creditJSON(`"` + threshold + `"`), Amount: creditJSON(`"` + amount + `"`), Cap: creditJSON(`"` + cap + `"`)})
 	require.NoError(t, err)
 }
-func TestVipCreditRealDebitEpochAndConcurrency(t *testing.T) {
+func TestVipCreditHistoryIsNotExtendedByOrdinaryDebits(t *testing.T) {
 	ctx := context.Background()
 	db := creditDB(t)
 	uid := creditUser(t, db, "0")
@@ -126,18 +126,18 @@ func TestVipCreditRealDebitEpochAndConcurrency(t *testing.T) {
 	require.False(t, applied.Applied)
 	state, err = NewAutoCreditRepository(db).Get(ctx, uid, "all")
 	require.NoError(t, err)
-	require.Len(t, state.Entries, 2, "a genuine debit must open exactly one new credit epoch")
-	require.Equal(t, "4.00000002", state.Outstanding)
+	require.Len(t, state.Entries, 1, "ordinary debits must not trigger retired credit")
+	require.Equal(t, "2.00000001", state.Outstanding)
 	cmd.RequestID += "-next"
 	_, err = NewUsageBillingRepository(nil, db).Apply(ctx, cmd)
 	require.NoError(t, err)
 	state, err = NewAutoCreditRepository(db).Get(ctx, uid, "all")
 	require.NoError(t, err)
-	require.Len(t, state.Entries, 2)
-	require.True(t, state.CapBlocked)
+	require.Len(t, state.Entries, 1)
+	require.False(t, state.CapBlocked)
 	var balance string
 	require.NoError(t, db.QueryRow(`SELECT balance::text FROM users WHERE id=$1`, uid).Scan(&balance))
-	require.Equal(t, "4.00000000", balance)
+	require.Equal(t, "1.99999999", balance)
 }
 
 func TestVipCreditValidationVersionClearAndIsolation(t *testing.T) {
@@ -192,7 +192,7 @@ func TestVipCreditValidationVersionClearAndIsolation(t *testing.T) {
 	require.Equal(t, 1, n)
 }
 
-func TestVipCreditActualBalanceAdmission(t *testing.T) {
+func TestVipCreditRetiredBalanceAdmissionDoesNotRecover(t *testing.T) {
 	db := creditDB(t)
 	uid := creditUser(t, db, "0")
 	configureCredit(t, db, uid, "1", "5", "10")
@@ -202,7 +202,6 @@ func TestVipCreditActualBalanceAdmission(t *testing.T) {
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	cfg := &config.Config{}
 	keys := service.NewAPIKeyService(NewAPIKeyRepository(client, db), NewUserRepository(client, db), NewGroupRepository(client, db), nil, NewUserGroupRateRepository(db), nil, cfg)
-	keys.SetAutoCredit(NewAutoCreditRepository(db), nil)
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	engine.Use(gin.HandlerFunc(middleware.NewAPIKeyAuthMiddleware(keys, nil, cfg)))
@@ -214,16 +213,16 @@ func TestVipCreditActualBalanceAdmission(t *testing.T) {
 		engine.ServeHTTP(w, r)
 		return w.Code
 	}
-	require.Equal(t, 200, request(), "real middleware+repository must recover zero balance")
+	require.Equal(t, 403, request(), "retired credit must not recover zero balance")
 	state, err := NewAutoCreditRepository(db).Get(context.Background(), uid, "all")
 	require.NoError(t, err)
-	require.Len(t, state.Entries, 1)
+	require.Empty(t, state.Entries)
 	_, err = db.Exec(`UPDATE users SET status='disabled',balance=0 WHERE id=$1`, uid)
 	require.NoError(t, err)
 	require.Equal(t, 401, request())
 	state, err = NewAutoCreditRepository(db).Get(context.Background(), uid, "all")
 	require.NoError(t, err)
-	require.Len(t, state.Entries, 1)
+	require.Empty(t, state.Entries)
 }
 
 func TestVipCreditRollbackAndCacheOutbox(t *testing.T) {
@@ -292,7 +291,7 @@ func TestVipCreditConcurrentAdmissionAndUsage(t *testing.T) {
 	var count int
 	var balance, owed string
 	require.NoError(t, db.QueryRow(`SELECT count(*),sum(amount)::text FROM auto_credit_ledger WHERE user_id=$1`, uid).Scan(&count, &owed))
-	require.Contains(t, []int{20, 21}, count)
+	require.Equal(t, 1, count, "ordinary debits no longer advance the archived credit epoch")
 	require.NoError(t, db.QueryRow(`SELECT balance::text FROM users WHERE id=$1`, uid).Scan(&balance))
 	require.Equal(t, decimal.RequireFromString(owed).Sub(decimal.RequireFromString("0.2")).StringFixed(8), balance)
 }
@@ -342,7 +341,7 @@ func TestVipCreditRecoveryMustReachMinimumReserve(t *testing.T) {
 	require.True(t, yes, "exact reserve boundary is usable")
 }
 
-func TestVipCreditGoogleRecoveryAndRegionalNoAuthority(t *testing.T) {
+func TestVipCreditRetiredGoogleAndRegionalAdmissionCannotRecover(t *testing.T) {
 	ctx := context.Background()
 	db := creditDB(t)
 	for _, regional := range []bool{false, true} {
@@ -358,7 +357,6 @@ func TestVipCreditGoogleRecoveryAndRegionalNoAuthority(t *testing.T) {
 			cfg.Runtime.RegionalAuthFile = "replica-fixture-no-authority"
 		}
 		keys := service.NewAPIKeyService(NewAPIKeyRepository(client, db), NewUserRepository(client, db), NewGroupRepository(client, db), nil, NewUserGroupRateRepository(db), nil, cfg)
-		keys.SetAutoCredit(NewAutoCreditRepository(db), nil)
 		if regional {
 			ok, err := keys.RecoverAutoCreditAdmission(ctx, &service.APIKey{ID: key, UserID: uid, Status: service.StatusActive, User: &service.User{ID: uid, Status: service.StatusActive}})
 			require.NoError(t, err)
@@ -371,18 +369,14 @@ func TestVipCreditGoogleRecoveryAndRegionalNoAuthority(t *testing.T) {
 			req := httptest.NewRequest("POST", "/v1beta/models/gemini:generateContent", nil)
 			req.Header.Set("x-goog-api-key", credential)
 			r.ServeHTTP(w, req)
-			require.Equal(t, 200, w.Code, w.Body.String())
+			require.Equal(t, 403, w.Code, w.Body.String())
 		}
 		state, err := NewAutoCreditRepository(db).Get(ctx, uid, "all")
 		require.NoError(t, err)
-		if regional {
-			require.Empty(t, state.Entries)
-			var balance string
-			require.NoError(t, db.QueryRow(`SELECT balance::text FROM users WHERE id=$1`, uid).Scan(&balance))
-			require.Equal(t, "0.00000000", balance)
-		} else {
-			require.Len(t, state.Entries, 1)
-		}
+		require.Empty(t, state.Entries)
+		var balance string
+		require.NoError(t, db.QueryRow(`SELECT balance::text FROM users WHERE id=$1`, uid).Scan(&balance))
+		require.Equal(t, "0.00000000", balance)
 	}
 }
 
@@ -474,7 +468,7 @@ func TestVipCreditCannotBypassSecurityBlock(t *testing.T) {
 	require.Zero(t, count)
 }
 
-func TestVipCreditPositiveBalanceBelowReserveRecoversAtBillingBoundary(t *testing.T) {
+func TestVipCreditRetiredPositiveBalanceBelowReserveIsRejected(t *testing.T) {
 	db := creditDB(t)
 	uid := creditUser(t, db, "0.005")
 	configureCredit(t, db, uid, "1", "0.005", "1")
@@ -489,7 +483,6 @@ func TestVipCreditPositiveBalanceBelowReserveRecoversAtBillingBoundary(t *testin
 	billing := service.NewBillingCacheService(nil, users, nil, keyRepo, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	keys := service.NewAPIKeyService(keyRepo, users, NewGroupRepository(client, db), nil, NewUserGroupRateRepository(db), nil, cfg)
-	keys.SetAutoCredit(NewAutoCreditRepository(db), billing)
 	r := gin.New()
 	r.Use(gin.HandlerFunc(middleware.NewAPIKeyAuthMiddleware(keys, nil, cfg)))
 	r.POST("/v1/messages", func(c *gin.Context) {
@@ -505,9 +498,8 @@ func TestVipCreditPositiveBalanceBelowReserveRecoversAtBillingBoundary(t *testin
 	req := httptest.NewRequest("POST", "/v1/messages", nil)
 	req.Header.Set("Authorization", "Bearer "+credential)
 	r.ServeHTTP(w, req)
-	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Equal(t, 403, w.Code, w.Body.String())
 	state, err := NewAutoCreditRepository(db).Get(context.Background(), uid, "all")
 	require.NoError(t, err)
-	require.Len(t, state.Entries, 1)
-	require.Equal(t, "0.01000000", state.Entries[0].BalanceAfter)
+	require.Empty(t, state.Entries)
 }

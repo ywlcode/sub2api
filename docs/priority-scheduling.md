@@ -1,5 +1,7 @@
 # 优先调度
 
+> 当前 `dev-ywlcode` 已移除性能展示、性能参数及后台性能读取，保留普通优先级、容量、配额和财务调度。下文性能评分部分为历史实现说明；当前范围见 [停用记录](retired-optional-features.md)。
+
 入口：`/admin/priority-scheduling`。页面分析、评分和实际选号共用账号管理的账号性能数据。开关和权重仍保存在 `priority_scheduling_v1`，默认关闭，无数据库迁移。
 
 ## 数据来源

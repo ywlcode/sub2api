@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAccountHTTPResponseNativeAndTLSFilters(t *testing.T) {
+func TestRetiredPerformanceSamplingBypassedForNativeAndTLS(t *testing.T) {
 	original := upstreamstats.Default
 	upstreamstats.Default = upstreamstats.NewStore(100, time.Now())
 	defer func() { upstreamstats.Default = original }()
@@ -32,8 +32,8 @@ func TestAccountHTTPResponseNativeAndTLSFilters(t *testing.T) {
 		}
 	}
 	got := upstreamstats.Default.Snapshot([]int64{90001, 90002}, since, time.Now())
-	require.Equal(t, int64(4), got[90001].Total, "only inference POSTs; upstream HTTP auth failures count because they reached upstream")
-	require.Equal(t, int64(4), got[90001].Failures)
+	require.Zero(t, got[90001].Total, "retired sampling must not observe inference or discovery HTTP requests")
+	require.Zero(t, got[90001].Failures)
 	require.Nil(t, got[90002].Percent)
 }
 
@@ -84,9 +84,8 @@ func TestAccountHTTPResponseFingerprintedTLS(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	got := upstreamstats.Default.Snapshot([]int64{1}, since, time.Now())[1]
-	require.Equal(t, int64(1), got.Total)
-	require.NotNil(t, got.Percent)
-	require.Zero(t, *got.Percent)
+	require.Zero(t, got.Total)
+	require.Nil(t, got.Percent)
 }
 
 func TestAccountHTTPResponseCancellationHeaderBoundary(t *testing.T) {
@@ -144,15 +143,15 @@ func TestAccountHTTPResponseCancellationHeaderBoundary(t *testing.T) {
 				require.NoError(t, result.err)
 				require.Equal(t, scenario.status, result.resp.StatusCode)
 				before := upstreamstats.Default.Snapshot([]int64{90004}, since, time.Now())[90004]
-				require.Equal(t, int64(1), before.Total)
+				require.Zero(t, before.Total)
 				cancel()
 				_, readErr := io.ReadAll(result.resp.Body)
 				require.ErrorIs(t, readErr, context.Canceled)
 				require.NoError(t, result.resp.Body.Close())
 				after := upstreamstats.Default.Snapshot([]int64{90004}, since, time.Now())[90004]
-				require.Equal(t, before, after, "cancellation/body failure must not retract an observed HTTP status")
+				require.Equal(t, before, after, "cancellation/body failure must not activate retired sampling")
 				if scenario.status >= 400 {
-					require.Equal(t, int64(1), after.Failures)
+					require.Zero(t, after.Failures)
 				} else {
 					require.Zero(t, after.Failures)
 				}

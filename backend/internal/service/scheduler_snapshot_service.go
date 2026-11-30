@@ -391,7 +391,6 @@ func (s *SchedulerSnapshotService) loadAndPublishFallback(ctx context.Context, b
 
 func (s *SchedulerSnapshotService) GetAccount(ctx context.Context, accountID int64) (result *Account, resultErr error) {
 	defer func() {
-		// Regional GetAccounts already applied the live pause check once.
 		if s.localSnapshotReader == nil && resultErr == nil && result != nil {
 			var values map[int64]*Account
 			values, resultErr = s.markPerformanceAccounts(ctx, map[int64]*Account{accountID: result})

@@ -18,7 +18,7 @@ import (
 // Real transport -> bounded writer -> existing batched performance reader.
 // SQL mocks supply unrelated TPS/probe rows, never HTTP evidence. Both
 // platforms and a no-sample account share exactly one reader call and query.
-func TestAccountPerformanceUpstreamWriterReader(t *testing.T) {
+func TestRetiredPerformanceReaderReceivesNoProductionSamples(t *testing.T) {
 	original := upstreamstats.Default
 	t.Cleanup(func() { upstreamstats.Default = original })
 	for _, scenario := range []string{"503_then_200_success", "200_stream_error_excluded"} {
@@ -86,17 +86,9 @@ func TestAccountPerformanceUpstreamWriterReader(t *testing.T) {
 				require.NoError(t, json.Unmarshal(fields["upstream_error"], &evidence))
 				require.True(t, evidence.WindowComplete)
 				require.Equal(t, since, data[id].WindowStart)
-				if scenario == "503_then_200_success" {
-					require.Equal(t, int64(2), evidence.Total)
-					require.Equal(t, int64(1), evidence.Failures)
-					require.NotNil(t, evidence.Percent)
-					require.Equal(t, 50.0, *evidence.Percent)
-				} else {
-					require.Equal(t, int64(1), evidence.Total)
-					require.Zero(t, evidence.Failures, "HTTP 200 stream errors are outside this HTTP status metric")
-					require.NotNil(t, evidence.Percent)
-					require.Zero(t, *evidence.Percent)
-				}
+				require.Zero(t, evidence.Total, "production transports no longer feed retired performance readers")
+				require.Zero(t, evidence.Failures)
+				require.Nil(t, evidence.Percent)
 			}
 			require.Nil(t, data[9].UpstreamError.Percent)
 			require.NoError(t, mock.ExpectationsWereMet(), "one query batches all visible IDs; no N+1")

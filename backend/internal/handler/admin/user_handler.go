@@ -23,10 +23,9 @@ import (
 // UserWithConcurrency wraps AdminUser with current concurrency info
 type UserWithConcurrency struct {
 	dto.AdminUser
-	AutoCreditOutstanding string `json:"auto_credit_outstanding"`
-	CurrentConcurrency    int    `json:"current_concurrency"`
-	ConcurrencyAvailable  bool   `json:"concurrency_available"`
-	CurrentRPM            *int   `json:"current_rpm"`
+	CurrentConcurrency   int  `json:"current_concurrency"`
+	ConcurrencyAvailable bool `json:"concurrency_available"`
+	CurrentRPM           *int `json:"current_rpm"`
 }
 
 // UserHandler handles admin user management
@@ -203,24 +202,11 @@ func (h *UserHandler) List(c *gin.Context) {
 	}
 
 	// Build response with concurrency info
-	debt := map[int64]string{}
-	if h.autoCredit != nil {
-		ids := make([]int64, len(users))
-		for i := range users {
-			ids[i] = users[i].ID
-		}
-		debt, err = h.autoCredit.OutstandingByUsers(c.Request.Context(), ids)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-	}
 	out := make([]UserWithConcurrency, len(users))
 	for i := range users {
 		out[i] = UserWithConcurrency{
-			AdminUser:             *dto.UserFromServiceAdmin(&users[i]),
-			AutoCreditOutstanding: debt[users[i].ID],
-			CurrentRPM:            users[i].CurrentRPM,
+			AdminUser:  *dto.UserFromServiceAdmin(&users[i]),
+			CurrentRPM: users[i].CurrentRPM,
 		}
 		if info := loadInfo[users[i].ID]; info != nil {
 			out[i].CurrentConcurrency = info.CurrentConcurrency
