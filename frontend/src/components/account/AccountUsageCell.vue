@@ -684,6 +684,7 @@
     <template v-else>
       <div class="text-xs text-gray-400">-</div>
     </template>
+    <AccountUpstreamErrorCount :count="todayStats?.upstream_errors" />
   </div>
 
   <!-- Non-OAuth/Setup-Token accounts -->
@@ -766,11 +767,13 @@
         class="text-xs text-gray-400"
       >-</div>
     </div>
+    <AccountUpstreamErrorCount :count="todayStats?.upstream_errors" />
   </div>
 </template>
 
 <script setup lang="ts">
 import ExcelBPSCredentialStatus from './ExcelBPSCredentialStatus.vue'
+import AccountUpstreamErrorCount from './AccountUpstreamErrorCount.vue'
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'

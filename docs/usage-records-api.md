@@ -97,5 +97,6 @@ Billed Cost, Original Cost, First Token (ms), Duration (ms), Session, Request So
 | 异步视频 | 视频计费使用稳定的 `grok-video:<task_id>` 形式，保存任务 ID。 |
 | Gemini 显式缓存 | 创建和延长存储的费用分别使用 `gcache:create:`，`gcache:patch:` 操作 ID。 |
 | 区域资金计量 | 使用账本的独立事件 ID 和完成时间。 |
+| 从站本地处理并上报主站 | `secondary_processed=true`，使用既有 `site:` 去重哈希；以主站行 `id` 去重，借助会话和客户端来源关联，不能用原响应头反解该哈希。 |
 
 少数历史或内部任务缺少客户端上下文，可使用 `local:`，上游原值或 `generated:`。当响应没有提供对应操作标识时，使用记录 ID 去重，保留原始任务 ID，UTC 时间，模型和用量供核对。

@@ -38,6 +38,8 @@
           formatCurrency(props.stats.lifetime_cost ?? 0)
         }}</span>
       </div>
+      <!-- Upstream errors (absent when ops monitoring is disabled) -->
+      <AccountUpstreamErrorCount :count="props.stats.upstream_errors" />
     </div>
 
     <!-- No data -->
@@ -49,6 +51,7 @@
 import { useI18n } from 'vue-i18n'
 import type { WindowStats } from '@/types'
 import { formatCurrency } from '@/utils/format'
+import AccountUpstreamErrorCount from './AccountUpstreamErrorCount.vue'
 
 const props = withDefaults(
   defineProps<{

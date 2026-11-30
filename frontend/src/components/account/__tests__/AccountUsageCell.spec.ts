@@ -6,6 +6,29 @@ import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import AccountUsageCell from '../AccountUsageCell.vue'
 import type { Account, AccountUsageInfo } from '@/types'
 
+it.each([
+  { platform: 'openai', type: 'apikey', id: 30042 },
+  { platform: 'anthropic', type: 'oauth', id: 30043 },
+])('shows upstream errors in the default usage window ($platform/$type)', async account => {
+  getUsage.mockResolvedValue({ source: 'passive' })
+  const todayStats = { requests: 3, tokens: 1000, cost: 0.01, standard_cost: 0.01, user_cost: 0.01, upstream_errors: 7 }
+  const wrapper = mount(AccountUsageCell, {
+    props: { account: makeAccount(account), todayStats },
+    global: { plugins: [createPinia()] },
+  })
+  try {
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="today-upstream-errors"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="today-upstream-errors"]').text()).toContain('7')
+    const queries = getUsage.mock.calls.length
+    await wrapper.setProps({ todayStats: { ...todayStats, upstream_errors: undefined } })
+    expect(wrapper.find('[data-testid="today-upstream-errors"]').exists()).toBe(false)
+    expect(getUsage).toHaveBeenCalledTimes(queries)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 const { getUsage } = vi.hoisted(() => ({
   getUsage: vi.fn()
 }))

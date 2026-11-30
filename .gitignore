@@ -151,6 +151,7 @@ docs/*
 !docs/user-platform-concurrency.md
 !docs/user-traffic.md
 !docs/usage-records-api.md
+!docs/usage-features-integration-20261130.md
 !docs/typesafe-content-audit.md
 !docs/multi-host-session-owner.md
 !docs/security-penalties.md

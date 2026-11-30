@@ -2947,7 +2947,8 @@ func (h *AccountHandler) GetBatchTodayStats(c *gin.Context) {
 		return
 	}
 
-	cacheKey := buildAccountTodayStatsBatchCacheKey(accountIDs)
+	cacheKey := buildAccountTodayStatsBatchCacheKey(accountIDs) + ":" + timezone.Today().Format("2006-01-02") +
+		":errors=" + strconv.FormatBool(h.accountUsageService.UpstreamErrorStatsEnabled(c.Request.Context()))
 	if cached, ok := accountTodayStatsBatchCache.Get(cacheKey); ok {
 		if cached.ETag != "" {
 			c.Header("ETag", cached.ETag)
