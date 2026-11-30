@@ -41,8 +41,8 @@ export function useUsagePagination() {
     total: computed(() => Math.max(pageTotal.value, statsTotal.value ?? 0)),
   })
   const totalIsLowerBound = computed(() => !pageCountIsExact.value && pageTotal.value > (statsTotal.value ?? 0))
-  const resetTotals = () => {
-    anchor.reset()
+  const resetTotals = ({ preserveAnchor = false } = {}) => {
+    if (!preserveAnchor) anchor.reset()
     pageTotal.value = 0
     statsTotal.value = null
     pageCountIsExact.value = false
