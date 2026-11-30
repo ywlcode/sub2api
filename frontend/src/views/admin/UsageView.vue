@@ -717,7 +717,7 @@ const exportToExcel = async () => {
     const XLSX = await import('xlsx')
     const withCacheRate = showUsageCacheRate(appStore.cachedPublicSettings, props.observerMode ? 'user' : 'admin')
     const headers = [
-      t('usage.time'), t('admin.usage.user'), t('usage.apiKeyFilter'),
+      t('usage.time'), t('admin.usage.user'), t('admin.usage.username'), t('usage.apiKeyFilter'),
       t('admin.usage.account'), t('usage.requestedModel'), t('usage.sentUpstreamModel'), t('usage.upstreamResponseModel'), t('usage.upstreamModelMismatch'), t('usage.requestedReasoningEffort'), t('usage.reasoningEffort'), t('admin.usage.group'),
       t('usage.attribution.session'), t('usage.attribution.source'),
       t('usage.inboundEndpoint'), t('usage.upstreamEndpoint'),
@@ -735,7 +735,7 @@ const exportToExcel = async () => {
     for await (const { items, hasMore } of readUsageExportPages(exportParams, params => list(params, { signal: c.signal }))) {
       if (c.signal.aborted) break
       const rows = items.map(log => [
-        log.created_at, log.user?.email || '', log.api_key?.name || '', log.account?.name || '', log.model,
+        log.created_at, log.user?.email || '', log.user?.username?.trim() || '', log.api_key?.name || '', log.account?.name || '', log.model,
         log.upstream_model || log.model, log.upstream_response_model || '', log.upstream_model_mismatch == null ? '' : t(log.upstream_model_mismatch ? 'common.yes' : 'common.no'), formatReasoningEffort(log.reasoning_effort), formatReasoningEffort(log.upstream_reasoning_effort || log.reasoning_effort), log.group?.name || '',
         usageSessionText(log, t), usageRequestSourceText(log, t),
         log.inbound_endpoint || '', log.upstream_endpoint || '', getRequestTypeLabel(log),
@@ -774,6 +774,7 @@ const HIDDEN_COLUMNS_CURRENT_VERSION = 'upstream-request-id-hidden-by-default'
 
 const allColumns = computed(() => [
   { key: 'user', label: t('admin.usage.user'), sortable: false },
+  { key: 'username', label: t('admin.usage.username'), sortable: false },
   { key: 'api_key', label: t('usage.apiKeyFilter'), sortable: false },
   { key: 'account', label: t('admin.usage.account'), sortable: false },
   { key: 'model', label: t('usage.model'), sortable: true },
