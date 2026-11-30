@@ -286,10 +286,12 @@ git push origin main
 # 创建功能分支
 git checkout -b feature/xxx
 
-# Rebase 到最新 main
+# 将最新 main 合入功能分支（保留已有提交历史）
 git fetch upstream
-git rebase upstream/main
+git merge upstream/main
 ```
+
+`dev-ywlcode` 不使用此处的整线 `main` 合并流程；该长期定制分支只从 `upstream/production` 筛选功能和 bug 修复，再按 [分支维护指南](deploy/DEV_YWLCODE.md#从-production-挑选并-cherry-pick-改动) cherry-pick。`dev-ywlcode` 不执行 rebase，也不整线合并 production。
 
 ### 前端操作
 

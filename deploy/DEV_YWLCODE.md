@@ -9,13 +9,13 @@
 | 名称 | 用途 |
 | --- | --- |
 | `upstream` | `https://github.com/ranxi2001/sub2api.git`，获取上游更新 |
-| `upstream/production` | rebase 的目标，以 fetch 后的远端跟踪引用为准 |
+| `upstream/production` | 上游功能与修复的候选来源；只挑选审查通过的提交移植 |
 | `origin` | 自己的 `ywlcode/sub2api` fork；当前通过 HTTPS 获取、SSH 推送 |
 | `dev-ywlcode` | 在上游基础上保留自用功能和维护文档 |
 
-不要把本地 `production` 或 `origin/production` 当成已经同步的最新上游。自用修改按功能保持独立提交，减少无关格式调整；上游已实现等价功能时，核对行为和数据兼容后再决定是否移除本地补丁。
+不要把本地 `production` 或 `origin/production` 当成已经同步的最新上游。定期 fetch `upstream/production`，评估其中适合自用站点的功能和 bug 修复，并按依赖顺序 cherry-pick 到 `dev-ywlcode`。不 rebase，也不把整条 `upstream/production` 合并进来。自用修改按功能保持独立提交，减少无关格式调整；上游已实现等价功能时，核对行为和数据兼容后再决定是否移除本地补丁。
 
-rebase 会改变被重放提交的 SHA，已经构建或部署的镜像不会随分支移动而更新。已部署提交应保留独立、不可移动的标签，例如 `deploy-ywlcode-<提交短 SHA>`，并保留对应镜像。不要用 `v*` 标签代替自用部署标记，仓库的 Release 工作流会匹配这类标签。
+Cherry-pick 会为移植的改动创建新的提交 SHA；既有 `dev-ywlcode` 历史不改写。已部署提交应保留独立、不可移动的标签，例如 `deploy-ywlcode-<提交短 SHA>`，并保留对应镜像。不要用 `v*` 标签代替自用部署标记，仓库的 Release 工作流会匹配这类标签。
 
 ## 本机 Docker 测试网络约束
 
@@ -51,17 +51,17 @@ cd backend
 go test -tags=unit ./internal/service ./internal/handler -run 'TestForbidden|TestCyberPolicy|TestUpstreamSessionBlocked|Test.*CyberPolicy|Test.*Passthrough.*Platform' -count=1
 ```
 
-## 将 dev-ywlcode rebase 到上游 production
+## 从 production 挑选并 cherry-pick 改动
 
-以下命令从仓库根目录、在同一个 Bash 终端中分块执行。每块成功后再继续；不要在生产部署目录执行 rebase。
+以下命令从仓库根目录、在同一个 Bash 终端中分块执行。每块成功后再继续；不要在生产部署目录操作 Git。
 
 ### 主从站的字段兼容要求
 
-以下要求适用于每次上游升级。实现已改为固定字段契约，配置和事件分别校验；新增字段是否可以安全混跑，仍须逐项审查并通过真实新旧二进制测试，不能仅凭协议版本相同判断。历次字段分类和测试口径见 [2.21.5 升级记录](REBASE_2.21.5.md) 与 [2.21.6 升级记录](REBASE_2.21.6.md)。架构职责见 [主从站说明](SITES.md)，仓库工作约定见 [AGENTS.md](../AGENTS.md)。
+上游移植涉及主从站代码、配置或数据契约时，按以下要求审查。实现使用固定字段契约，配置和事件分别校验；新增字段能否安全混跑须逐项审查并通过真实新旧二进制测试，不能仅凭协议版本相同判断。历次字段分类和测试口径见 [2.21.5 升级记录](REBASE_2.21.5.md) 与 [2.21.6 升级记录](REBASE_2.21.6.md)。架构职责见 [主从站说明](SITES.md)，仓库约定见 [AGENTS.md](../AGENTS.md)。
 
 同步协议维护明确、固定的字段清单，独立于物理表的所有列及列顺序。禁止因为 `SELECT *`、整行 `to_jsonb` 或动态列枚举，让未审查的新字段自动成为同步协议。配置行、账号 `extra`/`credentials`、settings 和网关配置中的新增语义都需要审查，不能只比较 SQL 列名。
 
-每次 rebase 从共同基线到目标 SHA 逐项检查新增、删除、改名、类型、默认值及语义变化，留下可复核的字段清单：
+每次挑选的提交都要检查新增、删除、改名、类型、默认值及语义变化，留下可复核的字段清单；涉及主从契约时，结合该功能依赖的提交一起审查：
 
 | 字段类别 | 同步与升级要求 |
 | --- | --- |
@@ -83,11 +83,11 @@ go test -tags=unit ./internal/service ./internal/handler -run 'TestForbidden|Tes
 
 兼容测试至少覆盖：新主站增加可选列而旧从站仍工作；增加 JSON/策略字段后旧从站忽略；旧从站省略新增明细字段而新主站正确导入；从站升级后补齐字段并影响真实路由；必需字段缺失被拒绝；列顺序不同不影响兼容；旧库升级与全新从站安装；上报丢 ACK、重复/乱序事件、两端重启后不重扣不丢账；主站不可达后 20 分钟停服并在恢复后续传。从站停机不应影响主站模型请求。仅允许新增可选字段时保持兼容版本；破坏性变化需要独立协议/语义版本及明确的过渡策略。
 
-合并时还需核对鉴权快照版本撞号、新字段是否进入缓存、Wire 生成代码、新后台任务的 `RunsBackgroundJobs()` 门控、网关中间件顺序、动态配置读取和请求体内存预算。保留火山三协议隔离、thinking/reasoning、summary/compaction、call_id、工具历史及首内容立即 flush 的回归。已部署迁移的完整文件名和内容不得改变。
+集成时还需核对鉴权快照版本撞号、新字段是否进入缓存、Wire 生成代码、新后台任务的 `RunsBackgroundJobs()` 门控、网关中间件顺序、动态配置读取和请求体内存预算。保留火山三协议隔离、thinking/reasoning、summary/compaction、call_id、工具历史及首内容立即 flush 的回归。已部署迁移的完整文件名和内容不得改变。
 
 ### 升级前后的性能对照
 
-**每次 rebase 都要对比升级前定制版与合并后的候选版，不能只与上游原版比较，也不能只跑单元测试或 CI。** 在开始重放前保存旧 SHA、不可变镜像、有效配置、工具链和实验数据快照；没有基线时，从保留的旧 SHA 在同条件实验环境补测。
+对网关热路径、鉴权、主从同步、计费、数据库访问等运行时改动，要对比移植前定制版与 cherry-pick 后候选版，不能只与上游原版比较，也不能只跑单元测试或 CI。移植前保存 `dev-ywlcode` SHA、不可变镜像、有效配置、工具链和相关性能基线；文档或不影响运行时行为的小型修复按实际影响执行针对性验证。
 
 - 两版使用相同硬件、容器 CPU/内存限制、数据库规模、配置、账号路由、上下文、输出预算、思考强度、协议及网络条件。记录缓存冷启动与预热后的结果，重复采样确认差异；不能通过减少功能、放宽额度或改变并发口径来制造性能提升。
 - 使用隔离模拟上游测量本地处理开销，再用真实上游做端到端验证，区分服务开销与公网、上游抖动。真实测试保留相同 TPM 限制和启动节流，记录实际在途峰值。
@@ -99,81 +99,68 @@ go test -tags=unit ./internal/service ./internal/handler -run 'TestForbidden|Tes
 
 结果必须列出旧/新 SHA、环境、负载、样本数、指标绝对值与差值、原始证据位置和未覆盖项。测试前确定验收口径及允许波动；明显退化需定位、修复并复测。没有集成压测数据时只能报告尚未验证，不能承诺无性能下降。实验使用独立 Docker 项目及数据，不影响现有站点；参考 [主从故障实验](tests/site-lab/README.md)，它本身不代表已覆盖本节全部场景。
 
-### 1. 检查工作区并获取远端状态
+### 1. 核对分支并固定上游版本
 
 ```bash
 git switch dev-ywlcode
 git status --short --branch
 git remote -v
 test -z "$(git status --porcelain)"
-```
-
-最后一条失败时，先单独提交或妥善保存工作区内容，不要依靠自动 stash 混入未确认修改。
-
-```bash
 git fetch upstream production
 git fetch origin dev-ywlcode
-ywlcode_remote_before=$(git rev-parse origin/dev-ywlcode)
-git merge-base --is-ancestor "$ywlcode_remote_before" HEAD
-```
-
-最后一条必须成功，表示远端自用分支的提交已经包含在本地。若失败，先核对本地和远端的差异；不能继续强推覆盖远端。`ywlcode_remote_before` 必须保留为本次检查过的值。
-
-默认从已获取的 upstream/production 固定目标。如果用户指定 `v2.21.4` 等标签，先获取并核对标签，再把下面的引用改为该标签；记录它与最新 production 的差异，不能自行替换成另一个版本。
-
-```bash
-ywlcode_target_ref=upstream/production
-ywlcode_target_sha=$(git rev-parse "${ywlcode_target_ref}^{commit}")
 ywlcode_before_sha=$(git rev-parse HEAD)
+ywlcode_remote_before=$(git rev-parse origin/dev-ywlcode)
+git merge-base --is-ancestor "$ywlcode_remote_before" "$ywlcode_before_sha"
+ywlcode_target_sha=$(git rev-parse 'upstream/production^{commit}')
 git show -s --format='%H %cs %s' "$ywlcode_target_sha" "$ywlcode_before_sha"
 ```
 
-此时完成上述字段审查并保存升级前性能基线，再开始重放。
+工作区必须干净，且本地应包含远端 `dev-ywlcode` 的全部提交。若远端有本地没有的提交，先停下核对；禁止 force push 覆盖它们。固定本次 production SHA，后续审查和测试都以该 SHA 为准。
 
-### 2. 保留恢复点并开始 rebase
+### 2. 筛选完整改动并检查依赖
 
 ```bash
-ywlcode_old_base=$(git merge-base HEAD "$ywlcode_target_sha")
-ywlcode_backup="backup/dev-ywlcode-$(date -u +%Y%m%dT%H%M%SZ)"
+git cherry -v dev-ywlcode "$ywlcode_target_sha"
+git log --oneline --no-merges "$ywlcode_before_sha..$ywlcode_target_sha" -- backend/internal/service
+git show --stat --summary <候选 SHA>
+git show --format=fuller --find-renames <候选 SHA>
+```
+
+只移植确实需要的功能或 bug 修复，不执行 `git merge upstream/production`。确认候选改动的完整 PR 内容、依赖提交、后续修复、测试、配置和数据库迁移；按依赖顺序选择提交。`git cherry` 中 `-` 表示检测到等价 patch，可用于避免重复移植，仍要人工确认语义一致。
+
+普通提交用其精确 SHA。对于多提交 PR，按原顺序移植完整且必要的提交组；不要只拿一个会依赖未移植前置提交的尾部修复。默认不直接 cherry-pick merge commit；若必须这样做，先核实父提交，并明确选择主线父提交（通常为 `-m 1`），审查相对该父提交的完整差异。
+
+检查 migration 的完整文件名、内容和执行顺序。已在任一需维护环境执行的 migration 不改名、不改内容、不重编号；如与上游 migration 或 schema 冲突，先设计新增兼容 migration。
+
+### 3. 备份当前分支并 cherry-pick
+
+```bash
+ywlcode_backup="backup/dev-ywlcode-before-picks-$(date -u +%Y%m%dT%H%M%SZ)"
 git branch "$ywlcode_backup"
-git log --oneline "$ywlcode_target_sha..HEAD"
-git rebase "$ywlcode_target_sha"
+git cherry-pick -x <按依赖顺序排列的提交 SHA>
 ```
 
-发生冲突时，逐个检查、编辑和暂存已解决的文件，再执行：
+`-x` 会在新提交说明中保留上游来源 SHA，便于追溯。遇到冲突时按功能语义合并并补测试，然后 `git add` 冲突文件并运行 `git cherry-pick --continue`。无法安全完成时运行 `git cherry-pick --abort` 回到本次移植前状态；不要用 `--skip` 掩盖遗漏，也不要用 rebase 或整线 merge 解决。
+
+### 4. 审查、验证并推送
 
 ```bash
-git rebase --continue
-```
-
-需要放弃本次 rebase 时执行：
-
-```bash
-git rebase --abort
-```
-
-不要用 `--skip` 消除没有理解的冲突，它会跳过整个提交。也不要整文件盲选 `ours` / `theirs`；rebase 中这些名称的含义容易与普通合并混淆，且可能丢失上游修复或自用规则。
-
-当前内容审查定制的主要冲突点及复核目标：
-
-| 位置 | 需要保留和重新验证的行为 |
-| --- | --- |
-| `backend/internal/service/content_moderation*.go` | `ban_scope` 兼容旧配置；OpenAI 专属封禁不把整个账号设为 disabled |
-| `backend/internal/repository/content_moderation_user.go` | 事务计数、封禁归属、解封版本围栏；不解除其他来源的账号禁用 |
-| `backend/internal/handler/security_audit_helper.go`、`backend/internal/server/routes/gateway.go` | 实际平台解析后的拦截、路由别名、无提示词审计接口及 WebSocket 每轮检查 |
-| 管理页、API 类型和中英文文案 | 范围选项、状态读回和解封入口一致 |
-| 数据库迁移及 SQL 测试夹具 | 文件名、校验和、字段定义及新旧数据库升级路径兼容 |
-
-“请求惩罚策略”是另一套独立机制，不属于本次内容审查定制的修改范围；不要为解决冲突顺带改变其处罚语义。
-
-### 3. 检查差异并运行回归
-
-```bash
-git range-diff "$ywlcode_old_base..$ywlcode_backup" "$ywlcode_target_sha..dev-ywlcode"
 git diff --check
+git diff --stat "$ywlcode_before_sha..HEAD"
+git log --oneline "$ywlcode_before_sha..HEAD"
 ```
 
-工具链和依赖以当前的 [go.mod](../backend/go.mod)、[前端 package.json](../frontend/package.json)、[Dockerfile](../Dockerfile) 和 [贡献指南](../CONTRIBUTING.md) 为准，先确认 `go version` 和 `pnpm --version` 可用且版本匹配。下面是内容审查定制的回归集合；若上游更新还涉及其他模块，应补充对应检查。
+确认最终差异只包含本次选定的功能及必要依赖，运行相关单元、集成和前端测试。改动触及网关热路径、鉴权、主从同步或计费时，补充相应协议兼容、账单故障恢复及性能验证；细则见本节的字段兼容和性能对照要求。随后推送普通新增提交并按部署文档核对该精确 HEAD 的全部适用 CI：
+
+```bash
+git push origin dev-ywlcode
+```
+
+Cherry-pick 产生新 SHA，不改变已有分支历史，因此不需要 force push。若普通 push 被拒绝，先 fetch 并核对新增远端提交；不得改用 `--force`，也不得 rebase。只有待发布 SHA 的全部适用 CI 通过后，才能构建镜像。
+
+### 内容审核定制的既有行为参考
+
+只有候选改动触及内容审核、封禁范围或对应网关路径时，才运行这组专项回归。移植时重点复核 `ban_scope` 旧配置兼容、OpenAI 专属封禁不禁用整个账号、封禁归属与解封版本围栏，以及管理页面/API/数据库迁移的一致性；“请求惩罚策略”是独立机制，不随内容审核改动一并改变。
 
 ```bash
 (
@@ -183,7 +170,7 @@ git diff --check
 )
 ```
 
-数据库集成测试必须在可用的 Docker 测试环境执行，不能使用生产数据库。确认测试没有因为 Docker 不可用而跳过：
+需要数据库和前端回归时使用隔离测试环境，并确认测试没有因 Docker 不可用而跳过：
 
 ```bash
 (
@@ -199,21 +186,9 @@ pnpm --dir frontend exec vitest run \
 pnpm --dir frontend run build
 ```
 
-测试名称和路径可能随上游变化，更新命令时确认实际运行了目标用例，不能把 `no tests to run` 或跳过结果记为通过。
+测试名称和路径可能随上游变化；更新命令时确认目标用例实际运行，不能把 `no tests to run` 或跳过结果记为通过。
 
-以上内容审查用例只是其中一部分。还必须完成本节规定的主从字段兼容矩阵、故障/账单回归、真实客户端验证及升级前后性能对照，并记录结果。
-
-### 4. 推送重写后的分支
-
-确认差异和测试结果后，在保留上述变量的同一终端执行：
-
-```bash
-git push --force-with-lease="refs/heads/dev-ywlcode:${ywlcode_remote_before}" origin dev-ywlcode
-```
-
-这里使用明确的旧远端 SHA，避免后台 fetch 改变默认 lease 的判断依据。若推送被拒绝，说明远端已变化，应重新核对；不要改用无保护的 `--force`。普通新增提交、未执行 rebase 时，正常 `git push origin dev-ywlcode` 即可。
-
-## 数据库迁移不能随 rebase 重编号
+## 数据库迁移不能因上游移植而重编号
 
 本项目在 `schema_migrations` 中按**完整文件名和内容校验和**跟踪迁移，并按文件名排序执行。上游也出现数字前缀 `307`，不等于必然冲突；需要检查完整文件名、依赖顺序和字段语义。
 
@@ -425,7 +400,7 @@ docker compose up -d --no-deps --pull never sub2api
 
 - `sub2api` 指定唯一更新目标，`--no-deps` 跳过 PostgreSQL、Redis 等依赖服务，`--pull never` 要求使用本地已经加载的镜像。
 - 不使用整套 `docker compose up -d`、整套 pull、`down -v` 或重新初始化脚本。它们超出应用更新范围；现有依赖容器使用的镜像 digest 与 `.env` 中的浮动标签也可能不同。
-- **不重建数据库容器不代表数据库没有变化。** 新应用启动会连接 PostgreSQL 并自动执行尚未应用的迁移，正常运行时也会读写 Redis。当前定制增加的是 `307` 两个字段；未来 rebase 后需要重新审查全部新增迁移，不能假定永远只有 `307`。
+- **不重建数据库容器不代表数据库没有变化。** 新应用启动会连接 PostgreSQL 并自动执行尚未应用的迁移，正常运行时也会读写 Redis。当前定制增加的是 `307` 两个字段；每次移植上游代码都要重新审查随附迁移，不能假定永远只有 `307`。
 
 ### 切换后验证
 
@@ -481,7 +456,7 @@ docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' sub2api-postgre
 
 ## 参考
 
-- [Git rebase：冲突处理、继续与中止](https://git-scm.com/docs/git-rebase)
+- [Git cherry-pick：应用已有提交](https://git-scm.com/docs/git-cherry-pick)
 - [Git push：明确期望值的 force-with-lease](https://git-scm.com/docs/git-push)
 - [Docker Compose dry-run](https://docs.docker.com/reference/cli/docker/compose/)
 - [Docker Compose up 的服务选择、依赖与拉取策略](https://docs.docker.com/reference/cli/docker/compose/up/)

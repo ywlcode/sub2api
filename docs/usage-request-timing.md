@@ -13,7 +13,7 @@
 
 采集扩展至 HTTP Responses、Chat Completions、Completions、Messages、图片、音频和 Gemini generateContent 接口。沿用现有异步持久化和授权后的分页批量补充；平均值查询仅用于用户/API Key 范围，限时 2 秒，按数值边界聚合而不聚合完整 JSON。观测查询失败不会阻止使用量页面加载。
 
-## 后续 rebase 接入点
+## 后续上游改动的 cherry-pick 接入点
 
 新增计算、平均值查询、服务接入辅助、前端格式化、用户行和均值组件均放在独立文件。上游公共文件只保留以下接入：
 

@@ -10,7 +10,7 @@ This directory contains files for deploying Sub2API on Linux servers and Apple-s
 
 全量与定时精简备份的保留范围、计费恢复保障和测试方式见 [数据库备份](BACKUP.md)。
 
-自用分支同步上游、构建镜像和更新服务器的流程见 [dev-ywlcode 分支维护与 Docker 发布](DEV_YWLCODE.md)。每次 rebase 必须完成 [主从字段兼容审查](DEV_YWLCODE.md#主从站的字段兼容要求) 和 [升级前后性能对照](DEV_YWLCODE.md#升级前后的性能对照)，仓库约定见 [AGENTS.md](../AGENTS.md)。
+自用分支从上游挑选并 cherry-pick 功能和修复、构建镜像及更新服务器的流程见 [dev-ywlcode 分支维护与 Docker 发布](DEV_YWLCODE.md)。移植涉及主从行为时，完成[主从字段兼容审查](DEV_YWLCODE.md#主从站的字段兼容要求)；涉及运行时关键路径时，完成[升级前后性能对照](DEV_YWLCODE.md#升级前后的性能对照)。仓库约定见 [AGENTS.md](../AGENTS.md)。
 
 **本机测试网络必须避让公司 `node*`／`open*` 网段。** 新建测试网络不得自动分配地址，须显式配置经核对的 IPAM，避开 `172.16.0.0/12`、`172.38.8.0/22` 及其他实际内网网段；测试结束移除容器和专属网络，不能只停止容器。详见 [本机 Docker 测试网络约束](DEV_YWLCODE.md#本机-docker-测试网络约束)。
 
@@ -44,7 +44,7 @@ Codex 使用的模型服务依赖 `boscserver` 上的 Sub2API。提前或同时�
 2. 确认该提交应触发的全部 CI 均已完成且结果为 `success`，包括 `CI`、`Security Scan`、`Multi-host Caddy contract`、`Multi-host full application bootstrap` 及其他适用检查。应运行的检查缺失、排队、运行中、失败、取消或被跳过时，不得部署；修复或重新运行后仍须全部通过。
 3. 全部通过后，才从干净工作区构建该提交的镜像，并按 [Docker 发布流程](DEV_YWLCODE.md#本地构建分支镜像) 核对镜像标签、程序 commit 和 revision。部署前再次确认镜像对应 SHA 的 CI 结果，并保留提交 SHA、CI 链接、镜像标识及校验和作为发布记录。
 
-新增提交（包括仅修改文档）或 rebase 改变 SHA 后，必须重新核对新提交的全部 CI；不得绕过检查或把检查未运行视为通过。
+每个待发布提交（包括 cherry-pick 后的新 SHA 和仅修改文档的提交）都必须重新核对该 SHA 对应的全部 CI；不得沿用其他 SHA 的通过结果，也不得把检查未运行视为通过。
 
 ## API Key 并发槽位 TTL 与升级切换
 

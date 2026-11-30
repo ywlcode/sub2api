@@ -92,9 +92,9 @@ go test -tags=unit ./internal/service -run '^$' -bench '^BenchmarkDeepSeekReason
 - 最后一轮 DeepSeek 模糊测试额外覆盖多消息正文，共执行 52,461 次。发现并修复了 Array/ForEach 在畸形 JSON 上的差异；触发样本保存为 `testdata/fuzz/FuzzBatchDeepSeekReasoning/d608005ee3b61090`。
 - 原始本地记录保存在 `output/request-processing-optimization/`，其中 `benchmarks-final.txt` 和 `concurrent-benchmarks.txt` 对应本表。没有执行真实上游请求或生产压测。
 
-## 后续 rebase
+## 后续上游改动移植
 
-新增实现和测试放在独立文件；原处理器、middleware、服务主要保留小的调用接入点。rebase 时保留两项 bootstrap 的独立规则、DeepSeek 原算法回退，以及模型权限检查顺序。若上游新增影响模型目录的账号配置字段，需要同时检查 `groupManifestKey` 是否覆盖它。
+新增实现和测试放在独立文件；原处理器、middleware、服务主要保留小的调用接入点。移植上游改动时保留两项 bootstrap 的独立规则、DeepSeek 原算法回退，以及模型权限检查顺序。若上游新增影响模型目录的账号配置字段，需要同时检查 `groupManifestKey` 是否覆盖它。
 
 ## 请求配置读取缓存（后续优化）
 
@@ -125,7 +125,7 @@ go test -tags=unit ./internal/service -run '^$' -bench '^BenchmarkDeepSeekReason
 
 新增测试覆盖规则匹配与原算法的差异对照、冷热缓存的仓库调用次数、不同用户/模型权限隔离、配置失效、并发加载和取消、旧加载失效后的重读、空结果、错误恢复、TTL、容量限制，以及两个实例间的通知传播。仓库测试确认 RPM 与禁用模型的一次 SQL 读取保留 NULL/0 的区别，并用 Redis 测试实例验证调度通知可由现有鉴权订阅读取。CPU 与生产 SQL 降幅需部署后在可比流量下测量，本轮不作固定降幅承诺。
 
-主要实现放在 `request_config_*`、`api_key_group_config_cache*`、`composite_route_cache*`、`codex_catalog_config_cache*` 独立文件；原有服务只增加入口及失效调用，不调整构造函数或 Wire 依赖，便于后续 rebase。
+主要实现放在 `request_config_*`、`api_key_group_config_cache*`、`composite_route_cache*`、`codex_catalog_config_cache*` 独立文件；原有服务只增加入口及失效调用，不调整构造函数或 Wire 依赖，便于后续从上游 cherry-pick 相关改动。
 
 本地验证：`go test -tags=unit ./internal/service ./internal/repository ./internal/handler/... ./internal/server/...` 全部通过（服务层约 333 秒）。新增缓存、权限隔离、通知传播及鉴权订阅恢复测试通过 `go test -race`。失效版本按缓存键隔离，避免其他用户修改配置时打断当前用户正在进行的加载；版本元数据同样有数量上限。运行日志保存在忽略目录 `output/request-config-cache-tests/`。
 
