@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
@@ -17,8 +18,8 @@ import (
 // exemption. Only output metadata is portable here. Readable reasoning,
 // ciphertext, tool relationships, array order and JSON numbers remain intact.
 // The caller must forward these bytes and freeze them before account builders.
-func (s *OpenAIGatewayService) PrepareOpenAIAgentReplayBody(body []byte) ([]byte, error) {
-	if !s.preserveOpenAIAgentHistory(body) {
+func (s *OpenAIGatewayService) PrepareOpenAIAgentReplayBody(c *gin.Context, body []byte) ([]byte, error) {
+	if !s.preserveOpenAIAgentHistory(c, body) {
 		return body, nil
 	}
 	if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
@@ -32,7 +33,7 @@ func (s *OpenAIGatewayService) PrepareOpenAIAgentReplayBody(body []byte) ([]byte
 // timezone normalization are the only permitted projections here.
 func (s *OpenAIGatewayService) prepareOpenAIAgentOAuthReplay(ctx context.Context, account *Account, body []byte) (context.Context, []byte, error) {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.disableOwnerBinding || !r.preservesHistory() || r.omittedHistory || r.omittedErrorHistory || account == nil || !account.IsOpenAI() {
+	if r == nil || !r.preservesHistory() || r.omittedHistory || r.omittedErrorHistory || account == nil || !account.IsOpenAI() {
 		return ctx, body, nil
 	}
 	if len(r.replaySource) == 0 || openAIAgentRecoveryInputDigest(body) != r.inputDigest ||

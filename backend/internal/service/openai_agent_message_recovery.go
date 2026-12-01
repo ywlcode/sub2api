@@ -51,6 +51,7 @@ type openAIAgentRecoveryRequest struct {
 	omittedErrorHistory  bool // one authorized, same-route HTTP 400 or pre-output SSE history replacement
 	errorHistoryRoute    *openAIAgentRecoveryBinding
 	omittedHistory       bool // explicit Beta sanitization; preserve the resulting input and prohibit replay
+	subagentDispatch     bool // this input carries a live Codex assignment
 	disableOwnerBinding  bool
 	previousResponseID   string
 	inputDigest          [32]byte
@@ -107,7 +108,8 @@ type openAIAgentRecoveryRequest struct {
 func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Context, c *gin.Context, body []byte, sessionHash, model string) context.Context {
 	request := &openAIAgentRecoveryRequest{groupID: getOpenAIGroupIDFromContext(c), model: model, session: sessionHash}
 	request.disableOwnerBinding = s != nil && s.cfg != nil && s.cfg.RequestGateway().DisableEncryptedAgentOwnerBinding
-	if request.disableOwnerBinding || (openAI409HasProviderState(body) && s != nil && s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx)) || openAIAgentRecoveryHTTPUser(c, getAPIKeyIDFromContext(c)) > 0 {
+	request.subagentDispatch = isOpenAISubagentDispatch(c, body)
+	if request.subagentDispatch || request.disableOwnerBinding || (openAI409HasProviderState(body) && s != nil && s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx)) || openAIAgentRecoveryHTTPUser(c, getAPIKeyIDFromContext(c)) > 0 {
 		// An authenticated HTTP response pointer must remain on its actual
 		// producer even with Beta off and without any encrypted-agent owner.
 		request.previousResponseID = strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
@@ -131,6 +133,9 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	request.nativeCompaction = isOpenAINativeCompactionV2(c)
 	request.disallowLearning = isOpenAIResponsesCompactPath(c) || request.nativeCompaction
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
+		if request.subagentDispatch {
+			request.lookupErr = openAIAgentRecoveryError("owner_unavailable")
+		}
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
 	if (bytes.Contains(body, []byte("agent_message")) || bytes.Contains(body, []byte(`\u`))) &&
@@ -237,7 +242,7 @@ func (r *openAIAgentRecoveryRequest) ownerBindingRequired() bool {
 }
 
 func (r *openAIAgentRecoveryRequest) preservesHistory() bool {
-	return r != nil && (r.omittedErrorHistory || r.omittedHistory || (r.disableOwnerBinding && len(r.items) > 0))
+	return r != nil && (r.subagentDispatch || r.omittedErrorHistory || r.omittedHistory || (r.disableOwnerBinding && len(r.items) > 0))
 }
 
 func openAIAgentRecoveryPreservesHistory(ctx context.Context) bool {
@@ -260,7 +265,19 @@ func openAIAgentRecoveryInputDigest(body []byte) [32]byte {
 	return sha256.Sum256(canonical)
 }
 
-func (s *OpenAIGatewayService) preserveOpenAIAgentHistory(body []byte) bool {
+// Parent/child markers alone also occur on ordinary turns. Protect the input
+// only when it actually carries an agent message, including a plaintext one.
+func isOpenAISubagentDispatch(c *gin.Context, body []byte) bool {
+	if !bytes.Contains(body, []byte("agent_message")) && !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
+	return openAIRequestPayloadView(body).Get(`input.#(type=="agent_message")`).Exists() && IsCodexSubagentRequest(c, body)
+}
+
+func (s *OpenAIGatewayService) preserveOpenAIAgentHistory(c *gin.Context, body []byte) bool {
+	if isOpenAISubagentDispatch(c, body) {
+		return true
+	}
 	return s != nil && s.cfg != nil && s.cfg.RequestGateway().DisableEncryptedAgentOwnerBinding && len(openAIAgentRecoveryItemDigests(body)) > 0
 }
 
@@ -608,7 +625,7 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryRecords(ctx context.Conte
 			if found && (old.conflicted || old.failed || old.pending != "" || (!request.disableOwnerBinding && !sameOpenAIAgentRecoveryRoute(old, binding))) {
 				return openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(old, found), request)
 			}
-			if request.disableOwnerBinding && !found && request.known[key] {
+			if (request.subagentDispatch || request.disableOwnerBinding) && !found && request.known[key] {
 				return openAIRecoveryDiagnosticError("owner_unavailable", "owner_delivery_unknown", request)
 			}
 		}

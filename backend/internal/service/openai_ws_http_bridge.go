@@ -593,7 +593,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 
 	strictSession := smartProtocolStrict(ctx)
 	statefulSession := smartProtocolStateful(ctx)
-	preserveAgentHistory := s.preserveOpenAIAgentHistory(payload)
+	preserveAgentHistory := s.preserveOpenAIAgentHistory(c, payload)
 	if statefulSession && gjson.GetBytes(payload, "store").Type != gjson.True {
 		return nil, denyOpenAITurn("http_session_requires_storage")
 	}

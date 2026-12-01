@@ -38,6 +38,9 @@ func (s *OpenAIGatewayService) PrepareOpenAILossyHistoryRestart(ctx context.Cont
 		getAPIKeyIDFromContext(c) <= 0 || !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
 		return ctx, body, false
 	}
+	if isOpenAISubagentDispatch(c, body) {
+		return ctx, body, false
+	}
 	clean, changed := discardOpenAIProviderHistory(body)
 	if !changed {
 		return ctx, body, false

@@ -51,7 +51,7 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 	// A known owner's cooldown is another pre-send availability failure. Under
 	// the explicit lossy policy, rebuild readable context for normal selection
 	// without clearing that cooldown or retrying a dispatched generation.
-	if !allowed || s == nil || r == nil || r.disallowLearning || r.omittedHistory || r.delivery != nil || s.settingService == nil ||
+	if !allowed || s == nil || r == nil || r.subagentDispatch || r.disallowLearning || r.omittedHistory || r.delivery != nil || s.settingService == nil ||
 		!s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
 		return ctx, body, false, nil
 	}
@@ -136,6 +136,15 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 // account's conversation. Rebuild before selection, after all item fences were
 // read. A healthy single producer without pointers retains ordinary routing.
 func (s *OpenAIGatewayService) PrepareOpenAI409ReadableContinuation(ctx context.Context, c *gin.Context, body []byte, session, model string) (nextCtx context.Context, nextBody []byte, changed bool, resultErr error) {
+	r := openAIAgentRecoveryFromContext(ctx)
+	if r != nil && r.subagentDispatch {
+		// First use has no child-scoped owner. Let native admission send the
+		// intact assignment. Provider-side conversation state cannot be moved.
+		if conv := gjson.GetBytes(body, "conversation"); conv.Type != gjson.Null && (conv.Type != gjson.String || strings.TrimSpace(conv.String()) != "") {
+			return ctx, body, false, openAIAgentRecoveryError("owner_unavailable")
+		}
+		return ctx, body, false, nil
+	}
 	if next, clean, changed := s.PrepareOpenAILossyHistoryRestart(ctx, c, body, session, model); changed {
 		return next, clean, true, nil
 	}
@@ -154,7 +163,6 @@ func (s *OpenAIGatewayService) PrepareOpenAI409ReadableContinuation(ctx context.
 		}
 	}()
 
-	r := openAIAgentRecoveryFromContext(ctx)
 	if r == nil {
 		return ctx, body, false, nil
 	}
@@ -643,7 +651,7 @@ func prepareOpenAI409OAuthReplay(ctx context.Context, c *gin.Context, body map[s
 func openAI409UsesNativeAPIKey(ctx context.Context, account *Account) bool {
 	r := openAIAgentRecoveryFromContext(ctx)
 	return r != nil && account != nil && account.IsOpenAIApiKey() &&
-		(r.omittedHistory || (r.ownerBindingRequired() && r.owner.accountID == account.ID))
+		(r.subagentDispatch || r.omittedHistory || (r.ownerBindingRequired() && r.owner.accountID == account.ID))
 }
 
 func openAIRecoveryWireRefusal(ctx context.Context, stage string, details ...zap.Field) error {
@@ -731,7 +739,7 @@ func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Contex
 // The same boundary remains enforced by the dispatch guard after revalidation.
 func (s *OpenAIGatewayService) openAI409AccountRouteSupported(ctx context.Context, account *Account, model string) bool {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.omittedHistory {
+	if r == nil || (!r.omittedHistory && !r.subagentDispatch) {
 		return true
 	}
 	return recoveryCapacityFromContext(ctx).acceptsAccount(account) && account != nil && account.IsOpenAI() && !account.HasManagedOpenAIConnections() && account.AuthConnectionID == "" &&

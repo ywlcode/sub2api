@@ -78,7 +78,7 @@ func (s *OpenAIGatewayService) RestoreOpenAIReadableShadow(ctx context.Context, 
 		return ctx, body
 	}
 	items := openAIAgentRecoveryItemDigests(body)
-	if len(items) != 1 || !gjson.GetBytes(body, "input").IsArray() || len(gjson.GetBytes(body, "input").Array()) != 1 {
+	if len(items) != 1 || IsCodexSubagentRequest(c, body) || !gjson.GetBytes(body, "input").IsArray() || len(gjson.GetBytes(body, "input").Array()) != 1 {
 		return ctx, body
 	}
 	for _, item := range gjson.GetBytes(body, "input").Array() {
@@ -454,7 +454,7 @@ func openAIReadableShadowOutputSafe(body []byte, path string) bool {
 
 func (s *OpenAIGatewayService) prepareOpenAIReadableShadow(ctx context.Context, r *openAIAgentRecoveryRequest, body []byte) {
 	r.shadowCandidate = nil
-	if r.userID <= 0 || r.shadowModel == "" || !r.shadowReadableIntent || r.disallowLearning ||
+	if r.subagentDispatch || r.userID <= 0 || r.shadowModel == "" || !r.shadowReadableIntent || r.disallowLearning ||
 		s.settingService == nil || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
 		return
 	}

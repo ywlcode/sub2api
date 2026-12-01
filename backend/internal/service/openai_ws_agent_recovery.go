@@ -152,11 +152,11 @@ func (r *openAIWSAgentRecovery) prepareReadable(account *Account, source []byte)
 		}
 	}
 	if !lossy && (initial == nil || !initial.omittedHistory) {
-		clean, err := r.service.PrepareOpenAIAgentReplayBody(source)
+		clean, err := r.service.PrepareOpenAIAgentReplayBody(r.c, source)
 		if err != nil {
 			return nil, err
 		}
-		if r.service.preserveOpenAIAgentHistory(source) {
+		if r.service.preserveOpenAIAgentHistory(r.c, source) {
 			clean, err = r.service.projectOpenAIAgentAccountReplay(r.ctx, account, clean, "ws")
 			if err != nil {
 				return nil, err
@@ -331,7 +331,7 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		}
 	}
 	r.request = openAIAgentRecoveryFromContext(ctx)
-	if r.request.disableOwnerBinding && (openAIAgentRecoveryBound(ctx) || len(r.request.items) > 0) {
+	if r.request.subagentDispatch || (r.request.disableOwnerBinding && (openAIAgentRecoveryBound(ctx) || len(r.request.items) > 0)) {
 		// Record current-turn replay safety even when a later delivery/pointer
 		// check refuses the send. The initial warmup context cannot replace it.
 		r.preventReplay()
@@ -779,7 +779,7 @@ func (r *openAIWSAgentRecovery) stageLocalHistory(source []byte) {
 	r.localHistory.outputBytes = 0
 	r.localHistory.output = openAIWSLocalOutput{}
 	r.localHistory.diagnostic = "staging"
-	if r.service.settingService == nil || !r.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(r.ctx) {
+	if r.request.subagentDispatch || r.service.settingService == nil || !r.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(r.ctx) {
 		r.localHistory = openAIWSLocalHistory{diagnostic: "disabled"}
 		return
 	}
@@ -1273,7 +1273,7 @@ func (s *OpenAIGatewayService) restartOpenAIWSClientReadableHistory(ctx context.
 		return ctx, body, false
 	}
 	var refusal *OpenAIAgentRecoveryError
-	if !errors.As(cause, &refusal) {
+	if !errors.As(cause, &refusal) || isOpenAISubagentDispatch(c, body) {
 		return ctx, body, false
 	}
 	switch refusal.Reason {

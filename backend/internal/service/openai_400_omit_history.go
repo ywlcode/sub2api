@@ -61,7 +61,7 @@ func (s *OpenAIGatewayService) prepareOpenAIRejectedHistoryRecovery(ctx context.
 		return refuse("disabled")
 	}
 	if r == nil || r.keyID <= 0 || r.session == "" || r.model == "" || r.disallowLearning ||
-		r.nativeCompaction || r.previousResponseID != "" || GetOpenAIClientTransport(c) == OpenAIClientTransportWS ||
+		r.subagentDispatch || r.nativeCompaction || r.previousResponseID != "" || GetOpenAIClientTransport(c) == OpenAIClientTransportWS ||
 		s.checkOpenAIAgentRecoveryDispatch(ctx, c, account, body) != nil {
 		return refuse("unsupported_context")
 	}

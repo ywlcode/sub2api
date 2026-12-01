@@ -220,10 +220,10 @@ func TestOpenAILossyProtocolOwnerlessCompactionRefused(t *testing.T) {
 	body := []byte(`{"model":"gpt-6-astra","input":[{"role":"user","content":"fixture context"},{"type":"compaction_trigger"}]}`)
 	for _, omitted400 := range []bool{false, true} {
 		r := &openAIAgentRecoveryRequest{keyID: 715, session: "fixture-session", model: "gpt-6-astra", nativeCompaction: true, disallowLearning: true,
-			omittedHistory: !omitted400, omitted400History: omitted400, inputDigest: openAIAgentRecoveryInputDigest(body)}
+			omittedHistory: !omitted400, omittedErrorHistory: omitted400, inputDigest: openAIAgentRecoveryInputDigest(body)}
 		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture"}}
 		if omitted400 {
-			r.retry400Route = &openAIAgentRecoveryBinding{accountID: account.ID, config: openAIAgentRecoveryConfig(account, r.model)}
+			r.errorHistoryRoute = &openAIAgentRecoveryBinding{accountID: account.ID, config: openAIAgentRecoveryConfig(account, r.model)}
 		}
 		ctx := context.WithValue(context.Background(), openAIAgentRecoveryContextKey{}, r)
 		req, err := http.NewRequest(http.MethodPost, "https://native.example/v1/responses", bytes.NewReader(body))

@@ -33,7 +33,7 @@ func TestSiteReviewRequestPolicyConsumers(t *testing.T) {
 			require.Equal(t, enabled, svc.strictOpenAISessionAffinity(&group, PlatformOpenAI, ""))
 		})
 		t.Run("preserve_history", func(t *testing.T) {
-			require.Equal(t, enabled, svc.preserveOpenAIAgentHistory(body))
+			require.Equal(t, enabled, svc.preserveOpenAIAgentHistory(nil, body))
 		})
 		t.Run("owner_binding", func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
