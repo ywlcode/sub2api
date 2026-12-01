@@ -285,6 +285,9 @@ func (s *OpenAIGatewayService) beginPromptCacheShadow(ctx context.Context, c *gi
 	a.upstreamChannelID = channelID
 	a.suppressLog = !observe || !s.cfg.Gateway.PromptCacheShadow.Enabled || (len(s.cfg.Gateway.PromptCacheShadow.AccountIDs) > 0 && !slices.Contains(s.cfg.Gateway.PromptCacheShadow.AccountIDs, account.ID))
 	if eligible {
+		// The cross-model index may be warmed by successful observations, but it
+		// can affect a request only when this exact channel policy is Max.
+		a.scope.BillingLookupEnabled = true
 		a.policy = mode
 		a.billing = &cacheBillingAttempt{service: s, revision: revision, price: func(ctx context.Context, r *OpenAIForwardResult, d *CacheBillingDecision) string {
 			if reason := s.freezeCacheBillingQuote(ctx, c, account, r, d); reason != "" {
@@ -302,6 +305,7 @@ func newPromptCacheShadowAttempt(state *promptCacheShadowState, e *promptcache.E
 	if c != nil {
 		if key := getAPIKeyFromContext(c); key != nil && key.UserID > 0 {
 			a.scope.Tenant = fmt.Sprintf("user:%d", key.UserID)
+			a.scope.UserID = key.UserID
 		}
 	}
 	return a

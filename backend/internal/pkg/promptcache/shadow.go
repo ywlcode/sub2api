@@ -55,10 +55,14 @@ func (o Options) Defaults() Options {
 
 type Scope struct {
 	Tenant, Platform, Model string
+	UserID                  int64
+	BillingLookupEnabled    bool
 	AccountID               int64
 	Protocol                string
 	RoutingFingerprint      string
 }
+
+const billingContentNamespaceVersion = "prompt-cache-max-content-v1"
 
 const (
 	ProtocolResponses       = "responses"
@@ -153,6 +157,7 @@ type Attempt struct {
 	engine                                                      *Engine
 	points                                                      []point
 	accountNamespace, sharedNamespace, warmNamespace            [32]byte
+	billingNamespace                                            [32]byte
 	EstimatedInputTokens                                        int
 	CacheableInputTokens                                        int
 	MatchedPrefixTokens                                         int
@@ -237,6 +242,13 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 	}
 	account, _ := json.Marshal([]any{hex.EncodeToString(a.sharedNamespace[:]), scope.AccountID, identity, scope.RoutingFingerprint})
 	a.accountNamespace = e.digest(account)
+	// Max billing deliberately uses a smaller identity than diagnostics. The
+	// domain tag also keeps these content anchors invisible to older diagnostic
+	// lookups while letting them remain in the existing V4 snapshot cache.
+	if scope.UserID > 0 {
+		billing, _ := json.Marshal([]any{billingContentNamespaceVersion, scope.UserID, scope.Platform, identity, scope.RoutingFingerprint})
+		a.billingNamespace = e.digest(billing)
+	}
 	a.RoutingFingerprint = scope.RoutingFingerprint
 	warm, _ := json.Marshal([]any{scope.Tenant, scope.Platform, scope.Model})
 	a.warmNamespace = e.digest(warm)
@@ -425,6 +437,33 @@ func (e *Engine) begin(scope Scope, body []byte, encode Encode, now time.Time, a
 		}
 		a.addObservedBoundary(p, boundary)
 	}
+	// The compatibility index above reads old token-ID fingerprints only under
+	// their original account/model/protocol/layout scope. This new index is
+	// content-derived and intentionally has no such isolation fields. Its
+	// boundary token count always comes from this request's encoder, never from
+	// the writer's tokenizer.
+	if scope.BillingLookupEnabled && a.billingNamespace != ([32]byte{}) {
+		for _, p := range a.points {
+			if !p.anchor || p.tokens < e.options.MinPrefixTokens {
+				continue
+			}
+			key := e.key(a.billingNamespace, p.hash)
+			item, ok := e.shared.lookup(key, now)
+			if !ok || !freshBillingEvidence(item.written, now) {
+				continue
+			}
+			a.billingMatch.rememberObservedRaw(p)
+			a.billingMatchedPrefixTokens = max(a.billingMatchedPrefixTokens, p.tokens)
+			if p.hash == a.recordHash {
+				a.billingMatch.fullRecord = true
+				continue
+			}
+			var contentBoundary boundarySources
+			contentBoundary.add(&datedMeasurement{value: anchorMeasurement(p.tokens), at: item.written}, sourceShared, e.options.MinPrefixTokens)
+			a.billingMatch.addObservedBoundary(p, contentBoundary)
+			a.billingMatchedInputTokens = max(a.billingMatchedInputTokens, p.tokens)
+		}
+	}
 	if a.MatchedInputTokens > 0 {
 		a.AnchorStatus = "hit"
 		a.Decision = "hit"
@@ -499,6 +538,20 @@ func (a *Attempt) CommitUsage(inputTokens, outputTokens int, now time.Time) (com
 			}
 			e.putObservation(e.key(a.accountNamespace, p.hash), now, e.options.TTL, measured, inputOrigin, observation)
 			e.shared.putObservation(e.key(a.sharedNamespace, p.hash), now, e.options.TTL, measured, inputOrigin, observation)
+		}
+		if a.billingNamespace != ([32]byte{}) && inputTokens > 0 {
+			// Persist presence and completion time only. A later request must
+			// re-tokenize the matched canonical content with its own model's
+			// encoder; this counter is intentionally zero and never a billing
+			// measurement.
+			for _, p := range a.points {
+				if p.anchor {
+					e.shared.putObservation(e.key(a.billingNamespace, p.hash), now, e.options.TTL, 0, 0, nil)
+				}
+			}
+			if a.OutputIndexed {
+				e.shared.putObservation(e.key(a.billingNamespace, a.outputHash), now, e.options.TTL, 0, 0, nil)
+			}
 		}
 		if a.OutputIndexed && inputTokens > 0 && outputTokens >= 0 && outputTokens <= int(^uint(0)>>1)-inputTokens {
 			output := &datedMeasurement{value: -anchorMeasurement(inputTokens + outputTokens), at: now}

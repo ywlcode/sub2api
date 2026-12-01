@@ -97,6 +97,36 @@ func TestPromptCacheShadowNoAccountingMutationAndNoContent(t *testing.T) {
 	require.Positive(t, (*events)[1]["simulated_cache_read_tokens"])
 }
 
+func TestPromptCacheContentIndexIsEnabledOnlyForPerRequestMaxBilling(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		wantUserID int64
+		wantLookup bool
+	}{
+		{name: "upstream observe", mode: PromptCacheBillingModeUpstream, wantUserID: 41},
+		{name: "max cache", mode: PromptCacheBillingModeMaxCache, wantUserID: 41, wantLookup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, account, c, _ := shadowTestService(t)
+			groupID := int64(2)
+			c.Set("api_key", &APIKey{ID: 7, UserID: 41, GroupID: &groupID})
+			svc.channelService.promptCacheShadowPolicy.snapshot.Store(&upstreamPromptCacheShadowSnapshot{
+				loadedAt: time.Now(),
+				accounts: map[int64]UpstreamChannelPromptCacheShadowAccount{
+					account.ID: {AccountID: account.ID, ChannelID: 11, Observe: true, Revision: 1, Mode: tc.mode},
+				},
+			})
+			_, attempt := svc.beginPromptCacheShadow(context.Background(), c, account)
+			require.NotNil(t, attempt)
+			require.Equal(t, tc.wantUserID, attempt.scope.UserID, "successful observations can seed user-scoped content evidence")
+			require.Equal(t, tc.wantLookup, attempt.scope.BillingLookupEnabled, "only this request's Max policy may read cross-model billing evidence")
+			require.Equal(t, tc.mode == PromptCacheBillingModeMaxCache, attempt.billing != nil)
+			attempt.finishForTest(t, nil, context.Canceled)
+		})
+	}
+}
+
 func TestPromptCacheShadowUnknownNotZeroAndFailedDoesNotWarm(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
