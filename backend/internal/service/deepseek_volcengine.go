@@ -80,9 +80,17 @@ func normalizeVolcengineRequestBody(account *Account, body []byte, protocol stri
 	normalizeDeepSeekReasoningInput(request["input"], true)
 	for _, field := range []string{"input", "messages"} {
 		items, _ := request[field].([]any)
-		for _, value := range items {
+		for i, value := range items {
 			item, ok := value.(map[string]any)
 			if !ok {
+				continue
+			}
+			if protocol == APIProtocolResponses && field == "input" && item["type"] == "agent_message" {
+				message, err := volcengineAgentMessage(item)
+				if err != nil {
+					return nil, err
+				}
+				items[i] = message
 				continue
 			}
 			delete(item, "internal_chat_message_metadata_passthrough")
@@ -265,6 +273,11 @@ func (u *volcengineHTTP) send(req *http.Request, send func(*http.Request) (*http
 	body, err = normalizeVolcengineRequestBody(u.account, body, protocol)
 	if err != nil {
 		return nil, err
+	}
+	if r := openAIAgentRecoveryFromContext(req.Context()); r != nil && r.arkWireInputDigest != nil {
+		if protocol != APIProtocolResponses || r.nativeAccountID != u.account.ID || openAIAgentRecoveryInputDigest(body) != *r.arkWireInputDigest {
+			return nil, openAIAgentRecoveryRefusal(req.Context(), "input_integrity")
+		}
 	}
 	prepared := req.Clone(req.Context())
 	prepared.Body = io.NopCloser(bytes.NewReader(body))

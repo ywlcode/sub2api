@@ -57,6 +57,7 @@ type openAIAgentRecoveryRequest struct {
 	inputDigest          [32]byte
 	replaySource         []byte // immutable pre-builder source, never a retry's mutable wire
 	nativeInputDigest    [32]byte
+	arkWireInputDigest   *[32]byte // expected input after the Ark transport adapter
 	nativeReplayPrepared bool
 	nativeAccountID      int64
 	replayControlsDigest [32]byte
@@ -245,6 +246,16 @@ func (r *openAIAgentRecoveryRequest) preservesHistory() bool {
 	return r != nil && (r.subagentDispatch || r.omittedErrorHistory || r.omittedHistory || (r.disableOwnerBinding && len(r.items) > 0))
 }
 
+// Ark has an explicit stateless Responses adapter for readable Codex assignments.
+// Omitted histories, response pointers and compaction retain their own contracts.
+func (r *openAIAgentRecoveryRequest) supportsNativeAccount(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	return account.IsOpenAI() || (r != nil && r.subagentDispatch && !r.omittedHistory && !r.omittedErrorHistory &&
+		!r.disallowLearning && r.previousResponseID == "" && account.IsDeepSeekVolcengineCompatibilityEnabled() && account.UsesNativeCNResponses())
+}
+
 func openAIAgentRecoveryPreservesHistory(ctx context.Context) bool {
 	return openAIAgentRecoveryFromContext(ctx).preservesHistory()
 }
@@ -410,7 +421,7 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryDispatch(ctx context.Cont
 	// rechecked against the owner's exact wire at send time. The legacy
 	// /responses/compact bridge rewrites the body and endpoint, so it remains
 	// outside this contract.
-	if !account.IsOpenAI() || account.HasManagedOpenAIConnections() || account.AuthConnectionID != "" ||
+	if !openAIAgentRecoveryFromContext(ctx).supportsNativeAccount(account) || account.HasManagedOpenAIConnections() || account.AuthConnectionID != "" ||
 		(account.IsOpenAIPassthroughEnabled() && !openAI409UsesNativeAPIKey(ctx, account)) || account.IsCopilotSDKEnabled() || account.IsSIWCEnabled() ||
 		account.IsExcelBPSEnabledForModel(model) || account.IsPrismBrowserEnabledForModel(model) ||
 		isOpenAIResponsesCompactPath(c) ||
@@ -468,7 +479,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		}
 	}
 	// Managed credentials and adapters need their own route ownership contract.
-	if !account.IsOpenAI() || account.HasManagedOpenAIConnections() || account.AuthConnectionID != "" ||
+	if !request.supportsNativeAccount(account) || account.HasManagedOpenAIConnections() || account.AuthConnectionID != "" ||
 		(account.IsOpenAIPassthroughEnabled() && !openAI409UsesNativeAPIKey(ctx, account)) || account.IsCopilotSDKEnabled() || account.IsSIWCEnabled() {
 		if request.owner != nil || request.preservesHistory() {
 			return noop, openAIAgentRecoveryRefusal(ctx, "unsupported_adapter")

@@ -397,3 +397,81 @@ func TestVolcengineContractTerminalDoesNotWaitForEOF(t *testing.T) {
 	require.Contains(t, w.Body.String(), "message_stop")
 	require.NotContains(t, w.Body.String(), "event: error")
 }
+
+func TestVolcengineSubagentDispatch(t *testing.T) {
+	const model = "deepseek-v4-1-flash-261017"
+	const head = "Message Type: NEW_TASK\nPayload:\n"
+	const task = "Return the single word ARKPROBE."
+	const item = `{"type":"agent_message","author":"/root","recipient":"/root/child","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"Return the single word ARKPROBE."}]}`
+	for _, tc := range []struct {
+		name, input, expected string
+	}{
+		{"first", item, head + task},
+		{"plain_text", `{"type":"agent_message","content":[{"type":"input_text","text":"GO"}]}`, "GO"},
+		{"followup", item + `,{"role":"assistant","content":"ok"},{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"result"},` + strings.ReplaceAll(strings.ReplaceAll(item, "NEW_TASK", "MESSAGE"), task, "Now return FOLLOWUP."), "Message Type: MESSAGE\nPayload:\nNow return FOLLOWUP."},
+		{"opaque", strings.Replace(item, task, "gAAAAABopaque_blob", 1), ""},
+		{"opaque_top", `{"type":"agent_message","encrypted_content":"opaque","content":"only the envelope"}`, ""},
+		{"envelope_only", `{"type":"agent_message","content":"Message Type: NEW_TASK\nPayload:\n"}`, ""},
+		{"unknown_part", `{"type":"agent_message","content":[{"type":"input_text","text":"prefix"},{"type":"unsupported","value":"lost"}]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"` + model + `","input":[` + tc.input + `],"store":false}`)
+			account := volcengineTestAccount()
+			account.Credentials["api_protocol"] = APIProtocolAdaptive
+			c, _ := volcengineUserContext(1, "/v1/responses", body)
+			c.Request.Header.Set(codexParentThreadIDHeader, "parent")
+			c.Set("api_key", &APIKey{ID: 44, AllowLongContext: tc.name != "plain_text"})
+			up := &httpUpstreamRecorder{resp: newOpenAIRejectedFieldTestResponse(200, `{"id":"resp_ark","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)}
+			svc := newOpenAIRejectedFieldTestService(up)
+			ctx := svc.WithOpenAIAgentMessageRecovery(context.Background(), c, body, "child", model)
+			c.Request = c.Request.WithContext(ctx)
+			require.True(t, svc.openAI409AccountRouteSupported(ctx, account, model))
+			chat := *account
+			chat.Credentials = map[string]any{"api_protocol": APIProtocolChatCompletions}
+			require.False(t, svc.openAI409AccountRouteSupported(ctx, &chat, model))
+			_, err := svc.Forward(ctx, c, account, body)
+			if tc.expected == "" {
+				var refusal *OpenAIAgentRecoveryError
+				require.ErrorAs(t, err, &refusal)
+				require.Equal(t, "volcengine_agent_message_unsupported", refusal.Reason)
+				require.Empty(t, up.requests)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, up.requests, 1)
+			require.Equal(t, "/api/v3/responses", up.lastReq.URL.Path)
+			got := gjson.GetBytes(up.lastBody, "input").Array()
+			require.Len(t, got, len(gjson.GetBytes(body, "input").Array()))
+			require.Equal(t, "message", got[len(got)-1].Get("type").Str)
+			require.Equal(t, "user", got[len(got)-1].Get("role").Str)
+			require.Equal(t, tc.expected, got[len(got)-1].Get("content").Str)
+			if tc.name == "followup" {
+				require.Equal(t, head+task, got[0].Get("content").Str)
+				require.Equal(t, "call_1", got[2].Get("call_id").Str)
+				require.Equal(t, "result", got[3].Get("output").Str)
+			}
+		})
+	}
+}
+
+func TestVolcengineSubagentRejectsChangedTaskBeforeSend(t *testing.T) {
+	const model = "deepseek-v4-1-flash-261017"
+	body := []byte(`{"model":"deepseek-v4-1-flash-261017","store":false,"input":[{"type":"agent_message","content":"Original task"}]}`)
+	account := volcengineTestAccount()
+	svc := newOpenAIRejectedFieldTestService(nil)
+	c, _ := volcengineUserContext(1, "/v1/responses", body)
+	c.Request.Header.Set(codexParentThreadIDHeader, "parent")
+	c.Set("api_key", &APIKey{ID: 44, AllowLongContext: true})
+	ctx := svc.WithOpenAIAgentMessageRecovery(context.Background(), c, body, "child", model)
+	ctx, _, err := svc.prepareOpenAIAgentOAuthReplay(ctx, account, body)
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, account.volcengineProtocolBaseURL(APIProtocolResponses)+"/responses",
+		strings.NewReader(strings.Replace(string(body), "Original task", "Altered task", 1)))
+	require.NoError(t, err)
+	_, err = (&volcengineHTTP{account: account}).send(req, func(*http.Request) (*http.Response, error) {
+		t.Fatal("changed subagent task reached upstream")
+		return nil, nil
+	})
+	var refusal *OpenAIAgentRecoveryError
+	require.ErrorAs(t, err, &refusal)
+}

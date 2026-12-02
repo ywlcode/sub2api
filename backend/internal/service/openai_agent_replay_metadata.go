@@ -33,12 +33,15 @@ func (s *OpenAIGatewayService) PrepareOpenAIAgentReplayBody(c *gin.Context, body
 // timezone normalization are the only permitted projections here.
 func (s *OpenAIGatewayService) prepareOpenAIAgentOAuthReplay(ctx context.Context, account *Account, body []byte) (context.Context, []byte, error) {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.preservesHistory() || r.omittedHistory || r.omittedErrorHistory || account == nil || !account.IsOpenAI() {
+	if r == nil || !r.preservesHistory() || r.omittedHistory || r.omittedErrorHistory || !r.supportsNativeAccount(account) {
 		return ctx, body, nil
 	}
 	if len(r.replaySource) == 0 || openAIAgentRecoveryInputDigest(body) != r.inputDigest ||
 		openAI409ControlsDigest(body) != openAI409ControlsDigest(r.replaySource) {
 		return ctx, nil, openAIAgentRecoveryRefusal(ctx, "input_integrity")
+	}
+	if account.IsDeepSeekVolcengineCompatibilityEnabled() {
+		return prepareVolcengineAgentReplay(ctx, account, body, r)
 	}
 	projected, err := s.projectOpenAIAgentAccountReplay(ctx, account, r.replaySource, "http")
 	if err != nil {

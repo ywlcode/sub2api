@@ -28,7 +28,7 @@ func (e *OpenAIAgentRecoveryError) HTTPStatus() int {
 	switch e.Reason {
 	case "continuation_history_missing":
 		return http.StatusBadRequest
-	case "readable_intent_missing", "readable_history_unsupported":
+	case "readable_intent_missing", "readable_history_unsupported", "volcengine_agent_message_unsupported":
 		return http.StatusUnprocessableEntity
 	case "owner_rate_limited":
 		return http.StatusTooManyRequests
@@ -55,6 +55,8 @@ func (e *OpenAIAgentRecoveryError) ClientMessage() string {
 		return "The previous response cannot be continued on this connection. Retry with the complete original input and no previous_response_id. The current request was not sent upstream; preserve existing tool results and do not execute tools again."
 	case "readable_intent_missing":
 		return "The current request has no readable task or summary from which a new provider conversation can be built. The opaque contents are unavailable; no generation or tool was replayed."
+	case "volcengine_agent_message_unsupported":
+		return "Volcengine Responses requires a readable subagent assignment. Resend the complete assignment as input_text; opaque or unsupported agent content cannot be forwarded."
 	case "readable_history_unsupported":
 		return "The supplied history has an unsupported readable representation. No provider state was transferred and no generation or tool was replayed."
 	case "http_previous_response_unsupported":
