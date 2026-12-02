@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, type InjectionKey } from 'vue'
 
 const STORAGE_PREFIX = 'sub2api:new-feature-notices:v1:'
+export const hideNewFeatureBadgesKey: InjectionKey<boolean> = Symbol('hideNewFeatureBadges')
 
 export const useNewFeatureNoticeStore = defineStore('newFeatureNotices', () => {
   const dismissedByUser = ref<Record<string, string[]>>({})

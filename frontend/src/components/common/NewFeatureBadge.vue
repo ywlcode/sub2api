@@ -16,9 +16,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, inject } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useNewFeatureNoticeStore } from '@/stores/newFeatureNotices'
+import { hideNewFeatureBadgesKey, useNewFeatureNoticeStore } from '@/stores/newFeatureNotices'
 
 const props = withDefaults(defineProps<{
   noticeId: string
@@ -29,11 +29,10 @@ const props = withDefaults(defineProps<{
 })
 
 const { t } = useI18n()
-const notices = useNewFeatureNoticeStore()
-watch(() => props.userId, (userId) => notices.loadUser(userId), { immediate: true })
-const visible = computed(() => props.userId != null && !notices.isDismissed(props.userId, props.noticeId))
+const notices = inject(hideNewFeatureBadgesKey, false) ? null : useNewFeatureNoticeStore()
+const visible = computed(() => notices !== null && props.userId != null && !notices.isDismissed(props.userId, props.noticeId))
 
 function dismiss(): void {
-  notices.dismiss(props.userId, props.noticeId)
+  notices?.dismiss(props.userId, props.noticeId)
 }
 </script>

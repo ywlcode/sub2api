@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { RouterView, useRouter, useRoute } from 'vue-router'
-import { computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, provide, watch } from 'vue'
 import Toast from '@/components/common/Toast.vue'
 import NavigationProgress from '@/components/common/NavigationProgress.vue'
 import AdminComplianceDialog from '@/components/admin/AdminComplianceDialog.vue'
@@ -13,6 +13,10 @@ import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { resolveSiteBillingMode } from '@/utils/siteBillingMode'
 import { lotteryAPI } from '@/api/lottery'
 import { useLotteryStore } from '@/stores/lottery'
+import { hideNewFeatureBadgesKey } from '@/stores/newFeatureNotices'
+
+// Apply to every route and teleported dialog before its first render.
+provide(hideNewFeatureBadgesKey, true)
 
 const router = useRouter()
 const route = useRoute()

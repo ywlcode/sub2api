@@ -167,6 +167,8 @@ git switch -c fix/describe-the-change project/production
 
 ### 新功能提示登记与接入
 
+**`dev-ywlcode` 的后台统一隐藏“新功能”标签和折叠菜单的提示圆点。** 移植上游功能时保留共用的 `NewFeatureBadge` 入口，新页面也遵循应用的显示策略。下文的登记和关闭验收适用于上游。
+
 本节是管理员新功能提示的完整贡献规范；开发指南和 PR 模板提供审查摘要，以本节为准。这是规范和审查清单，沿用 [PR #622](https://github.com/ranxi2001/sub2api/pull/622) 的现有机制，不新增运行时功能。
 
 新增管理员可见的功能、菜单、页签或设置项时，必须在同一个 PR 中完成以下事项，不能留到 Release 发布后补录：
