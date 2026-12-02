@@ -44,7 +44,7 @@ func volcengineAgentMessage(item map[string]any) (map[string]any, error) {
 	var text strings.Builder
 	switch content := item["content"].(type) {
 	case string:
-		text.WriteString(content)
+		_, _ = text.WriteString(content)
 	case []any:
 		for _, raw := range content {
 			part, _ := raw.(map[string]any)
@@ -68,7 +68,7 @@ func volcengineAgentMessage(item map[string]any) (map[string]any, error) {
 			if value == "" {
 				return nil, unsupported
 			}
-			text.WriteString(value)
+			_, _ = text.WriteString(value)
 		}
 	}
 	task := strings.TrimSpace(text.String())
