@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -38,16 +38,17 @@ func TestVolcengineResponsesBoundAgent(t *testing.T) {
 				var otherCache service.GatewayCache
 				if change == "shared_redis" {
 					newClient := issue805Redis(t)
-					cache = repository.NewGatewayCache(newClient())
-					otherCache = repository.NewGatewayCache(newClient())
+					cache = testutil.NewRedisGatewayCacheWithClient(newClient())
+					otherCache = testutil.NewRedisGatewayCacheWithClient(newClient())
 				}
 				h := newOpenAIResponsesFailoverTestHandlerWithCache(t, up, cache, accounts...)
 				fixture := strings.NewReplacer("gpt-5.1", model, "fixture-task-reference-715", "Process fixture-task-reference-715 once")
 				marked, blockAgents := true, false
 				send := func(body string) *httptest.ResponseRecorder {
 					c, rec := newIssue715Context(t, body)
-					key, _ := c.Get(string(middleware.ContextKeyAPIKey))
-					group := key.(*service.APIKey).Group
+					key, ok := middleware.GetAPIKeyFromContext(c)
+					require.True(t, ok)
+					group := key.Group
 					group.BlockSubagents = blockAgents
 					if change == "dedicated_group" {
 						group.Platform = service.PlatformDeepseek

@@ -17,7 +17,12 @@ func NewRedisGatewayCache(t *testing.T) service.GatewayCache {
 	redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
 	t.Cleanup(func() { _ = redisClient.Close() })
 
-	return repository.NewGatewayCache(redisClient)
+	return NewRedisGatewayCacheWithClient(redisClient)
+}
+
+// NewRedisGatewayCacheWithClient lets test nodes use separate clients of the same Redis server.
+func NewRedisGatewayCacheWithClient(client *redis.Client) service.GatewayCache {
+	return repository.NewGatewayCache(client)
 }
 
 // NewRedisConcurrencyCache uses the production Lua/cache implementation against
