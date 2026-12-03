@@ -148,9 +148,10 @@ func TestVolcengineCompactionRecovery(t *testing.T) {
 					}
 					secondText := "VALID_SUMMARY"
 					secondStatus := "completed"
-					if scenario == "both_fail" {
+					switch scenario {
+					case "both_fail":
 						secondText = ""
-					} else if scenario == "both_truncated" {
+					case "both_truncated":
 						secondText, secondStatus = "PARTIAL_DRAFT", "length"
 					}
 					upstream := &httpUpstreamRecorder{responses: []*http.Response{first, volcengineCompactionTestResponse(t, secondText, secondStatus, upstreamStream)}}
