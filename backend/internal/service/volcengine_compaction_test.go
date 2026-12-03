@@ -49,9 +49,12 @@ func volcengineCompactionTestResponse(t *testing.T, text, status string, stream 
 	}
 	terminal := "response.completed"
 	switch status {
-	case "max_output_tokens", "content_filter":
+	case "length", "max_output_tokens", "content_filter":
 		final.Status, terminal = "incomplete", "response.incomplete"
 		final.IncompleteDetails = &apicompat.ResponsesIncompleteDetails{Reason: status}
+		if text != "" {
+			final.Output[1].Status = "incomplete"
+		}
 	case "failed":
 		final.Status, terminal = "failed", "response.failed"
 		final.Error = &apicompat.ResponsesError{Code: "invalid_request_error", Message: "Invalid input history"}
@@ -113,7 +116,7 @@ func TestVolcengineCompactionRecovery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, path := range []string{"/v1/responses"} {
 		for _, stream := range []bool{false, true} {
-			for _, scenario := range []string{"normal", "thinking_only", "empty", "truncated", "eof", "both_fail", "policy", "failed", "cancelled"} {
+			for _, scenario := range []string{"normal", "thinking_only", "empty", "truncated", "ark_length", "both_truncated", "eof", "both_fail", "policy", "failed", "cancelled"} {
 				name := fmt.Sprintf("%s/stream=%t/%s", path, stream, scenario)
 				t.Run(name, func(t *testing.T) {
 					upstreamStream := stream
@@ -125,6 +128,9 @@ func TestVolcengineCompactionRecovery(t *testing.T) {
 						wantError = scenario == "both_fail"
 					case "truncated":
 						firstText, firstStatus, wantCalls = "PARTIAL_DRAFT", "max_output_tokens", 2
+					case "ark_length", "both_truncated":
+						firstText, firstStatus, wantCalls = "PARTIAL_DRAFT", "length", 2
+						wantError = scenario == "both_truncated"
 					case "eof":
 						if !upstreamStream {
 							t.Skip("EOF applies to streaming upstream")
@@ -141,10 +147,13 @@ func TestVolcengineCompactionRecovery(t *testing.T) {
 						first.Header.Set("Content-Type", "application/json")
 					}
 					secondText := "VALID_SUMMARY"
+					secondStatus := "completed"
 					if scenario == "both_fail" {
 						secondText = ""
+					} else if scenario == "both_truncated" {
+						secondText, secondStatus = "PARTIAL_DRAFT", "length"
 					}
-					upstream := &httpUpstreamRecorder{responses: []*http.Response{first, volcengineCompactionTestResponse(t, secondText, "completed", upstreamStream)}}
+					upstream := &httpUpstreamRecorder{responses: []*http.Response{first, volcengineCompactionTestResponse(t, secondText, secondStatus, upstreamStream)}}
 					svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, cache: &volcengineNoReasoningCache{}}
 					body := volcengineCompactionTestBody(t, stream)
 					c, recorder := volcengineUserContext(1, path, body)
@@ -161,6 +170,15 @@ func TestVolcengineCompactionRecovery(t *testing.T) {
 					require.NotContains(t, wire, "PARTIAL_DRAFT")
 					if wantError {
 						require.Error(t, err)
+						if scenario == "both_truncated" || scenario == "policy" {
+							require.NotNil(t, result)
+							require.True(t, result.ObservedUsageOnError)
+							require.Equal(t, 10*wantCalls, result.Usage.InputTokens)
+							require.Equal(t, 7*wantCalls, result.Usage.OutputTokens)
+						}
+						if scenario == "both_truncated" {
+							require.Contains(t, wire, "summary reached max_output_tokens")
+						}
 						var failover *UpstreamFailoverError
 						require.False(t, errors.As(err, &failover), "recovery must not enter another retry/scheduling loop")
 						if scenario == "failed" {
@@ -335,6 +353,27 @@ func TestVolcengineCompactionOutputCap(t *testing.T) {
 				require.Equal(t, want, gjson.GetBytes(sent, "max_output_tokens").Int())
 			}
 			require.NoError(t, resp.Request.Context().Err(), "helper timeout must not cancel the returned response context")
+		})
+	}
+}
+
+func TestVolcengineCompactionIncompleteMessageCannotComplete(t *testing.T) {
+	const item = `{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"PARTIAL_DRAFT"}]}`
+	for _, tc := range []struct {
+		name, contentType, body string
+	}{
+		{"json", "application/json", `{"status":"completed","output":[` + item + `],"usage":{"output_tokens":3}}`},
+		{"sse", "text/event-stream", "data: " + `{"type":"response.output_item.done","output_index":0,"item":` + item + `}` + "\n\n" +
+			"data: " + `{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"output_tokens":3}}}` + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{Header: http.Header{"Content-Type": {tc.contentType}}, Body: io.NopCloser(strings.NewReader(tc.body))}
+			defer func() { _ = resp.Body.Close() }()
+			final, retryable, reason := readVolcengineCompaction(resp)
+			require.NotEmpty(t, reason)
+			require.False(t, retryable)
+			require.NotNil(t, final)
+			require.Equal(t, 3, final.Usage.OutputTokens)
 		})
 	}
 }

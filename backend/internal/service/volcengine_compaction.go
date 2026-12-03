@@ -203,8 +203,9 @@ func forwardVolcengineTextCompaction(req *http.Request, body []byte, send func(*
 
 type volcengineCompactionPart struct{ output, content int }
 type volcengineCompactionText struct {
-	parts map[volcengineCompactionPart]*strings.Builder
-	bytes int
+	parts             map[volcengineCompactionPart]*strings.Builder
+	bytes             int
+	incompleteMessage bool
 }
 
 func (s *volcengineCompactionText) add(output, content int, text string, snapshot bool) bool {
@@ -238,7 +239,15 @@ func (s *volcengineCompactionText) item(index int, item apicompat.ResponsesOutpu
 	if item.Type == "reasoning" {
 		return true
 	}
-	if item.Type != "message" || item.Role != "assistant" || item.Status != "" && item.Status != "completed" {
+	if item.Type != "message" || item.Role != "assistant" {
+		return false
+	}
+	switch item.Status {
+	case "", "completed":
+	case "incomplete":
+		// Ark closes a truncated message before sending the terminal reason and usage.
+		s.incompleteMessage = true
+	default:
 		return false
 	}
 	for i, part := range item.Content {
@@ -359,10 +368,10 @@ func readVolcengineCompactionWithCyber(resp *http.Response, cyberBody *[]byte) (
 	if final == nil {
 		return nil, true, "terminal event has no response object"
 	}
-	if terminal == "response.incomplete" && final.IncompleteDetails != nil && final.IncompleteDetails.Reason == "max_output_tokens" {
-		return final, true, "summary reached max_output_tokens"
-	}
-	if terminal != "response.completed" && terminal != "response.done" || final.Status != "completed" || final.Error != nil || final.IncompleteDetails != nil {
+	lengthLimited := terminal == "response.incomplete" && final.Status == "incomplete" && final.Error == nil && final.IncompleteDetails != nil &&
+		(final.IncompleteDetails.Reason == "length" || final.IncompleteDetails.Reason == "max_output_tokens")
+	completed := (terminal == "response.completed" || terminal == "response.done") && final.Status == "completed" && final.Error == nil && final.IncompleteDetails == nil
+	if !lengthLimited && !completed {
 		retryable := terminal == "response.failed" && openAIStreamFailedEventShouldFailover(mustMarshalVolcengineCompaction(final), "")
 		return final, retryable, "upstream did not complete the summary"
 	}
@@ -370,6 +379,12 @@ func readVolcengineCompactionWithCyber(resp *http.Response, cyberBody *[]byte) (
 		if !text.item(i, item) {
 			return final, false, "unexpected summary output item"
 		}
+	}
+	if lengthLimited {
+		return final, true, "summary reached max_output_tokens"
+	}
+	if text.incompleteMessage {
+		return final, false, "completed response contains an incomplete summary message"
 	}
 	summary := text.text()
 	if strings.TrimSpace(summary) == "" {
