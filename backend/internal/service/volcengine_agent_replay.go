@@ -4,7 +4,35 @@ import (
 	"context"
 	"strings"
 	"unicode"
+
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
+
+// Tool continuations can repeat an acknowledged assignment without the Codex
+// parent header. Only an exact scoped record for every agent item qualifies.
+func (r *openAIAgentRecoveryRequest) isKnownVolcengineAssignment(ctx context.Context, c *gin.Context, body []byte) bool {
+	if c == nil || r.conflict || r.mixedOwners || r.lookupErr != nil || r.disallowLearning || GetOpenAIClientTransport(c) == OpenAIClientTransportWS {
+		return false
+	}
+	group := apiKeyGroup(getAPIKeyFromContext(c))
+	if group == nil || group.BlockSubagents {
+		return false
+	}
+	platform, resolved := ResolvedTargetPlatformFromContext(ctx)
+	if !resolved {
+		platform = group.Platform
+	}
+	if platform != PlatformDeepseek || gjson.GetBytes(body, "previous_response_id").String() != "" {
+		return false
+	}
+	for _, key := range r.keys {
+		if !r.known[key] {
+			return false
+		}
+	}
+	return len(gjson.GetBytes(body, `input.#(type=="agent_message")#.type`).Array()) == len(r.keys)
+}
 
 // Derive both expected inputs from the frozen request. Forward still runs the
 // ordinary builders and installs the reverse mapping for any client tools.

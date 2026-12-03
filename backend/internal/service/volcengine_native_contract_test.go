@@ -475,3 +475,40 @@ func TestVolcengineSubagentRejectsChangedTaskBeforeSend(t *testing.T) {
 	var refusal *OpenAIAgentRecoveryError
 	require.ErrorAs(t, err, &refusal)
 }
+
+func TestVolcengineBoundAgentSchedulingScope(t *testing.T) {
+	const model = "deepseek-v4-1-flash-261017"
+	group := int64(2)
+	account := volcengineTestAccount()
+	account.GroupIDs = []int64{group}
+	svc := newOpenAIRejectedFieldTestService(nil)
+	svc.accountRepo = schedulerTestOpenAIAccountRepo{accounts: []Account{*account}}
+	scheduler := newDefaultOpenAIAccountScheduler(svc, nil)
+	for _, tc := range []struct {
+		name   string
+		change func(*OpenAIAccountScheduleRequest, *openAIAgentRecoveryRequest)
+	}{
+		{"platform", func(req *OpenAIAccountScheduleRequest, _ *openAIAgentRecoveryRequest) { req.Platform = PlatformKimi }},
+		{"model", func(req *OpenAIAccountScheduleRequest, _ *openAIAgentRecoveryRequest) { req.RequestedModel = "other" }},
+		{"session", func(req *OpenAIAccountScheduleRequest, _ *openAIAgentRecoveryRequest) { req.SessionHash = "other" }},
+		{"group", func(req *OpenAIAccountScheduleRequest, _ *openAIAgentRecoveryRequest) { req.GroupID = nil }},
+		{"websocket", func(req *OpenAIAccountScheduleRequest, _ *openAIAgentRecoveryRequest) {
+			req.RequiredTransport = OpenAIUpstreamTransportResponsesWebsocketV2Ingress
+		}},
+		{"compaction", func(_ *OpenAIAccountScheduleRequest, r *openAIAgentRecoveryRequest) { r.disallowLearning = true }},
+		{"omitted_history", func(_ *OpenAIAccountScheduleRequest, r *openAIAgentRecoveryRequest) { r.omittedHistory = true }},
+		{"omitted_error_history", func(_ *OpenAIAccountScheduleRequest, r *openAIAgentRecoveryRequest) { r.omittedErrorHistory = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := OpenAIAccountScheduleRequest{Platform: PlatformDeepseek, RequestedModel: model, SessionHash: "child", GroupID: &group}
+			r := &openAIAgentRecoveryRequest{session: req.SessionHash, model: model, groupID: group, subagentDispatch: true,
+				owner: &openAIAgentRecoveryBinding{accountID: account.ID, config: openAIAgentRecoveryConfig(account, model)}}
+			tc.change(&req, r)
+			selected, _, err := scheduler.Select(context.WithValue(context.Background(), openAIAgentRecoveryContextKey{}, r), req)
+			require.Nil(t, selected)
+			var refusal *OpenAIAgentRecoveryError
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, "owner_unavailable", refusal.Reason)
+		})
+	}
+}

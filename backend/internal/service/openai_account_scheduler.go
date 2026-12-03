@@ -439,7 +439,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		return nil, decision, openAIRecoveryDiagnosticError("owner_conflict", recovery.diagnostics.subreason, recovery)
 	}
 	if recovery != nil && recovery.owner != nil {
-		if req.Platform != PlatformOpenAI || req.SessionHash != recovery.session ||
+		arkHTTP := req.Platform == PlatformDeepseek && recovery.supportsVolcengineReplay() &&
+			(req.RequiredTransport == OpenAIUpstreamTransportAny || req.RequiredTransport == OpenAIUpstreamTransportHTTPSSE)
+		if (req.Platform != PlatformOpenAI && !arkHTTP) || req.SessionHash != recovery.session ||
 			derefGroupID(req.GroupID) != recovery.groupID || req.RequestedModel != recovery.model {
 			return nil, decision, ownerUnavailable("request_scope", recovery.owner.accountID)
 		}

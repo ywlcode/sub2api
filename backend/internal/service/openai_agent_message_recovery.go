@@ -149,10 +149,6 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	request.diagnostics.tools, _ = inspectOpenAIWSCompletedTools(body)
 	request.diagnostics.shadow, _ = ctx.Value(openAIRecoveryShadowStateKey{}).(openAIRecoveryShadowState)
 	request.diagnostics.owners = openAIRecoveryOwnerCounts{observed: true, total: len(request.items), unexamined: len(request.items)}
-	if request.preservesHistory() {
-		request.inputDigest = openAIAgentRecoveryInputDigest(body)
-		request.replaySource = append([]byte(nil), body...)
-	}
 	gjson.GetBytes(body, "input").ForEach(func(_, item gjson.Result) bool {
 		request.toolResult = request.toolResult || isCodexToolCallOutputItemType(item.Get("type").String())
 		return !request.toolResult
@@ -200,6 +196,13 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 		copy := binding
 		request.owner = &copy
 	}
+	if !request.subagentDispatch && request.ownerBindingRequired() {
+		request.subagentDispatch = request.isKnownVolcengineAssignment(ctx, c, body)
+	}
+	if request.preservesHistory() {
+		request.inputDigest = openAIAgentRecoveryInputDigest(body)
+		request.replaySource = append([]byte(nil), body...)
+	}
 	return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 }
 
@@ -246,14 +249,16 @@ func (r *openAIAgentRecoveryRequest) preservesHistory() bool {
 	return r != nil && (r.subagentDispatch || r.omittedErrorHistory || r.omittedHistory || (r.disableOwnerBinding && len(r.items) > 0))
 }
 
-// Ark has an explicit stateless Responses adapter for readable Codex assignments.
-// Omitted histories, response pointers and compaction retain their own contracts.
+// Only stateless, readable Codex assignments have an Ark HTTP Responses adapter.
+func (r *openAIAgentRecoveryRequest) supportsVolcengineReplay() bool {
+	return r != nil && r.subagentDispatch && !r.omittedHistory && !r.omittedErrorHistory && !r.disallowLearning && r.previousResponseID == ""
+}
+
 func (r *openAIAgentRecoveryRequest) supportsNativeAccount(account *Account) bool {
 	if account == nil {
 		return false
 	}
-	return account.IsOpenAI() || (r != nil && r.subagentDispatch && !r.omittedHistory && !r.omittedErrorHistory &&
-		!r.disallowLearning && r.previousResponseID == "" && account.IsDeepSeekVolcengineCompatibilityEnabled() && account.UsesNativeCNResponses())
+	return account.IsOpenAI() || (r.supportsVolcengineReplay() && account.IsDeepSeekVolcengineCompatibilityEnabled() && account.UsesNativeCNResponses())
 }
 
 func openAIAgentRecoveryPreservesHistory(ctx context.Context) bool {
