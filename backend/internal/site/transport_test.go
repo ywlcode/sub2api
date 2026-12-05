@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -202,7 +204,15 @@ func testSiteConcurrentStreams(t *testing.T, forwardHTTP1Only bool) {
 	router := gin.New()
 	router.Use(f.manager.Ingress())
 	router.POST("/v1/responses", func(c *gin.Context) { c.Status(http.StatusTeapot) })
-	secondary := httptest.NewServer(router)
+	var returnedToPool atomic.Int32
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trace := &httptrace.ClientTrace{PutIdleConn: func(err error) {
+			if err == nil {
+				returnedToPool.Add(1)
+			}
+		}}
+		router.ServeHTTP(w, r.WithContext(httptrace.WithClientTrace(r.Context(), trace)))
+	}))
 	t.Cleanup(secondary.Close)
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	results := make(chan string, count)
@@ -265,6 +275,9 @@ func testSiteConcurrentStreams(t *testing.T, forwardHTTP1Only bool) {
 		case <-ctx.Done():
 			t.Fatal("model streams did not finish")
 		}
+	}
+	if forwardHTTP1Only {
+		require.EqualValues(t, 160, returnedToPool.Load(), "idle connections retained after 200 concurrent streams")
 	}
 }
 
