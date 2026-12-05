@@ -2,7 +2,6 @@ package site
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -10,9 +9,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodycompression"
 	"github.com/gin-gonic/gin"
 )
 
@@ -35,18 +36,17 @@ func (m *Manager) peer(c *gin.Context) *Peer {
 	return nil
 }
 func decodeSiteRequest(c *gin.Context, target any) error {
-	var reader io.Reader = http.MaxBytesReader(c.Writer, c.Request.Body, maxSyncBody)
-	if c.GetHeader("Content-Encoding") == "gzip" {
-		gz, err := gzip.NewReader(reader)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = gz.Close() }()
-		reader = gz
-	} else if c.GetHeader("Content-Encoding") != "" {
-		return errors.New("unsupported site encoding")
+	wire := &io.LimitedReader{R: http.MaxBytesReader(c.Writer, c.Request.Body, maxSyncBody+1), N: maxSyncBody + 1}
+	reader, err := bodycompression.Reader(wire, strings.Join(c.Request.Header.Values("Content-Encoding"), ","))
+	if err != nil {
+		return err
 	}
-	return decodeLimited(reader, target, maxSyncBody)
+	defer func() { _ = reader.Close() }()
+	err = decodeLimited(reader, target, maxSyncBody)
+	if wire.N == 0 {
+		return errors.New("site request exceeds wire limit")
+	}
+	return err
 }
 func (m *Manager) DeliveryHandler(c *gin.Context) {
 	peer := m.peer(c)
@@ -73,8 +73,7 @@ func (m *Manager) DeliveryHandler(c *gin.Context) {
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 		return
 	}
-	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, output)
+	encodeSiteResponse(c, output)
 }
 
 type siteTransfer struct {
@@ -87,7 +86,7 @@ func (m *Manager) postSite(ctx context.Context, client *http.Client, path string
 	if err != nil {
 		return stats, err
 	}
-	packed, err := compress(raw)
+	packed, encoding, err := bodycompression.Pack(ctx, raw, m.peerZstd.Load())
 	if err != nil {
 		return stats, err
 	}
@@ -98,8 +97,10 @@ func (m *Manager) postSite(ctx context.Context, client *http.Client, path string
 	}
 	req.Header.Set("Authorization", "Bearer "+m.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Content-Encoding", "gzip")
-	req.Header.Set("Accept-Encoding", "gzip")
+	if encoding != "" {
+		req.Header.Set("Content-Encoding", encoding)
+	}
+	req.Header.Set("Accept-Encoding", siteEncodings)
 	switch path {
 	case DeliveryPath:
 		var finish func(error)
@@ -119,6 +120,11 @@ func (m *Manager) postSite(ctx context.Context, client *http.Client, path string
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		// A rolled-back primary rejects zstd control requests. The normal
+		// synchronization/outbox loop may try again; never replay a POST here.
+		if encoding == "zstd" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnsupportedMediaType) {
+			m.peerZstd.Store(false)
+		}
 		return stats, &siteHTTPError{path: path, status: resp.StatusCode}
 	}
 	if page, ok := output.(*SyncResponse); ok && input.catalog != "" {
@@ -135,19 +141,24 @@ func (m *Manager) postSite(ctx context.Context, client *http.Client, path string
 		}
 	}
 	wire := &countingReader{r: io.LimitReader(resp.Body, maxSyncBody+1)}
-	var reader io.Reader = wire
-	if resp.Header.Get("Content-Encoding") == "gzip" {
-		gz, e := gzip.NewReader(wire)
-		if e != nil {
-			return stats, e
-		}
-		defer func() { _ = gz.Close() }()
-		reader = gz
-	} else if resp.Header.Get("Content-Encoding") != "" {
-		return stats, errors.New("unsupported synchronization encoding")
+	reader, err := bodycompression.Reader(wire, strings.Join(resp.Header.Values("Content-Encoding"), ","))
+	if err != nil {
+		return stats, err
 	}
+	defer func() { _ = reader.Close() }()
 	decoded := &countingReader{r: reader}
 	err = decodeLimited(decoded, output, maxSyncBody)
+	// A cancelled connection can surface as EOF in the middle of JSON.
+	// Report the request deadline so the existing sync retry policy applies.
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
+	if err == nil && wire.n > maxSyncBody {
+		err = errors.New("site response exceeds wire limit")
+	}
+	if page, ok := output.(*SyncResponse); ok && err == nil && path == SyncPath {
+		page.peerZstd = acceptsCoding(strings.Join(resp.Header.Values("Accept-Encoding"), ","), "zstd")
+	}
 	stats.downloadJSON, stats.downloadWire = decoded.n, wire.n
 	return stats, err
 }
@@ -290,7 +301,7 @@ func (m *Manager) runDelivery(ctx context.Context) {
 	}
 }
 
-func encodeSiteResponse(c *gin.Context, output SyncResponse) {
+func encodeSiteResponse(c *gin.Context, output any) {
 	raw, err := json.Marshal(output)
 	if err != nil {
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -300,12 +311,24 @@ func encodeSiteResponse(c *gin.Context, output SyncResponse) {
 		c.AbortWithStatus(http.StatusRequestEntityTooLarge)
 		return
 	}
-	packed, err := compress(raw)
-	if err != nil {
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
+	// Accept-Encoding in a response advertises accepted request codings.
+	// Old clients advertise only gzip and can also read an identity response.
+	c.Header("Accept-Encoding", siteEncodings)
+	c.Header("Vary", "Accept-Encoding")
+	accepted := strings.Join(c.Request.Header.Values("Accept-Encoding"), ",")
+	zstdOK := acceptsCoding(accepted, "zstd")
+	enc := bodycompression.Encoding(int64(len(raw)), zstdOK)
+	packed := raw
+	if enc != "" && acceptsCoding(accepted, enc) {
+		packed, enc, err = bodycompression.Pack(c.Request.Context(), raw, zstdOK)
+		if err != nil {
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		if enc != "" {
+			c.Header("Content-Encoding", enc)
+		}
 	}
-	c.Header("Content-Encoding", "gzip")
 	c.Header("Cache-Control", "no-store")
 	c.Data(http.StatusOK, "application/json", packed)
 }
@@ -328,4 +351,29 @@ func validateReceiptProofs(expected, received map[int64]string, accepted []int64
 		}
 	}
 	return nil
+}
+
+// Site clients list their supported codings explicitly. A wildcard is not a
+// capability announcement: only enable the new codec for a named peer.
+const siteEncodings = "gzip, zstd"
+
+func acceptsCoding(header, want string) bool {
+	for item := range strings.SplitSeq(header, ",") {
+		parts := strings.Split(item, ";")
+		if !strings.EqualFold(strings.TrimSpace(parts[0]), want) {
+			continue
+		}
+		for _, p := range parts[1:] {
+			k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+				return false
+			}
+			q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil || !(q > 0 && q <= 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

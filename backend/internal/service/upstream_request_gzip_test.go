@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodycompression"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
@@ -49,7 +50,7 @@ func TestRequestGzipGatewayWireAndReplay(t *testing.T) {
 			// Exercise the 20 MiB relay use case without retaining another raw copy.
 			body := []byte(`{"model":"deepseek-test","input":"` + strings.Repeat("a", 20<<20) + `"}`)
 			upstream := gzipTestHTTP{send: func(r *http.Request) (*http.Response, error) {
-				require.Equal(t, "gzip", r.Header.Get("Content-Encoding"))
+				require.Equal(t, "zstd", r.Header.Get("Content-Encoding"))
 				require.Equal(t, "Bearer fixture-key", r.Header.Get("Authorization"))
 				wire, err := io.ReadAll(r.Body)
 				require.NoError(t, err)
@@ -61,7 +62,7 @@ func TestRequestGzipGatewayWireAndReplay(t *testing.T) {
 				for i := 0; i < 2; i++ {
 					replay, err := r.GetBody()
 					require.NoError(t, err)
-					gz, err := gzip.NewReader(replay)
+					gz, err := bodycompression.Reader(replay, "zstd")
 					require.NoError(t, err)
 					decoded, err := io.ReadAll(gz)
 					require.NoError(t, err)
@@ -204,72 +205,79 @@ func TestRequestGzipKeepsStreamingResponses(t *testing.T) {
 }
 
 func TestRequestGzipPreservesLateEgressTimezoneRewrite(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Content-Encoding") != "gzip" {
-			http.Error(w, "expected compressed body", 400)
-			return
-		}
-		gz, err := gzip.NewReader(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		defer func() { _ = gz.Close() }()
-		decoded, err := io.ReadAll(gz)
-		want := r.URL.Query().Get("timezone")
-		if err != nil || !bytes.Contains(decoded, []byte("<timezone>"+want+"</timezone>")) || r.Header.Get("X-Timezone") != want {
-			http.Error(w, "body and headers must use the actual egress timezone", 400)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-	probe := &egressTimezoneProber{probe: func(_ context.Context, proxy string) (*ProxyExitInfo, int64, error) {
-		zone := "Asia/Tokyo"
-		if proxy == "http://proxy-b:8080" {
-			zone = "America/Los_Angeles"
-		}
-		return &ProxyExitInfo{IP: "203.0.113.10", Timezone: zone}, 0, nil
-	}}
-	svc := timezoneAutoService(true, true, probe)
-	account := gzipTestAccount(PlatformOpenAI, true)
-	ctx, cancel := context.WithTimeout(svc.withRequestTimezoneEgress(t.Context(), account), 5*time.Second)
-	defer cancel()
-	body := localeTestBody([]string{"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>", strings.Repeat("context ", 1024)}, nil)
-	original := gzipTestRequest(t, body).WithContext(ctx)
-	original.Header.Set("X-Timezone", "Asia/Shanghai")
-	for _, tc := range []struct{ proxy, timezone string }{
-		{"http://proxy-a:8080", "Asia/Tokyo"},
-		{"http://proxy-b:8080", "America/Los_Angeles"},
-	} {
-		retry, err := cloneUpstreamRequestForRetry(ctx, original)
-		require.NoError(t, err)
-		retry.URL, err = retry.URL.Parse(server.URL)
-		require.NoError(t, err)
-		query := retry.URL.Query()
-		query.Set("timezone", tc.timezone)
-		retry.URL.RawQuery = query.Encode()
-		upstream := gzipTestHTTP{send: func(r *http.Request) (*http.Response, error) {
-			// The repository binds the final egress after the account decorator.
-			bound, err := BindOpenAIRequestTimezone(r, tc.proxy)
-			if err != nil {
-				return nil, err
+	for _, tc := range []struct {
+		enc     string
+		repeats int
+	}{{"gzip", 1024}, {"zstd", 70000}} {
+		t.Run(tc.enc, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Content-Encoding") != tc.enc {
+					http.Error(w, "expected compressed body", 400)
+					return
+				}
+				gz, err := bodycompression.Reader(r.Body, tc.enc)
+				if err != nil {
+					http.Error(w, err.Error(), 400)
+					return
+				}
+				defer func() { _ = gz.Close() }()
+				decoded, err := io.ReadAll(gz)
+				want := r.URL.Query().Get("timezone")
+				if err != nil || !bytes.Contains(decoded, []byte("<timezone>"+want+"</timezone>")) || r.Header.Get("X-Timezone") != want {
+					http.Error(w, "body and headers must use the actual egress timezone", 400)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			probe := &egressTimezoneProber{probe: func(_ context.Context, proxy string) (*ProxyExitInfo, int64, error) {
+				zone := "Asia/Tokyo"
+				if proxy == "http://proxy-b:8080" {
+					zone = "America/Los_Angeles"
+				}
+				return &ProxyExitInfo{IP: "203.0.113.10", Timezone: zone}, 0, nil
+			}}
+			svc := timezoneAutoService(true, true, probe)
+			account := gzipTestAccount(PlatformOpenAI, true)
+			ctx, cancel := context.WithTimeout(svc.withRequestTimezoneEgress(t.Context(), account), 5*time.Second)
+			defer cancel()
+			body := localeTestBody([]string{"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>", strings.Repeat("context ", tc.repeats)}, nil)
+			original := gzipTestRequest(t, body).WithContext(ctx)
+			original.Header.Set("X-Timezone", "Asia/Shanghai")
+			for _, tc := range []struct{ proxy, timezone string }{
+				{"http://proxy-a:8080", "Asia/Tokyo"},
+				{"http://proxy-b:8080", "America/Los_Angeles"},
+			} {
+				retry, err := cloneUpstreamRequestForRetry(ctx, original)
+				require.NoError(t, err)
+				retry.URL, err = retry.URL.Parse(server.URL)
+				require.NoError(t, err)
+				query := retry.URL.Query()
+				query.Set("timezone", tc.timezone)
+				retry.URL.RawQuery = query.Encode()
+				upstream := gzipTestHTTP{send: func(r *http.Request) (*http.Response, error) {
+					// The repository binds the final egress after the account decorator.
+					bound, err := BindOpenAIRequestTimezone(r, tc.proxy)
+					if err != nil {
+						return nil, err
+					}
+					return server.Client().Do(bound)
+				}}
+				resp, err := accountRequestGzipHTTP(upstream, account).Do(retry, tc.proxy, account.ID, 1)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusNoContent, resp.StatusCode)
+				require.NoError(t, resp.Body.Close())
 			}
-			return server.Client().Do(bound)
-		}}
-		resp, err := accountRequestGzipHTTP(upstream, account).Do(retry, tc.proxy, account.ID, 1)
-		require.NoError(t, err)
-		require.Equal(t, http.StatusNoContent, resp.StatusCode)
-		require.NoError(t, resp.Body.Close())
+			require.Empty(t, original.Header.Get("Content-Encoding"))
+			require.Equal(t, "Asia/Shanghai", original.Header.Get("X-Timezone"))
+			replay, err := original.GetBody()
+			require.NoError(t, err)
+			defer func() { _ = replay.Close() }()
+			unchanged, err := io.ReadAll(replay)
+			require.NoError(t, err)
+			require.Equal(t, body, unchanged)
+		})
 	}
-	require.Empty(t, original.Header.Get("Content-Encoding"))
-	require.Equal(t, "Asia/Shanghai", original.Header.Get("X-Timezone"))
-	replay, err := original.GetBody()
-	require.NoError(t, err)
-	defer func() { _ = replay.Close() }()
-	unchanged, err := io.ReadAll(replay)
-	require.NoError(t, err)
-	require.Equal(t, body, unchanged)
 }
 
 func TestRequestGzipSettingsValidation(t *testing.T) {

@@ -2,7 +2,6 @@ package site
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodycompression"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/transportpolicy"
@@ -59,6 +59,7 @@ type Manager struct {
 	BodyBudget       *pkghttputil.BodyMemoryBudget
 	current          atomic.Pointer[lease]
 	identityVerified atomic.Bool
+	peerZstd         atomic.Bool // learned from validated configuration pages; never persisted
 	lastSync         atomic.Pointer[SyncStats]
 	peers            map[string]*peerSnapshot
 	version          string // owned by the single synchronization loop
@@ -324,6 +325,7 @@ func (m *Manager) syncOnce(parent context.Context) (err error) {
 		stats.DownloadJSONBytes += transfer.downloadJSON
 		stats.DownloadWireBytes += transfer.downloadWire
 		if page.Cursor == "" {
+			output.peerZstd = page.peerZstd
 			output.catalog = page.catalog
 			break
 		}
@@ -370,6 +372,7 @@ func (m *Manager) syncOnce(parent context.Context) (err error) {
 		}
 	}
 	m.version, m.primaryID = output.Version, output.PrimaryID
+	m.peerZstd.Store(output.peerZstd)
 	m.identityVerified.Store(true)
 	if !covered {
 		m.current.Store(nil)
@@ -517,11 +520,14 @@ func (m *Manager) Ingress() gin.HandlerFunc {
 				c.AbortWithStatus(http.StatusRequestEntityTooLarge)
 				return
 			}
+			encoding := strings.TrimSpace(strings.Join(c.Request.Header.Values("Content-Encoding"), ","))
+			plain := encoding == "" || strings.EqualFold(encoding, "identity")
 			body := wire
 			inspectCtx, releaseInspection := pkghttputil.WithRequestBodyMemoryScope(ctx)
 			defer releaseInspection()
-			if c.GetHeader("Content-Encoding") != "" {
+			if !plain {
 				inspect := c.Request.Clone(inspectCtx)
+				inspect.Header.Set("Content-Encoding", encoding)
 				inspect.Body = io.NopCloser(bytes.NewReader(wire))
 				body, err = pkghttputil.ReadRequestBodyWithPreallocLimit(inspect, bodyLimit)
 				if err != nil {
@@ -546,21 +552,21 @@ func (m *Manager) Ingress() gin.HandlerFunc {
 					c.Request.Body = io.NopCloser(bytes.NewReader(wire))
 				}
 			} else {
-				if c.GetHeader("Content-Encoding") == "" && len(wire) >= 1024 {
+				if plain && len(wire) >= bodycompression.MinSize {
 					// Bound bytes.Buffer's capacity growth before compression. The
 					// input remains reserved until the handler finishes.
 					if err := pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(wire))*2+1<<20); err != nil {
 						abortBodyRead(c, err)
 						return
 					}
-					packed, err := compress(wire)
+					packed, encoding, err := bodycompression.Pack(ctx, wire, m.peerZstd.Load())
 					if err != nil {
 						c.AbortWithStatus(http.StatusInternalServerError)
 						return
 					}
-					if len(packed) < len(wire) {
+					if encoding != "" {
 						wire = packed
-						c.Request.Header.Set("Content-Encoding", "gzip")
+						c.Request.Header.Set("Content-Encoding", encoding)
 					}
 				}
 				c.Request.Body = io.NopCloser(bytes.NewReader(wire))
@@ -602,21 +608,6 @@ func unavailable(c *gin.Context) {
 
 func modelPath(p string) bool {
 	return strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/v1beta/") || p == "/responses" || strings.HasPrefix(p, "/responses/") || p == "/chat/completions" || p == "/messages" || p == "/messages/count_tokens" || p == "/models" || strings.HasPrefix(p, "/models/") || strings.HasPrefix(p, "/backend-api/codex/") || strings.HasPrefix(p, "/antigravity/") || p == "/alpha/search"
-}
-
-func compress(raw []byte) ([]byte, error) {
-	var b bytes.Buffer
-	w, err := gzip.NewWriterLevel(&b, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = w.Write(raw); err != nil {
-		return nil, err
-	}
-	if err = w.Close(); err != nil {
-		return nil, err
-	}
-	return b.Bytes(), nil
 }
 
 // Large diagnostics must not make a whole outbox page permanently exceed the

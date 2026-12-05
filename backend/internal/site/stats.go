@@ -3,7 +3,7 @@ package site
 import "time"
 
 // SyncStats counts HTTP body bytes, excluding HTTP/TLS/TCP framing. JSON is
-// uncompressed; wire is gzip. Values never include policy or credential data.
+// uncompressed; wire is the actual identity/gzip/zstd representation. Values never include policy or credential data.
 type SyncStats struct {
 	CompletedAt       time.Time `json:"completed_at"`
 	DurationMS        int64     `json:"duration_ms"`

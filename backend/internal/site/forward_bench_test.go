@@ -14,7 +14,7 @@ import (
 )
 
 // Compare the phase guard with the same transport without the guard. Both use
-// real TLS/H2 forwarding, ingress model inspection and gzip. At GOMAXPROCS=4,
+// real TLS/H2 forwarding, ingress model inspection and request compression. At GOMAXPROCS=4,
 // SetParallelism(50) supplies 200 concurrent clients. No paid upstream is used.
 func BenchmarkSiteForward200(b *testing.B) {
 	gin.SetMode(gin.TestMode)

@@ -10,8 +10,8 @@ export default {
         hint: 'Allow paired secondary sites to use this account and its supported models. The primary can still use it. Changes sync automatically; the upstream must be reachable from secondary sites.'
       },
       requestGzip: {
-        title: 'Gzip request bodies',
-        hint: 'Off by default. Enable only when the upstream accepts gzip request bodies. Compresses JSON HTTP requests of at least 1 KiB when compression reduces their size. Does not apply to WebSocket or file uploads.'
+        title: 'Request body compression',
+        hint: 'Off by default. Enable only if the upstream accepts both gzip and zstd request bodies. JSON bodies under 1 KiB stay uncompressed; 1–512 KiB inclusive uses gzip, and larger bodies use zstd. The original body is used if compression does not save bytes. Does not apply to WebSocket or file uploads.'
       },
       timer: {
         "manage": "Scheduled tasks",

@@ -445,6 +445,7 @@ func TestSiteProxyFlushesAndCancelsUpstream(t *testing.T) {
 
 func TestSiteSyncStatsFullDeltaAndHeartbeat(t *testing.T) {
 	m, primary, _, _ := pairedSites(t)
+	primary.snapshot.Rows[0].Value = json.RawMessage(`{"description":"` + strings.Repeat("configured policy ", 10000) + `"}`)
 	require.NoError(t, m.syncOnce(t.Context()))
 	full, ok := m.LastSync()
 	require.True(t, ok)
@@ -455,6 +456,23 @@ func TestSiteSyncStatsFullDeltaAndHeartbeat(t *testing.T) {
 	idle, _ := m.LastSync()
 	require.False(t, idle.Full)
 	require.Zero(t, idle.Rows)
-	require.Less(t, idle.DownloadWireBytes, full.DownloadWireBytes)
-	_ = primary
+	require.Less(t, full.DownloadWireBytes, full.DownloadJSONBytes)
+	require.Equal(t, idle.UploadJSONBytes, idle.UploadWireBytes)
+	require.Equal(t, idle.DownloadJSONBytes, idle.DownloadWireBytes)
+}
+
+// Old peers used gzip even for small control messages.
+func compress(raw []byte) ([]byte, error) {
+	var b bytes.Buffer
+	w, err := gzip.NewWriterLevel(&b, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = w.Write(raw); err != nil {
+		return nil, err
+	}
+	if err = w.Close(); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
 }

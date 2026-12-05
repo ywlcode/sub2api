@@ -97,6 +97,7 @@ type SyncRequest struct {
 }
 
 type SyncResponse struct {
+	peerZstd       bool             // from the HTTP response; deliberately outside the signed/hashed JSON contracts
 	catalog        string           // validated header on this particular configuration page
 	Egress         *EgressSettings  `json:"egress,omitempty"`
 	ReceiptDigests map[int64]string `json:"receipt_digests,omitempty"`

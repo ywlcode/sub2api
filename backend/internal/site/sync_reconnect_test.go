@@ -40,6 +40,7 @@ func TestSiteSyncTimeoutDiscardsStalledConnection(t *testing.T) {
 					return
 				}
 				c, _ := gin.CreateTestContext(w)
+				c.Request = r
 				encodeSiteResponse(c, SyncResponse{Protocol: ProtocolVersion, NodeID: "office", PrimaryID: "main", Version: "v1", Full: true})
 			}))
 			server.EnableHTTP2 = true
@@ -88,6 +89,7 @@ func TestSiteSyncUsesFiveWarmPoolsAndPreservesLeaseRules(t *testing.T) {
 						return
 					}
 					c, _ := gin.CreateTestContext(w)
+					c.Request = r
 					encodeSiteResponse(c, SyncResponse{Protocol: ProtocolVersion, NodeID: "office", PrimaryID: "main", Version: "v1", Schema: "test-schema", Full: true})
 				}))
 				server.EnableHTTP2 = true
@@ -172,6 +174,7 @@ func TestSiteSyncRetriesTransientStatusButNotAuthOrInvalidData(t *testing.T) {
 					return
 				}
 				c, _ := gin.CreateTestContext(w)
+				c.Request = r
 				encodeSiteResponse(c, SyncResponse{Protocol: ProtocolVersion, NodeID: "office", PrimaryID: "main", Version: "v1", Schema: "test-schema", Full: true})
 			}))
 			defer server.Close()

@@ -2,7 +2,6 @@ package service
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -11,13 +10,14 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodycompression"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 )
 
 const AccountExtraRequestGzipEnabled = "request_gzip_enabled"
 
-const upstreamRequestGzipMinBytes = 1024
+const upstreamRequestGzipMinBytes = bodycompression.MinSize
 
 // RequestGzipEnabled is opt-in for API-key HTTP relays. OAuth and signed
 // provider requests must not have their wire representation changed here.
@@ -93,7 +93,7 @@ func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
 	if req.Header.Get("Upgrade") != "" || len(req.Trailer) != 0 {
 		return req, nil
 	}
-	encoding := strings.TrimSpace(req.Header.Get("Content-Encoding"))
+	encoding := strings.TrimSpace(strings.Join(req.Header.Values("Content-Encoding"), ","))
 	if encoding != "" && !strings.EqualFold(encoding, "identity") {
 		return req, nil
 	}
@@ -108,38 +108,28 @@ func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
 	// by protocol fallbacks, retries, request hashing or billing.
 	body, err := req.GetBody()
 	if err != nil {
-		return nil, fmt.Errorf("prepare gzip upstream request: %w", err)
+		return nil, fmt.Errorf("prepare compressed upstream request: %w", err)
 	}
 	if body == nil {
-		return nil, errors.New("prepare gzip upstream request: GetBody returned no body")
+		return nil, errors.New("prepare compressed upstream request: GetBody returned no body")
 	}
 	defer func() { _ = body.Close() }()
-	compressed := &gzipSizeBound{limit: req.ContentLength - 1}
-	writer, err := gzip.NewWriterLevel(compressed, gzip.BestSpeed)
+	data, encoding, err := bodycompression.Compress(req.Context(), body, req.ContentLength, true)
 	if err != nil {
-		return nil, err
-	}
-	_, copyErr := io.Copy(writer, &gzipContextReader{ctx: req.Context(), reader: body})
-	closeErr := writer.Close()
-	if err := context.Cause(req.Context()); err != nil {
-		return nil, err
-	}
-	if errors.Is(copyErr, errGzipNoSavings) || errors.Is(closeErr, errGzipNoSavings) {
-		return req, nil
-	}
-	if err := errors.Join(copyErr, closeErr); err != nil {
 		return nil, fmt.Errorf("compress upstream request: %w", err)
 	}
-	data := compressed.Bytes()
+	if encoding == "" {
+		return req, nil
+	}
 	// Retain the logical body for late transport rewrites, such as timezone
-	// binding after regional egress selection. Those rewrites reapply gzip.
+	// binding after regional egress selection. Those rewrites reselect the encoding.
 	ctx := context.WithValue(req.Context(), upstreamRequestGzipBodyKey{}, req.GetBody)
 	prepared := req.Clone(ctx)
 	prepared.Body = io.NopCloser(bytes.NewReader(data))
 	prepared.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
 	prepared.ContentLength = int64(len(data))
 	prepared.TransferEncoding = nil
-	prepared.Header.Set("Content-Encoding", "gzip")
+	prepared.Header.Set("Content-Encoding", encoding)
 	prepared.Header.Del("Content-Length")
 	return prepared, nil
 }
@@ -148,7 +138,8 @@ type upstreamRequestGzipBodyKey struct{}
 
 func upstreamRequestBodyForRewrite(req *http.Request) (io.ReadCloser, bool, error) {
 	getBody, compressed := req.Context().Value(upstreamRequestGzipBodyKey{}).(func() (io.ReadCloser, error))
-	compressed = compressed && strings.EqualFold(req.Header.Get("Content-Encoding"), "gzip")
+	encoding := req.Header.Get("Content-Encoding")
+	compressed = compressed && (strings.EqualFold(encoding, "gzip") || strings.EqualFold(encoding, "zstd"))
 	if !compressed {
 		getBody = req.GetBody
 	}
@@ -167,32 +158,4 @@ func recompressRewrittenUpstreamRequest(req *http.Request) (*http.Request, error
 		_ = req.Body.Close()
 	}
 	return prepared, err
-}
-
-var errGzipNoSavings = errors.New("gzip does not reduce request size")
-
-// Bound extra memory for incompressible input and keep the original request
-// when compression would expand it. No uncompressed copy is allocated here.
-type gzipSizeBound struct {
-	bytes.Buffer
-	limit int64
-}
-
-func (b *gzipSizeBound) Write(p []byte) (int, error) {
-	if int64(len(p)) > b.limit-int64(b.Len()) {
-		return 0, errGzipNoSavings
-	}
-	return b.Buffer.Write(p)
-}
-
-type gzipContextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r *gzipContextReader) Read(p []byte) (int, error) {
-	if err := context.Cause(r.ctx); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(p)
 }

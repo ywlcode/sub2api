@@ -147,7 +147,7 @@ func TestCatalogNegotiatesOncePerHeartbeatAndDeduplicates(t *testing.T) {
 	require.Equal(t, legacy, modern)
 	require.Equal(t, input.catalog, reqHeader)
 	require.Equal(t, "=", respHeader)
-	t.Logf("steady heartbeat JSON %d/%d B, gzip %d/%d B (request/response); catalog header values %d/%d B",
+	t.Logf("steady heartbeat JSON %d/%d B, wire %d/%d B (request/response); catalog header values %d/%d B",
 		modern.uploadJSON, modern.downloadJSON, modern.uploadWire, modern.downloadWire, len(reqHeader), len(respHeader))
 	before := gates.Load()
 	for range 3 {
