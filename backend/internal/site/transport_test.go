@@ -109,7 +109,11 @@ type sitePoolFixture struct {
 	closed        chan string
 }
 
-func newSitePoolFixture(t *testing.T, http2 bool, model http.HandlerFunc) *sitePoolFixture {
+type sitePoolProtocols struct {
+	offerHTTP2, forwardHTTP1Only bool
+}
+
+func newSitePoolFixture(t *testing.T, protocols sitePoolProtocols, model http.HandlerFunc) *sitePoolFixture {
 	t.Helper()
 	f := &sitePoolFixture{
 		local:    &deliveryTestStore{},
@@ -129,7 +133,10 @@ func newSitePoolFixture(t *testing.T, http2 bool, model http.HandlerFunc) *siteP
 		f.requests <- sitePoolRequest{path: r.URL.Path, connection: r.RemoteAddr, protocol: r.ProtoMajor}
 		router.ServeHTTP(w, r)
 	}))
-	server.EnableHTTP2 = http2
+	server.EnableHTTP2 = protocols.offerHTTP2
+	if protocols.offerHTTP2 {
+		server.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12}
+	}
 	server.Config.ConnState = func(c net.Conn, state http.ConnState) {
 		if state == http.StateClosed {
 			f.closed <- c.RemoteAddr().String()
@@ -137,7 +144,7 @@ func newSitePoolFixture(t *testing.T, http2 bool, model http.HandlerFunc) *siteP
 	}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	f.manager, err = New(Config{Mode: Secondary, ID: "office", PrimaryURL: server.URL, Token: token}, f.local, 1<<20)
+	f.manager, err = New(Config{Mode: Secondary, ID: "office", PrimaryURL: server.URL, Token: token, ForwardHTTP1Only: protocols.forwardHTTP1Only}, f.local, 1<<20)
 	require.NoError(t, err)
 	t.Cleanup(f.manager.Stop)
 	serverTransport, ok := server.Client().Transport.(*http.Transport)
@@ -158,22 +165,30 @@ func newSitePoolFixture(t *testing.T, http2 bool, model http.HandlerFunc) *siteP
 		// Keep the transport's ALPN settings while trusting the test server.
 		transport.TLSClientConfig.RootCAs = trust.RootCAs
 		// A busy connection must not exhaust another traffic class's pool.
-		transport.MaxConnsPerHost = 1
+		if transport != f.manager.forwardTransport || !protocols.forwardHTTP1Only {
+			transport.MaxConnsPerHost = 1
+		}
 	}
 	return f
 }
 
 func TestSiteSyncAndBillingRemainIndependentWith200ModelStreams(t *testing.T) {
+	t.Run("HTTP2", func(t *testing.T) { testSiteConcurrentStreams(t, false) })
+	t.Run("HTTP1Only", func(t *testing.T) { testSiteConcurrentStreams(t, true) })
+}
+
+func testSiteConcurrentStreams(t *testing.T, forwardHTTP1Only bool) {
+	t.Helper()
 	const count = 200
-	started := make(chan struct{}, count)
+	started := make(chan sitePoolRequest, count)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
-	f := newSitePoolFixture(t, true, func(w http.ResponseWriter, r *http.Request) {
+	f := newSitePoolFixture(t, sitePoolProtocols{offerHTTP2: true, forwardHTTP1Only: forwardHTTP1Only}, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: first\n\n")
 		_ = http.NewResponseController(w).Flush()
-		started <- struct{}{}
+		started <- sitePoolRequest{connection: r.RemoteAddr, protocol: r.ProtoMajor}
 		select {
 		case <-release:
 			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
@@ -215,12 +230,24 @@ func TestSiteSyncAndBillingRemainIndependentWith200ModelStreams(t *testing.T) {
 			}
 		}()
 	}
+	connections := make(map[string]bool)
 	for i := 0; i < count; i++ {
 		select {
-		case <-started:
+		case observed := <-started:
+			if forwardHTTP1Only {
+				require.Equal(t, 1, observed.protocol)
+			} else {
+				require.Equal(t, 2, observed.protocol)
+			}
+			connections[observed.connection] = true
 		case <-ctx.Done():
 			t.Fatal("model streams did not all start")
 		}
+	}
+	if forwardHTTP1Only {
+		require.Len(t, connections, count, "each live response must own its TCP connection")
+	} else {
+		require.Len(t, connections, 1)
 	}
 	for i := 0; i < 10; i++ {
 		require.NoError(t, f.manager.syncOnce(ctx))
@@ -250,11 +277,16 @@ func (f *sitePoolFixture) queueEvent(id int64) {
 func TestSitePoolsReuseOnlyWithinTrafficClassAndCloseOnStop(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, protocol := range []struct {
-		name  string
-		major int
-	}{{"HTTP1", 1}, {"HTTP2", 2}} {
+		name     string
+		settings sitePoolProtocols
+		major    int
+	}{
+		{"HTTP1", sitePoolProtocols{}, 1},
+		{"HTTP2", sitePoolProtocols{offerHTTP2: true}, 2},
+		{"HTTP1Only", sitePoolProtocols{offerHTTP2: true, forwardHTTP1Only: true}, 1},
+	} {
 		t.Run(protocol.name, func(t *testing.T) {
-			f := newSitePoolFixture(t, protocol.major == 2, func(w http.ResponseWriter, r *http.Request) {
+			f := newSitePoolFixture(t, protocol.settings, func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
@@ -331,7 +363,7 @@ func TestSitePoolsStalledModelAndDeliveryDoNotBlockSync(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			modelCanceled := make(chan struct{})
-			f := newSitePoolFixture(t, http2, func(w http.ResponseWriter, r *http.Request) {
+			f := newSitePoolFixture(t, sitePoolProtocols{offerHTTP2: http2}, func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = io.WriteString(w, "data: first\n\n")

@@ -37,7 +37,7 @@ func (w droppingForwardWriter) Write(p []byte) (int, error) {
 // application. Everything uses loopback, with no Docker or firewall changes.
 func TestSiteForwardTCPBlackholeRecovery(t *testing.T) {
 	var served atomic.Int32
-	f := newSitePoolFixture(t, true, func(w http.ResponseWriter, r *http.Request) {
+	f := newSitePoolFixture(t, sitePoolProtocols{offerHTTP2: true}, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		served.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")

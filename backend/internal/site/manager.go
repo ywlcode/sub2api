@@ -119,7 +119,9 @@ func New(cfg Config, store Store, maxBody int64) (*Manager, error) {
 			if proxy != nil {
 				tr.Proxy = http.ProxyURL(proxy)
 			}
-			if _, err := transportpolicy.ConfigureHTTP2(tr, transportpolicy.HTTP2ReadIdleTimeout, transportpolicy.HTTP2PingTimeout, "site_forward"); err != nil {
+			if cfg.ForwardHTTP1Only {
+				useSiteHTTP1(tr)
+			} else if _, err := transportpolicy.ConfigureHTTP2(tr, transportpolicy.HTTP2ReadIdleTimeout, transportpolicy.HTTP2PingTimeout, "site_forward"); err != nil {
 				return nil, fmt.Errorf("configure site forwarding transport: %w", err)
 			}
 			return tr, nil

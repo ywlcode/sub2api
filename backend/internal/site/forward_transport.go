@@ -27,8 +27,8 @@ func (c Config) forwardTimeouts() forwardTimeouts {
 	return forwardTimeouts{seconds(c.ForwardUploadIdleTimeoutSeconds, 120), seconds(c.ForwardResponseHeaderTimeoutSeconds, 600), seconds(c.ForwardResponseIdleTimeoutSeconds, 600)}
 }
 
-// This wrapper never retries a submitted generation. Connection replacement is
-// owned by net/http's H2 liveness check; a stream timeout cancels only that stream.
+// This wrapper never retries a submitted generation. Cancellation retires the
+// active HTTP/1.1 connection or resets this request's HTTP/2 stream.
 // A reset/timeout after output remains a truncated stream, never a forged success.
 type forwardRoundTripper struct {
 	base     http.RoundTripper
