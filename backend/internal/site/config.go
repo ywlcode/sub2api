@@ -23,7 +23,6 @@ const (
 type Config struct {
 	ProcessingProxyURL string        `mapstructure:"processing_proxy_url"`
 	ForwardProxyURL    string        `mapstructure:"forward_proxy_url"`
-	ForwardHTTP1Only   bool          `mapstructure:"forward_http1_only"`
 	Egress             *EgressRoutes `mapstructure:"-" json:"-" yaml:"-"`
 	Mode               string        `mapstructure:"mode"`
 	ID                 string        `mapstructure:"id"`

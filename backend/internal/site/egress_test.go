@@ -2,7 +2,6 @@ package site
 
 import (
 	"context"
-	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -61,19 +60,13 @@ func TestRoleEgressRotationAndControlRecovery(t *testing.T) {
 	require.Equal(t, "one", read(m.deliveryClient, context.Background()))
 }
 
-func TestForwardProxyRotationKeepsLiveStream(t *testing.T) {
-	t.Run("HTTP2", func(t *testing.T) { testForwardProxyRotation(t, false, 2) })
-	t.Run("HTTP1Only", func(t *testing.T) { testForwardProxyRotation(t, true, 1) })
-}
-
-func testForwardProxyRotation(t *testing.T, forwardHTTP1Only bool, wantMajor int) {
-	t.Helper()
+func TestForwardProxyRotationKeepsLiveHTTP2Stream(t *testing.T) {
 	release := make(chan struct{})
 	once := sync.OnceFunc(func() { close(release) })
 	defer once()
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor != wantMajor {
-			t.Errorf("expected HTTP major version %d, got %s", wantMajor, r.Proto)
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2, got %s", r.Proto)
 		}
 		_, _ = io.WriteString(w, "headers\n")
 		_ = http.NewResponseController(w).Flush()
@@ -83,7 +76,6 @@ func testForwardProxyRotation(t *testing.T, forwardHTTP1Only bool, wantMajor int
 		_, _ = io.WriteString(w, "end")
 	}))
 	origin.EnableHTTP2 = true
-	origin.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12}
 	origin.StartTLS()
 	defer origin.Close()
 	defer once()
@@ -116,7 +108,7 @@ func testForwardProxyRotation(t *testing.T, forwardHTTP1Only bool, wantMajor int
 	defer a.Close()
 	b, nb := tunnel()
 	defer b.Close()
-	m, err := New(Config{Mode: Secondary, ID: "office", Token: strings.Repeat("x", 32), PrimaryURL: origin.URL, ForwardProxyURL: a.URL, ForwardHTTP1Only: forwardHTTP1Only}, &deliveryTestStore{}, 1<<20)
+	m, err := New(Config{Mode: Secondary, ID: "office", Token: strings.Repeat("x", 32), PrimaryURL: origin.URL, ForwardProxyURL: a.URL}, &deliveryTestStore{}, 1<<20)
 	require.NoError(t, err)
 	defer m.Stop()
 	originTransport, ok := origin.Client().Transport.(*http.Transport)

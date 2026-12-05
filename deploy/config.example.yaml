@@ -7,9 +7,6 @@ site:
   token: ""
   allow_http: false
   peers: []
-  # Secondary -> primary model requests only. Each active request gets its own
-  # HTTP/1.1 connection; completed connections can serve later requests.
-  forward_http1_only: false
   # Secondary -> primary model forwarding, seconds. 0 disables a phase limit.
   # These do not limit total stream length or change synchronization deadlines.
   forward_upload_idle_timeout_seconds: 120

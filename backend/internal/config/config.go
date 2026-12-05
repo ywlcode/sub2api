@@ -2372,7 +2372,6 @@ func setDefaults() {
 	viper.SetDefault("site.allow_http", false)
 	viper.SetDefault("site.processing_proxy_url", "")
 	viper.SetDefault("site.forward_proxy_url", "")
-	viper.SetDefault("site.forward_http1_only", false)
 	viper.SetDefault("site.peers", []site.Peer{})
 	viper.SetDefault("site.forward_upload_idle_timeout_seconds", 120)
 	viper.SetDefault("site.forward_response_header_timeout_seconds", 600)

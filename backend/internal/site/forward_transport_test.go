@@ -2,7 +2,6 @@ package site
 
 import (
 	"context"
-	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -428,8 +427,6 @@ func TestSiteForwardHTTP200WithInterruptedBodyIsNotSuccess(t *testing.T) {
 		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], func(t *testing.T) {
 			var calls atomic.Int32
 			cut := make(chan struct{})
-			finishSibling := make(chan struct{})
-			releaseSibling := sync.OnceFunc(func() { close(finishSibling) })
 			var once sync.Once
 			defer once.Do(func() { close(cut) })
 			primary := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -437,14 +434,6 @@ func TestSiteForwardHTTP200WithInterruptedBodyIsNotSuccess(t *testing.T) {
 				n := calls.Add(1)
 				w.Header().Set("Content-Type", "text/event-stream")
 				if n > 1 {
-					if n == 2 {
-						_ = http.NewResponseController(w).Flush()
-						select {
-						case <-finishSibling:
-						case <-r.Context().Done():
-							return
-						}
-					}
 					_, _ = io.WriteString(w, forwardCompleted)
 					return
 				}
@@ -457,11 +446,10 @@ func TestSiteForwardHTTP200WithInterruptedBodyIsNotSuccess(t *testing.T) {
 					return
 				}
 			}))
-			primary.EnableHTTP2 = true
-			primary.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12}
+			primary.EnableHTTP2 = h2
 			primary.StartTLS()
 			defer primary.Close()
-			m, err := New(Config{Mode: Secondary, ID: "office", PrimaryURL: primary.URL, Token: strings.Repeat("s", 32), ForwardHTTP1Only: !h2}, &deliveryTestStore{}, 1<<20)
+			m, err := New(Config{Mode: Secondary, ID: "office", PrimaryURL: primary.URL, Token: strings.Repeat("s", 32)}, &deliveryTestStore{}, 1<<20)
 			require.NoError(t, err)
 			defer m.Stop()
 			m.current.Store(&lease{expires: time.Now().Add(ReplicaTTL)})
@@ -472,7 +460,6 @@ func TestSiteForwardHTTP200WithInterruptedBodyIsNotSuccess(t *testing.T) {
 			router.Use(m.Ingress())
 			secondary := httptest.NewServer(router)
 			defer secondary.Close()
-			defer releaseSibling()
 			client := &http.Client{Timeout: 5 * time.Second}
 			resp, err := client.Post(secondary.URL+"/v1/responses", "application/json", forwardTestBody())
 			require.NoError(t, err)
@@ -480,20 +467,15 @@ func TestSiteForwardHTTP200WithInterruptedBodyIsNotSuccess(t *testing.T) {
 			first := make([]byte, len("data: first\n\n"))
 			_, err = io.ReadFull(resp.Body, first)
 			require.NoError(t, err)
-			sibling, err := client.Post(secondary.URL+"/v1/responses", "application/json", forwardTestBody())
-			require.NoError(t, err)
-			defer func() { _ = sibling.Body.Close() }()
 			once.Do(func() { close(cut) })
 			remaining, err := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 			require.Error(t, err, "200 with a cut stream must remain a transport failure")
 			require.NotContains(t, string(remaining), "response.completed")
-			releaseSibling()
-			requireForwardComplete(t, sibling, nil)
-			require.EqualValues(t, 2, calls.Load(), "one interrupted request and one healthy sibling; no replay")
+			require.EqualValues(t, 1, calls.Load(), "must not silently generate a second answer")
 			resp, err = client.Post(secondary.URL+"/v1/responses", "application/json", forwardTestBody())
 			requireForwardComplete(t, resp, err)
-			require.EqualValues(t, 3, calls.Load())
+			require.EqualValues(t, 2, calls.Load())
 		})
 	}
 }
