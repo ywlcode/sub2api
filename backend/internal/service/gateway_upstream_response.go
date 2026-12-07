@@ -529,6 +529,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 			if message == "" {
 				message = "Upstream rejected the request"
 			}
+			errType, message = clientFacingUpstreamErrorPayload(errType, message, string(body))
 			writeGatewayErrorResponse(c, http.StatusBadRequest, errType, message)
 		} else if redacted, leaked := redactClientVisibleErrorBody(body); leaked {
 			// 400 是唯一原样透传 body 的状态码，上游把余额或内部地址挂在 400 上

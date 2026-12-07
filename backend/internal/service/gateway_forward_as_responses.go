@@ -587,7 +587,8 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			Duration:                    time.Since(startTime),
 		}
 		applyObservedGatewayResponseModel(c, result)
-		writeResponsesError(c, http.StatusBadGateway, failure.errType, failure.message)
+		errType, message := clientFacingUpstreamErrorPayload(failure.errType, failure.message, extractCompatFailurePayload(failure.err))
+		writeResponsesError(c, http.StatusBadGateway, errType, message)
 		return result, failure.err
 	}
 

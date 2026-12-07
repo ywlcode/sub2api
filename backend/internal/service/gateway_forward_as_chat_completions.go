@@ -381,7 +381,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 			Duration:                    time.Since(startTime),
 		}
 		applyObservedGatewayResponseModel(c, result)
-		writeGatewayCCError(c, http.StatusBadGateway, failure.errType, failure.message)
+		errType, message := clientFacingUpstreamErrorPayload(failure.errType, failure.message, extractCompatFailurePayload(failure.err))
+		writeGatewayCCError(c, http.StatusBadGateway, errType, message)
 		return result, failure.err
 	}
 
