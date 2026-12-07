@@ -2,6 +2,7 @@ package site
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sync"
@@ -34,6 +35,22 @@ func TestEgressSettingsCanonicalizesPriorityAndLegacyFallback(t *testing.T) {
 	} {
 		require.Error(t, invalid.Validate())
 	}
+}
+
+func TestEgressSettingsModernJSONKeepsLegacyHighestPriorityField(t *testing.T) {
+	settings, err := (EgressSettings{ForwardProxies: []ForwardProxySetting{
+		{URL: "http://backup:17983", Priority: 20},
+		{URL: "http://primary:17982", Priority: 10},
+	}}).Canonical()
+	require.NoError(t, err)
+	raw, err := json.Marshal(settings)
+	require.NoError(t, err)
+
+	var legacy struct {
+		Forward string `json:"forward_proxy_url"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &legacy))
+	require.Equal(t, "http://primary:17982", legacy.Forward)
 }
 
 func TestForwardFailoverUsesRealTransportEvidenceAndReturnsAfterContinuousHealth(t *testing.T) {
