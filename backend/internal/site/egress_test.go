@@ -68,17 +68,23 @@ func TestForwardProxyRotationKeepsLiveStream(t *testing.T) {
 
 func testForwardProxyRotation(t *testing.T, forwardHTTP1Only bool, wantMajor int) {
 	t.Helper()
-	release := make(chan struct{})
-	once := sync.OnceFunc(func() { close(release) })
-	defer once()
+	releaseA := make(chan struct{})
+	releaseB := make(chan struct{})
+	onceA := sync.OnceFunc(func() { close(releaseA) })
+	onceB := sync.OnceFunc(func() { close(releaseB) })
+	defer onceA()
+	defer onceB()
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != wantMajor {
 			t.Errorf("expected HTTP major version %d, got %s", wantMajor, r.Proto)
 		}
 		_, _ = io.WriteString(w, "headers\n")
 		_ = http.NewResponseController(w).Flush()
-		if r.URL.Path == "/stream" {
-			<-release
+		switch r.URL.Path {
+		case "/stream-a":
+			<-releaseA
+		case "/stream-b":
+			<-releaseB
 		}
 		_, _ = io.WriteString(w, "end")
 	}))
@@ -86,7 +92,6 @@ func testForwardProxyRotation(t *testing.T, forwardHTTP1Only bool, wantMajor int
 	origin.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12}
 	origin.StartTLS()
 	defer origin.Close()
-	defer once()
 	tunnel := func() (*httptest.Server, *atomic.Int32) {
 		count := new(atomic.Int32)
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,19 +137,36 @@ func testForwardProxyRotation(t *testing.T, forwardHTTP1Only bool, wantMajor int
 		return tr, err
 	}
 	c := &http.Client{Transport: m.proxy.Transport, Timeout: 10 * time.Second}
-	stream, err := c.Get(origin.URL + "/stream")
-	require.NoError(t, err)
-	defer func() { _ = stream.Body.Close() }()
+	finish := func(resp *http.Response) {
+		t.Helper()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, "headers\nend", string(body))
+	}
+	request := func(path string) *http.Response {
+		t.Helper()
+		resp, err := c.Get(origin.URL + path)
+		require.NoError(t, err)
+		return resp
+	}
+
+	// A live request on A must finish there while new requests move to B.
+	streamA := request("/stream-a")
 	require.NoError(t, m.cfg.Egress.Apply(EgressSettings{Forward: b.URL}))
-	resp, err := c.Get(origin.URL + "/next")
-	require.NoError(t, err)
-	_, err = io.Copy(io.Discard, resp.Body)
-	require.NoError(t, resp.Body.Close())
-	require.NoError(t, err)
+	finish(request("/next-b"))
 	require.EqualValues(t, 1, na.Load())
 	require.EqualValues(t, 1, nb.Load())
-	once()
-	body, err := io.ReadAll(stream.Body)
-	require.NoError(t, err)
-	require.Equal(t, "headers\nend", string(body))
+	onceA()
+	finish(streamA)
+
+	// The reverse transition has the same drain behavior: B stays alive for
+	// its active request, while new requests immediately use a fresh A pool.
+	streamB := request("/stream-b")
+	require.NoError(t, m.cfg.Egress.Apply(EgressSettings{Forward: a.URL}))
+	finish(request("/next-a"))
+	require.EqualValues(t, 2, na.Load())
+	require.EqualValues(t, 1, nb.Load())
+	onceB()
+	finish(streamB)
 }
