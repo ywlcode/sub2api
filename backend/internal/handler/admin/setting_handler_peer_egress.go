@@ -16,14 +16,27 @@ func (h *SettingHandler) ListPeerEgress(c *gin.Context) {
 }
 func (h *SettingHandler) UpdatePeerEgress(c *gin.Context) {
 	var req struct {
-		Processing *string `json:"processing_proxy_url"`
-		Forward    *string `json:"forward_proxy_url"`
+		Processing     *string                     `json:"processing_proxy_url"`
+		Forward        *string                     `json:"forward_proxy_url"`
+		ForwardProxies *[]site.ForwardProxySetting `json:"forward_proxies"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Processing == nil || req.Forward == nil {
-		response.BadRequest(c, "Both proxy fields are required; use an empty string for the node default.")
+	if err := c.ShouldBindJSON(&req); err != nil || req.Processing == nil || req.Forward == nil && req.ForwardProxies == nil {
+		response.BadRequest(c, "Processing proxy and either a forwarding proxy URL or forwarding proxy list are required; use empty values for the node default.")
 		return
 	}
-	settings := site.EgressSettings{Processing: *req.Processing, Forward: *req.Forward}
+	settings := site.EgressSettings{Processing: *req.Processing}
+	if req.Forward != nil {
+		settings.Forward = *req.Forward
+	}
+	if req.ForwardProxies != nil {
+		settings.ForwardProxies = *req.ForwardProxies
+	}
+	canonical, err := settings.Canonical()
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	settings = canonical
 	if err := h.settingService.SetPeerEgress(c.Request.Context(), c.Param("node"), settings); err != nil {
 		response.ErrorFrom(c, err)
 		return

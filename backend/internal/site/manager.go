@@ -40,6 +40,7 @@ type peerSnapshot struct {
 
 type Manager struct {
 	forwardPool    *forwardEgressPool
+	failover       *forwardFailoverController
 	LoadPeerEgress func(context.Context, string) (EgressSettings, error)
 	// LoadCatalog reads local/cached data only. Set these hooks before serving.
 	LoadCatalog      func(context.Context) (map[int64]CatalogGroup, error)
@@ -130,12 +131,14 @@ func New(cfg Config, store Store, maxBody int64) (*Manager, error) {
 		}
 		initial := cfg.Egress.active.Load().forward
 		var err error
-		m.forwardTransport, err = newForward(initial)
+		m.forwardTransport, err = newForward(initial.target.proxy)
 		if err != nil {
 			return nil, err
 		}
-		m.forwardPool = &forwardEgressPool{routes: cfg.Egress, key: proxyAddress(initial), current: m.forwardTransport, build: newForward}
+		m.forwardPool = &forwardEgressPool{routes: cfg.Egress, key: initial.key(), sequence: initial.sequence, current: m.forwardTransport, build: newForward}
 		target, _ := url.Parse(cfg.PrimaryURL)
+		m.failover = newForwardFailoverController(cfg.Egress, target, newForward, m.closeSiteControlIdle)
+		cfg.Egress.setOnForwardChange(m.failover.routeChanged)
 		m.proxy = &httputil.ReverseProxy{
 			Rewrite: func(r *httputil.ProxyRequest) {
 				r.SetURL(target)
@@ -145,7 +148,7 @@ func New(cfg Config, store Store, maxBody int64) (*Manager, error) {
 					r.Out.Header.Set("X-Request-ID", id)
 				}
 			},
-			Transport: &forwardRoundTripper{base: m.forwardPool, timeouts: cfg.forwardTimeouts()}, FlushInterval: -1,
+			Transport: &forwardRoundTripper{base: m.forwardPool, timeouts: cfg.forwardTimeouts(), observer: m.failover}, FlushInterval: -1,
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				// The forwarding transport records a bounded error category and
 				// request ID; do not log URL errors containing query credentials.
@@ -170,6 +173,25 @@ func (m *Manager) Start() {
 		m.run(ctx)
 	}()
 	go func() { defer m.wg.Done(); m.runDelivery(ctx) }()
+	if m.failover != nil {
+		m.failover.start(ctx)
+		m.wg.Add(1)
+		go func() { defer m.wg.Done(); m.failover.runRecovery(ctx) }()
+	}
+}
+
+func (m *Manager) closeSiteControlIdle() {
+	for _, client := range m.syncClients {
+		if client != nil {
+			client.CloseIdleConnections()
+		}
+	}
+	if m.deliveryClient != nil {
+		m.deliveryClient.CloseIdleConnections()
+	}
+	if m.catalogClient != nil {
+		m.catalogClient.CloseIdleConnections()
+	}
 }
 
 func (m *Manager) Stop() {

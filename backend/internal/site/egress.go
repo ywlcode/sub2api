@@ -1,20 +1,32 @@
 // Secondary egress is chosen by the caller's role, independently of the target
-// hostname. The transport itself keys persistent HTTP connections by proxy URL.
+// hostname. Forwarding, configuration synchronization and billing delivery use
+// the same selected forwarding route; local model processing remains separate.
 package site
 
 import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
 
+const maxForwardProxies = 8
+
+type ForwardProxySetting struct {
+	URL      string `json:"url"`
+	Priority int    `json:"priority"`
+}
+
 type EgressSettings struct {
 	Processing string `json:"processing_proxy_url"`
-	Forward    string `json:"forward_proxy_url"`
+	// Forward remains the mixed-version compatibility field. New primaries set
+	// it to the highest-priority entry so an old secondary keeps working.
+	Forward        string                `json:"forward_proxy_url"`
+	ForwardProxies []ForwardProxySetting `json:"forward_proxies,omitempty"`
 }
 
 func parseProxy(raw string) (*url.URL, error) {
@@ -32,50 +44,218 @@ func parseProxy(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func (s EgressSettings) Validate() error {
-	if _, e := parseProxy(s.Processing); e != nil {
-		return e
+// Canonical validates and sorts the forwarding list. A legacy single URL is
+// represented as priority 1; a modern list always republishes its first URL in
+// the legacy field for old-secondary compatibility.
+func (s EgressSettings) Canonical() (EgressSettings, error) {
+	if _, err := parseProxy(s.Processing); err != nil {
+		return EgressSettings{}, err
 	}
-	_, e := parseProxy(s.Forward)
-	return e
+	if len(s.ForwardProxies) > maxForwardProxies {
+		return EgressSettings{}, errors.New("too many forwarding proxies")
+	}
+	out := EgressSettings{Processing: s.Processing, Forward: s.Forward}
+	out.ForwardProxies = append([]ForwardProxySetting(nil), s.ForwardProxies...)
+	if len(out.ForwardProxies) == 0 && out.Forward != "" {
+		out.ForwardProxies = []ForwardProxySetting{{URL: out.Forward, Priority: 1}}
+	}
+	seenPriority := make(map[int]bool, len(out.ForwardProxies))
+	seenURL := make(map[string]bool, len(out.ForwardProxies))
+	for i := range out.ForwardProxies {
+		entry := &out.ForwardProxies[i]
+		entry.URL = strings.TrimSpace(entry.URL)
+		if entry.Priority <= 0 || entry.Priority > 1_000_000 {
+			return EgressSettings{}, errors.New("forwarding proxy priority must be between 1 and 1000000")
+		}
+		if seenPriority[entry.Priority] {
+			return EgressSettings{}, errors.New("forwarding proxy priorities must be unique")
+		}
+		if _, err := parseProxy(entry.URL); err != nil {
+			return EgressSettings{}, err
+		}
+		if entry.URL == "" || seenURL[entry.URL] {
+			return EgressSettings{}, errors.New("forwarding proxy URLs must be non-empty and unique")
+		}
+		seenPriority[entry.Priority], seenURL[entry.URL] = true, true
+	}
+	slices.SortFunc(out.ForwardProxies, func(a, b ForwardProxySetting) int {
+		if a.Priority != b.Priority {
+			return a.Priority - b.Priority
+		}
+		return strings.Compare(a.URL, b.URL)
+	})
+	if len(out.ForwardProxies) > 0 {
+		out.Forward = out.ForwardProxies[0].URL
+	} else {
+		if _, err := parseProxy(out.Forward); err != nil {
+			return EgressSettings{}, err
+		}
+		out.Forward = ""
+	}
+	return out, nil
 }
+
+func (s EgressSettings) Validate() error {
+	_, err := s.Canonical()
+	return err
+}
+
+type forwardTarget struct {
+	raw      string
+	proxy    *url.URL
+	priority int
+}
+
+type forwardRouteStamp struct {
+	target   forwardTarget
+	index    int
+	sequence uint64
+}
+
+func (s forwardRouteStamp) key() string { return s.target.raw }
 
 type egressPair struct {
 	processing string
-	forward    *url.URL
+	forward    forwardRouteStamp
 }
+
 type EgressRoutes struct {
+	mu        sync.Mutex
 	bootstrap egressPair
+	defaults  []forwardTarget
+	targets   []forwardTarget
+	sequence  uint64
 	active    atomic.Pointer[egressPair]
+	onChange  func(forwardRouteStamp, forwardRouteStamp)
 }
+
 type bootstrapProxyKey struct{}
+type forwardProxyOverrideKey struct{}
+type forwardRouteRefKey struct{}
+
+type forwardRouteRef struct {
+	mu    sync.Mutex
+	stamp forwardRouteStamp
+}
+
+func (r *forwardRouteRef) set(stamp forwardRouteStamp) {
+	r.mu.Lock()
+	r.stamp = stamp
+	r.mu.Unlock()
+}
+func (r *forwardRouteRef) get() forwardRouteStamp {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stamp
+}
+
+func targetsFromSettings(s EgressSettings) []forwardTarget {
+	out := make([]forwardTarget, 0, max(1, len(s.ForwardProxies)))
+	for _, entry := range s.ForwardProxies {
+		u, _ := parseProxy(entry.URL)
+		out = append(out, forwardTarget{raw: entry.URL, proxy: u, priority: entry.Priority})
+	}
+	if len(out) == 0 {
+		out = append(out, forwardTarget{priority: 1}) // deployment-default direct route
+	}
+	return out
+}
 
 func NewEgressRoutes(defaults EgressSettings) (*EgressRoutes, error) {
-	if e := defaults.Validate(); e != nil {
-		return nil, e
+	canonical, err := defaults.Canonical()
+	if err != nil {
+		return nil, err
 	}
-	forward, _ := parseProxy(defaults.Forward)
-	r := &EgressRoutes{bootstrap: egressPair{defaults.Processing, forward}}
-	r.active.Store(&r.bootstrap)
+	targets := targetsFromSettings(canonical)
+	r := &EgressRoutes{defaults: targets, targets: append([]forwardTarget(nil), targets...), sequence: 1}
+	r.bootstrap = egressPair{processing: canonical.Processing, forward: forwardRouteStamp{target: targets[0], index: 0, sequence: 1}}
+	initial := r.bootstrap
+	r.active.Store(&initial)
 	return r, nil
 }
 
+func sameTargets(a, b []forwardTarget) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].raw != b[i].raw || a[i].priority != b[i].priority {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *EgressRoutes) setOnForwardChange(fn func(forwardRouteStamp, forwardRouteStamp)) {
+	r.mu.Lock()
+	r.onChange = fn
+	r.mu.Unlock()
+}
+
 func (r *EgressRoutes) Apply(s EgressSettings) error {
-	if e := s.Validate(); e != nil {
-		return e
+	canonical, err := s.Canonical()
+	if err != nil {
+		return err
 	}
-	p := r.bootstrap
-	if s.Processing != "" {
-		p.processing = s.Processing
+	processing := canonical.Processing
+	if processing == "" {
+		processing = r.bootstrap.processing
 	}
-	if s.Forward != "" {
-		p.forward, _ = parseProxy(s.Forward)
+	targets := targetsFromSettings(canonical)
+	if len(canonical.ForwardProxies) == 0 {
+		targets = append([]forwardTarget(nil), r.defaults...)
 	}
-	old := r.active.Load()
-	if old.processing != p.processing || proxyAddress(old.forward) != proxyAddress(p.forward) {
-		r.active.Store(&p)
+
+	r.mu.Lock()
+	oldPair := r.active.Load()
+	if oldPair.processing == processing && sameTargets(r.targets, targets) {
+		r.mu.Unlock()
+		return nil
+	}
+	r.targets = targets
+	r.sequence++
+	newPair := &egressPair{processing: processing, forward: forwardRouteStamp{target: targets[0], index: 0, sequence: r.sequence}}
+	r.active.Store(newPair)
+	callback := r.onChange
+	old, next := oldPair.forward, newPair.forward
+	r.mu.Unlock()
+	if callback != nil {
+		callback(old, next)
 	}
 	return nil
+}
+
+func (r *EgressRoutes) snapshot() (forwardRouteStamp, []forwardTarget) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active.Load().forward, append([]forwardTarget(nil), r.targets...)
+}
+
+func (r *EgressRoutes) selectTarget(expectedSequence uint64, index int) bool {
+	r.mu.Lock()
+	oldPair := r.active.Load()
+	if oldPair.forward.sequence != expectedSequence || index < 0 || index >= len(r.targets) || index == oldPair.forward.index {
+		r.mu.Unlock()
+		return false
+	}
+	r.sequence++
+	newPair := &egressPair{processing: oldPair.processing, forward: forwardRouteStamp{target: r.targets[index], index: index, sequence: r.sequence}}
+	r.active.Store(newPair)
+	callback := r.onChange
+	old, next := oldPair.forward, newPair.forward
+	r.mu.Unlock()
+	if callback != nil {
+		callback(old, next)
+	}
+	return true
+}
+
+func (r *EgressRoutes) alternateControlTarget() (forwardTarget, bool) {
+	active, targets := r.snapshot()
+	if len(targets) <= 1 {
+		return forwardTarget{}, false
+	}
+	return targets[(active.index+1)%len(targets)], true
 }
 
 func proxyAddress(u *url.URL) string {
@@ -84,6 +264,7 @@ func proxyAddress(u *url.URL) string {
 	}
 	return u.String()
 }
+
 func (r *EgressRoutes) Processing(original string) string {
 	if r != nil {
 		if p := r.active.Load().processing; p != "" {
@@ -94,9 +275,11 @@ func (r *EgressRoutes) Processing(original string) string {
 }
 func (r *EgressRoutes) forwarding(fallback func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
-		proxy := r.active.Load().forward
-		if req.Context().Value(bootstrapProxyKey{}) == true && r.bootstrap.forward != nil {
-			proxy = r.bootstrap.forward
+		proxy := r.active.Load().forward.target.proxy
+		if override, ok := req.Context().Value(forwardProxyOverrideKey{}).(forwardTarget); ok {
+			proxy = override.proxy
+		} else if req.Context().Value(bootstrapProxyKey{}) == true && r.bootstrap.forward.target.proxy != nil {
+			proxy = r.bootstrap.forward.target.proxy
 		}
 		if proxy != nil {
 			return proxy, nil
@@ -111,25 +294,29 @@ func (r *EgressRoutes) forwarding(fallback func(*http.Request) (*url.URL, error)
 // The HTTP/2 transport can reuse by origin before evaluating Transport.Proxy.
 // Separate pools on an egress change, even while an old SSE stream stays open.
 type forwardEgressPool struct {
-	mu      sync.Mutex
-	routes  *EgressRoutes
-	key     string
-	current *http.Transport
-	build   func(*url.URL) (*http.Transport, error)
+	mu       sync.Mutex
+	routes   *EgressRoutes
+	key      string
+	sequence uint64
+	current  *http.Transport
+	build    func(*url.URL) (*http.Transport, error)
 }
 
 func (p *forwardEgressPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	p.mu.Lock()
 	next := p.routes.active.Load().forward
-	key := proxyAddress(next)
-	if key != p.key {
-		t, err := p.build(next)
+	key := next.key()
+	if key != p.key || next.sequence != p.sequence {
+		t, err := p.build(next.target.proxy)
 		if err != nil {
 			p.mu.Unlock()
 			return nil, err
 		}
 		p.current.CloseIdleConnections()
-		p.current, p.key = t, key
+		p.current, p.key, p.sequence = t, key, next.sequence
+	}
+	if ref, ok := req.Context().Value(forwardRouteRefKey{}).(*forwardRouteRef); ok {
+		ref.set(next)
 	}
 	tr := p.current
 	p.mu.Unlock()

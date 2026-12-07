@@ -51,6 +51,10 @@ func TestRoleEgressRotationAndControlRecovery(t *testing.T) {
 	}
 	require.Equal(t, one.URL, m.cfg.Egress.Processing(""))
 	require.Equal(t, "one", read(m.syncClients[1], context.WithValue(context.Background(), bootstrapProxyKey{}, true)))
+	require.NoError(t, m.cfg.Egress.Apply(EgressSettings{Processing: one.URL, ForwardProxies: []ForwardProxySetting{{URL: two.URL, Priority: 10}, {URL: one.URL, Priority: 20}}}))
+	alternate, ok := m.cfg.Egress.alternateControlTarget()
+	require.True(t, ok)
+	require.Equal(t, "one", read(m.syncClients[1], context.WithValue(context.Background(), forwardProxyOverrideKey{}, alternate)))
 	require.Error(t, m.cfg.Egress.Apply(EgressSettings{Forward: "http://127.0.0.1:8888/invalid"}))
 	require.Equal(t, "two", read(m.deliveryClient, context.Background()))
 	two.Close()

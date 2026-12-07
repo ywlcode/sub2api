@@ -1543,9 +1543,15 @@ export async function updateStreamTimeoutSettings(
 
 // ==================== OpenAI Response Header Timeout ====================
 
+export interface SecondaryForwardProxy {
+  url: string;
+  priority: number;
+}
 export interface SecondaryEgressSettings {
   processing_proxy_url: string;
+  /** Highest-priority compatibility value for older secondary releases. */
   forward_proxy_url: string;
+  forward_proxies: SecondaryForwardProxy[];
 }
 export interface SecondaryEgressRow extends SecondaryEgressSettings { node: string; }
 export async function listSecondaryEgress(): Promise<SecondaryEgressRow[]> {

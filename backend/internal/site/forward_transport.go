@@ -3,6 +3,7 @@ package site
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -34,11 +35,14 @@ func (c Config) forwardTimeouts() forwardTimeouts {
 type forwardRoundTripper struct {
 	base     http.RoundTripper
 	timeouts forwardTimeouts
+	observer forwardRouteObserver
 }
 
 func (t *forwardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
-	g := &forwardGuard{ctx: ctx, cancel: cancel, timeouts: t.timeouts, requestID: req.Context().Value(ctxkey.RequestID)}
+	route := new(forwardRouteRef)
+	ctx = context.WithValue(ctx, forwardRouteRefKey{}, route)
+	g := &forwardGuard{ctx: ctx, cancel: cancel, timeouts: t.timeouts, requestID: req.Context().Value(ctxkey.RequestID), route: route, observer: t.observer}
 	g.setPhase("upload_idle", t.timeouts.uploadIdle)
 	trace := &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
@@ -52,6 +56,7 @@ func (t *forwardRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		GotConn: func(info httptrace.GotConnInfo) {
 			g.mu.Lock()
 			g.reused = info.Reused
+			g.connectionID = fmt.Sprintf("%p", info.Conn)
 			g.mu.Unlock()
 		},
 	}
@@ -102,10 +107,12 @@ type forwardGuard struct {
 	mu                                 sync.Mutex
 	timer                              *time.Timer
 	deadline                           time.Time
-	phase, protocol                    string
+	phase, protocol, connectionID      string
 	closed, response, uploaded, reused bool
 	responseBytes                      int64
-	logged                             sync.Once
+	logged, completed                  sync.Once
+	route                              *forwardRouteRef
+	observer                           forwardRouteObserver
 }
 
 func (g *forwardGuard) setPhase(phase string, timeout time.Duration) {
@@ -204,6 +211,13 @@ func classifyForwardFailure(err error, responseStarted bool) (string, bool) {
 	return kind, true
 }
 
+func (g *forwardGuard) observation(kind string) forwardObservation {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	requestID, _ := g.requestID.(string)
+	return forwardObservation{Route: g.route.get(), RequestID: requestID, ConnectionID: g.connectionID, Kind: kind, Reused: g.reused}
+}
+
 func (g *forwardGuard) failure(err error) {
 	g.mu.Lock()
 	responseStarted := g.response
@@ -213,11 +227,25 @@ func (g *forwardGuard) failure(err error) {
 		return
 	}
 	g.logged.Do(func() {
+		observation := g.observation(kind)
 		g.mu.Lock()
-		defer g.mu.Unlock()
+		phase, protocol, uploaded, responseBytes := g.phase, g.protocol, g.uploaded, g.responseBytes
+		g.mu.Unlock()
 		slog.Warn("site primary forwarding failed", "request_id", g.requestID, "kind", kind,
-			"phase", g.phase, "protocol", g.protocol, "connection_reused", g.reused,
-			"request_uploaded", g.uploaded, "response_bytes_read", g.responseBytes)
+			"phase", phase, "protocol", protocol, "connection_reused", observation.Reused,
+			"request_uploaded", uploaded, "response_bytes_read", responseBytes,
+			"proxy_priority", observation.Route.target.priority, "route_sequence", observation.Route.sequence)
+		if g.observer != nil {
+			g.observer.forwardFailed(observation)
+		}
+	})
+}
+
+func (g *forwardGuard) success() {
+	g.completed.Do(func() {
+		if g.observer != nil {
+			g.observer.forwardSucceeded(g.observation("complete"))
+		}
 	})
 }
 
@@ -264,6 +292,9 @@ func (b *forwardResponseBody) Read(p []byte) (int, error) {
 	g.stopTimerLocked()
 	g.mu.Unlock()
 	err = g.cause(err)
+	if errors.Is(err, io.EOF) {
+		g.success()
+	}
 	if err != nil {
 		g.failure(err)
 		g.close()

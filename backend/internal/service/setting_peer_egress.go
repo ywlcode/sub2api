@@ -39,7 +39,8 @@ func (s *SettingService) GetPeerEgress(ctx context.Context, node string) (p site
 			return p, errors.New("invalid stored secondary egress settings")
 		}
 	}
-	return p, p.Validate()
+	p, err = p.Canonical()
+	return p, err
 }
 
 func (s *SettingService) ListPeerEgress(ctx context.Context) ([]PeerEgressView, error) {
@@ -61,7 +62,8 @@ func (s *SettingService) SetPeerEgress(ctx context.Context, node string, p site.
 	if err != nil {
 		return err
 	}
-	if err = p.Validate(); err != nil {
+	p, err = p.Canonical()
+	if err != nil {
 		return infraerrors.BadRequest("INVALID_SITE_PROXY", err.Error())
 	}
 	raw, err := json.Marshal(p)
