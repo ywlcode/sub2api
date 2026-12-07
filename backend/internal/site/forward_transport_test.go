@@ -22,6 +22,20 @@ import (
 // Exercise the actual forwarding transport, including the case where HTTP 200
 // has arrived but the connection silently stops answering. No production socket
 // or firewall is touched; synctest advances the real configured timeout values.
+func TestClassifyForwardFailureDistinguishesPrematureAndNormalEOF(t *testing.T) {
+	kind, record := classifyForwardFailure(io.EOF, false)
+	require.True(t, record)
+	require.Equal(t, "unexpected_eof", kind)
+
+	kind, record = classifyForwardFailure(io.EOF, true)
+	require.False(t, record)
+	require.Empty(t, kind)
+
+	kind, record = classifyForwardFailure(context.Canceled, false)
+	require.False(t, record)
+	require.Empty(t, kind)
+}
+
 func TestSiteForwardDetectsSilentHTTP2Connection(t *testing.T) {
 	for _, headers := range []bool{false, true} {
 		t.Run(map[bool]string{false: "before_headers", true: "after_output"}[headers], func(t *testing.T) {

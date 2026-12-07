@@ -166,26 +166,46 @@ func (g *forwardGuard) cause(err error) error {
 	return err
 }
 
+func classifyForwardFailure(err error, responseStarted bool) (string, bool) {
+	if errors.Is(err, context.Canceled) {
+		return "", false
+	}
+	// EOF after a response body has started is the normal end of a complete HTTP
+	// message. EOF returned by RoundTrip before any response is a transport loss
+	// and must remain visible to the route-failure controller.
+	if errors.Is(err, io.EOF) {
+		if responseStarted {
+			return "", false
+		}
+		return "unexpected_eof", true
+	}
+	kind := "transport_error"
+	var phase *forwardTimeoutError
+	var network net.Error
+	switch {
+	case errors.As(err, &phase):
+		kind = "timeout_" + phase.phase
+	case strings.Contains(err.Error(), "http2: client connection lost"):
+		kind = "http2_connection_lost"
+	case strings.Contains(err.Error(), "received from peer"):
+		kind = "http2_peer_reset"
+	case errors.As(err, &network) && network.Timeout():
+		kind = "network_timeout"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		kind = "unexpected_eof"
+	}
+	return kind, true
+}
+
 func (g *forwardGuard) failure(err error) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
+	g.mu.Lock()
+	responseStarted := g.response
+	g.mu.Unlock()
+	kind, record := classifyForwardFailure(err, responseStarted)
+	if !record {
 		return
 	}
 	g.logged.Do(func() {
-		kind := "transport_error"
-		var phase *forwardTimeoutError
-		var network net.Error
-		switch {
-		case errors.As(err, &phase):
-			kind = "timeout_" + phase.phase
-		case strings.Contains(err.Error(), "http2: client connection lost"):
-			kind = "http2_connection_lost"
-		case strings.Contains(err.Error(), "received from peer"):
-			kind = "http2_peer_reset"
-		case errors.As(err, &network) && network.Timeout():
-			kind = "network_timeout"
-		case errors.Is(err, io.ErrUnexpectedEOF):
-			kind = "unexpected_eof"
-		}
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		slog.Warn("site primary forwarding failed", "request_id", g.requestID, "kind", kind,
