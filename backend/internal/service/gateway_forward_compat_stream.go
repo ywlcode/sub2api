@@ -248,10 +248,11 @@ func finishAnthropicCompatStreamFailure(c *gin.Context, writerSizeBeforeStream i
 // writeAnthropicCompatCCStreamFailure 向 Chat Completions 流写出终止错误帧，
 // 并标记响应已提交，handler 不再追加兜底错误。
 func writeAnthropicCompatCCStreamFailure(c *gin.Context, failure *anthropicCompatStreamFailure) {
+	errType, message := clientFacingUpstreamError("", failure.errType, failure.message)
 	payload, _ := json.Marshal(map[string]any{
 		"error": map[string]string{
-			"type":    failure.errType,
-			"message": failure.message,
+			"type":    errType,
+			"message": message,
 		},
 	})
 	commitAnthropicCompatStreamFailure(c, failure, "data: "+string(payload)+"\n\n")
@@ -265,6 +266,7 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 	if responseID == "" {
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
+	errType, message := clientFacingUpstreamError("", failure.errType, failure.message)
 	evt := apicompat.ResponsesStreamEvent{
 		Type:           "response.failed",
 		SequenceNumber: state.SequenceNumber,
@@ -275,7 +277,7 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 			Model:     state.Model,
 			Status:    "failed",
 			Output:    []apicompat.ResponsesOutput{},
-			Error:     &apicompat.ResponsesError{Code: failure.errType, Message: failure.message},
+			Error:     &apicompat.ResponsesError{Code: errType, Message: message},
 		},
 	}
 	state.SequenceNumber++
