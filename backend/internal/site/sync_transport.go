@@ -26,6 +26,13 @@ const (
 // stalled session. Model forwarding keeps its own transport and stream lifetime.
 func newSiteControlTransport(base *http.Transport) *http.Transport {
 	t := base.Clone()
+	useSiteHTTP1(t)
+	t.MaxIdleConns, t.MaxIdleConnsPerHost, t.MaxConnsPerHost = 1, 1, 1
+	return t
+}
+
+// Set both the HTTP protocol and TLS ALPN, including for TLS inside CONNECT.
+func useSiteHTTP1(t *http.Transport) {
 	t.Protocols = new(http.Protocols)
 	t.Protocols.SetHTTP1(true)
 	// Clone can initialize the source transport's HTTP/2 ALPN advertisement.
@@ -33,8 +40,6 @@ func newSiteControlTransport(base *http.Transport) *http.Transport {
 		t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	t.TLSClientConfig.NextProtos = []string{"http/1.1"}
-	t.MaxIdleConns, t.MaxIdleConnsPerHost, t.MaxConnsPerHost = 1, 1, 1
-	return t
 }
 
 type siteHTTPError struct {
