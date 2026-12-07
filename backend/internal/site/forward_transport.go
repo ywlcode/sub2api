@@ -10,6 +10,7 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -189,6 +190,12 @@ func classifyForwardFailure(err error, responseStarted bool) (string, bool) {
 		kind = "http2_connection_lost"
 	case strings.Contains(err.Error(), "received from peer"):
 		kind = "http2_peer_reset"
+	// Linux reports dead sockets caused by TCP keepalive or TCP_USER_TIMEOUT as
+	// ETIMEDOUT. Although it implements net.Error.Timeout, it is a transport
+	// failure rather than an application response deadline. Keep it eligible for
+	// route-failure evidence together with reset and broken-pipe errors.
+	case errors.Is(err, syscall.ETIMEDOUT), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		kind = "transport_error"
 	case errors.As(err, &network) && network.Timeout():
 		kind = "network_timeout"
 	case errors.Is(err, io.ErrUnexpectedEOF):

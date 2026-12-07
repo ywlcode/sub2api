@@ -7,9 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -34,6 +36,27 @@ func TestClassifyForwardFailureDistinguishesPrematureAndNormalEOF(t *testing.T) 
 	kind, record = classifyForwardFailure(context.Canceled, false)
 	require.False(t, record)
 	require.Empty(t, kind)
+}
+
+func TestClassifyForwardFailureSeparatesKernelAndApplicationTimeouts(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ETIMEDOUT, syscall.ECONNRESET, syscall.EPIPE} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			err := &url.Error{Op: "Post", URL: "https://primary.test", Err: &net.OpError{
+				Op: "read", Net: "tcp", Err: errno,
+			}}
+			kind, record := classifyForwardFailure(err, false)
+			require.True(t, record)
+			require.Equal(t, "transport_error", kind)
+		})
+	}
+
+	kind, record := classifyForwardFailure(context.DeadlineExceeded, false)
+	require.True(t, record)
+	require.Equal(t, "network_timeout", kind)
+
+	kind, record = classifyForwardFailure(&forwardTimeoutError{phase: "response_headers"}, false)
+	require.True(t, record)
+	require.Equal(t, "timeout_response_headers", kind)
 }
 
 func TestSiteForwardDetectsSilentHTTP2Connection(t *testing.T) {
