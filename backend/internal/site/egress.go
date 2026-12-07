@@ -258,13 +258,6 @@ func (r *EgressRoutes) alternateControlTarget() (forwardTarget, bool) {
 	return targets[(active.index+1)%len(targets)], true
 }
 
-func proxyAddress(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	return u.String()
-}
-
 func (r *EgressRoutes) Processing(original string) string {
 	if r != nil {
 		if p := r.active.Load().processing; p != "" {
