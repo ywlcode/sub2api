@@ -119,6 +119,15 @@ type egressPair struct {
 	forward    forwardRouteStamp
 }
 
+type forwardRouteChangeKind uint8
+
+const (
+	forwardRouteChangeConfigured forwardRouteChangeKind = iota
+	forwardRouteChangeCommitted
+	forwardRouteChangeProvisional
+	forwardRouteChangeRestored
+)
+
 type EgressRoutes struct {
 	mu        sync.Mutex
 	bootstrap egressPair
@@ -126,7 +135,7 @@ type EgressRoutes struct {
 	targets   []forwardTarget
 	sequence  uint64
 	active    atomic.Pointer[egressPair]
-	onChange  func(forwardRouteStamp, forwardRouteStamp)
+	onChange  func(forwardRouteStamp, forwardRouteStamp, forwardRouteChangeKind)
 }
 
 type bootstrapProxyKey struct{}
@@ -186,7 +195,7 @@ func sameTargets(a, b []forwardTarget) bool {
 	return true
 }
 
-func (r *EgressRoutes) setOnForwardChange(fn func(forwardRouteStamp, forwardRouteStamp)) {
+func (r *EgressRoutes) setOnForwardChange(fn func(forwardRouteStamp, forwardRouteStamp, forwardRouteChangeKind)) {
 	r.mu.Lock()
 	r.onChange = fn
 	r.mu.Unlock()
@@ -220,7 +229,7 @@ func (r *EgressRoutes) Apply(s EgressSettings) error {
 	old, next := oldPair.forward, newPair.forward
 	r.mu.Unlock()
 	if callback != nil {
-		callback(old, next)
+		callback(old, next, forwardRouteChangeConfigured)
 	}
 	return nil
 }
@@ -232,6 +241,18 @@ func (r *EgressRoutes) snapshot() (forwardRouteStamp, []forwardTarget) {
 }
 
 func (r *EgressRoutes) selectTarget(expectedSequence uint64, index int) bool {
+	return r.selectTargetFor(expectedSequence, index, forwardRouteChangeCommitted)
+}
+
+func (r *EgressRoutes) selectProvisionalTarget(expectedSequence uint64, index int) bool {
+	return r.selectTargetFor(expectedSequence, index, forwardRouteChangeProvisional)
+}
+
+func (r *EgressRoutes) restoreProvisionalTarget(expectedSequence uint64, index int) bool {
+	return r.selectTargetFor(expectedSequence, index, forwardRouteChangeRestored)
+}
+
+func (r *EgressRoutes) selectTargetFor(expectedSequence uint64, index int, kind forwardRouteChangeKind) bool {
 	r.mu.Lock()
 	oldPair := r.active.Load()
 	if oldPair.forward.sequence != expectedSequence || index < 0 || index >= len(r.targets) || index == oldPair.forward.index {
@@ -245,7 +266,7 @@ func (r *EgressRoutes) selectTarget(expectedSequence uint64, index int) bool {
 	old, next := oldPair.forward, newPair.forward
 	r.mu.Unlock()
 	if callback != nil {
-		callback(old, next)
+		callback(old, next, kind)
 	}
 	return true
 }

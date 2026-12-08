@@ -28,7 +28,6 @@ type forwardRouteObserver interface {
 }
 
 type forwardFailoverPolicy struct {
-	threshold       int
 	window          time.Duration
 	probeTimeout    time.Duration
 	recoveryEvery   time.Duration
@@ -36,7 +35,6 @@ type forwardFailoverPolicy struct {
 }
 
 var defaultForwardFailoverPolicy = forwardFailoverPolicy{
-	threshold:       4,
 	window:          6 * time.Second,
 	probeTimeout:    3 * time.Second,
 	recoveryEvery:   5 * time.Second,
@@ -44,14 +42,12 @@ var defaultForwardFailoverPolicy = forwardFailoverPolicy{
 }
 
 type forwardFaultIncident struct {
-	sequence         uint64
+	origin           forwardRouteStamp
 	started          time.Time
 	connections      map[string]bool
 	requests         map[string]bool
-	activePathFailed bool
-	proactiveRun     bool
-	verifying        bool
 	score            int
+	dispatchSequence uint64
 }
 
 type forwardFailoverController struct {
@@ -84,9 +80,26 @@ func (c *forwardFailoverController) start(ctx context.Context) {
 	c.mu.Unlock()
 }
 
-func (c *forwardFailoverController) routeChanged(old, next forwardRouteStamp) {
+func routeChangeName(kind forwardRouteChangeKind) string {
+	switch kind {
+	case forwardRouteChangeConfigured:
+		return "configured"
+	case forwardRouteChangeProvisional:
+		return "provisional"
+	case forwardRouteChangeRestored:
+		return "restored"
+	default:
+		return "committed"
+	}
+}
+
+func (c *forwardFailoverController) routeChanged(old, next forwardRouteStamp, kind forwardRouteChangeKind) {
 	c.mu.Lock()
-	c.incident = nil
+	if kind == forwardRouteChangeProvisional && c.incident != nil && c.incident.origin.sequence == old.sequence {
+		c.incident.dispatchSequence = next.sequence
+	} else {
+		c.incident = nil
+	}
 	c.recoverySince = map[string]time.Time{}
 	c.mu.Unlock()
 	if c.closeControl != nil {
@@ -95,13 +108,13 @@ func (c *forwardFailoverController) routeChanged(old, next forwardRouteStamp) {
 	slog.Info("site forwarding proxy changed",
 		"old_priority", old.target.priority, "new_priority", next.target.priority,
 		"old_proxy", old.target.raw, "new_proxy", next.target.raw,
-		"route_sequence", next.sequence)
+		"route_sequence", next.sequence, "change_kind", routeChangeName(kind))
 }
 
 func failoverEligibleForwardObservation(observation forwardObservation) bool {
-	// The threshold describes independent failures to establish/use fresh
-	// tunnels. A reset on a reused connection or after response headers may hurt
-	// that request, but it does not prove that new traffic cannot use the route.
+	// Only a fresh connection that failed before any response can provisionally
+	// divert new traffic. Existing streams continue independently and application
+	// responses never change the network route.
 	if observation.Reused || observation.ResponseStarted {
 		return false
 	}
@@ -119,27 +132,7 @@ func failoverEligibleForwardObservation(observation forwardObservation) bool {
 	}
 }
 
-func (c *forwardFailoverController) forwardFailed(observation forwardObservation) {
-	if !failoverEligibleForwardObservation(observation) {
-		return
-	}
-	active, _ := c.routes.snapshot()
-	if observation.Route.sequence == 0 || observation.Route.sequence != active.sequence {
-		return
-	}
-	now := c.now()
-	c.mu.Lock()
-	if c.ctx == nil || c.ctx.Err() != nil {
-		c.mu.Unlock()
-		return
-	}
-	if c.incident == nil || c.incident.sequence != active.sequence || now.Sub(c.incident.started) > c.policy.window {
-		c.incident = &forwardFaultIncident{
-			sequence: active.sequence, started: now,
-			connections: map[string]bool{}, requests: map[string]bool{},
-		}
-	}
-	incident := c.incident
+func addForwardFailure(incident *forwardFaultIncident, observation forwardObservation, now time.Time) {
 	requestKey := observation.RequestID
 	if requestKey == "" {
 		requestKey = fmt.Sprintf("anonymous-%d", now.UnixNano())
@@ -153,119 +146,167 @@ func (c *forwardFailoverController) forwardFailed(observation forwardObservation
 		incident.connections[connectionKey] = true
 		incident.score++
 	}
-	startProactive := incident.score == 1 && !incident.proactiveRun
-	if startProactive {
-		incident.proactiveRun = true
+}
+
+func (c *forwardFailoverController) forwardFailed(observation forwardObservation) {
+	if !failoverEligibleForwardObservation(observation) {
+		return
 	}
-	// Real request failures open the incident, but route selection cannot move
-	// until a fresh end-to-end check confirms that the active proxy is also
-	// broken. This prevents a short origin/application failure burst from
-	// switching network paths merely because it affected several connections.
-	startFailover := incident.activePathFailed && incident.score >= c.policy.threshold && !incident.verifying
-	if startFailover {
-		incident.verifying = true
+	active, targets := c.routes.snapshot()
+	now := c.now()
+
+	c.mu.Lock()
+	if c.ctx == nil || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
 	}
+	// Requests admitted before a provisional diversion may finish later. Keep
+	// their independent evidence on the original incident without sending any
+	// new traffic back to that route.
+	if c.incident != nil && observation.Route.sequence == c.incident.origin.sequence && now.Sub(c.incident.started) <= c.policy.window {
+		addForwardFailure(c.incident, observation, now)
+		c.mu.Unlock()
+		return
+	}
+	if observation.Route.sequence == 0 || observation.Route.sequence != active.sequence {
+		c.mu.Unlock()
+		return
+	}
+	incident := &forwardFaultIncident{
+		origin: active, started: now,
+		connections: map[string]bool{}, requests: map[string]bool{},
+	}
+	addForwardFailure(incident, observation, now)
+	c.incident = incident
+	c.recoverySince = map[string]time.Time{}
 	ctx := c.ctx
 	c.mu.Unlock()
 
-	if startProactive {
-		go c.proactiveCheck(ctx, active, incident)
+	// Divert synchronously so a burst arriving after this failure observes the
+	// backup route. The triggering generation is never replayed.
+	diverted := active.index+1 < len(targets) && c.routes.selectProvisionalTarget(active.sequence, active.index+1)
+	if !diverted {
+		slog.Warn("site forwarding provisional diversion found no lower-priority proxy",
+			"priority", active.target.priority, "route_sequence", active.sequence)
 	}
-	if startFailover {
-		go c.verifyAndFailover(ctx, active, incident)
-	}
+	go c.confirmProvisionalRoute(ctx, incident)
 }
 
 func (c *forwardFailoverController) forwardSucceeded(observation forwardObservation) {
 	if observation.Reused {
 		return
 	}
-	active, _ := c.routes.snapshot()
-	if observation.Route.sequence == 0 || observation.Route.sequence != active.sequence {
-		return
-	}
 	c.mu.Lock()
-	if c.incident != nil && c.incident.sequence == active.sequence {
-		c.incident = nil
-		slog.Info("site forwarding network fault evidence cleared by a fresh completed request",
-			"priority", active.target.priority, "route_sequence", active.sequence)
-	}
+	incident := c.incident
+	matches := incident != nil && observation.Route.sequence == incident.origin.sequence
 	c.mu.Unlock()
-}
-
-func (c *forwardFailoverController) proactiveCheck(ctx context.Context, expected forwardRouteStamp, incident *forwardFaultIncident) {
-	ok := c.probe(ctx, expected.target)
-	active, _ := c.routes.snapshot()
-	c.mu.Lock()
-	if c.incident != incident || incident.sequence != expected.sequence || active.sequence != expected.sequence {
-		c.mu.Unlock()
-		return
-	}
-	if ok {
-		c.incident = nil
-		c.mu.Unlock()
-		slog.Info("site forwarding network fault evidence cleared by active proxy verification",
-			"priority", expected.target.priority, "route_sequence", expected.sequence)
-		return
-	}
-	if c.now().Sub(incident.started) > c.policy.window {
-		c.incident = nil
-		c.mu.Unlock()
-		slog.Info("site forwarding network fault evidence expired before active proxy verification",
-			"priority", expected.target.priority, "route_sequence", expected.sequence)
-		return
-	}
-	// The active check confirms the path diagnosis, but is not a user-request
-	// failure and therefore does not count toward the four independent tunnels.
-	incident.activePathFailed = true
-	startFailover := incident.score >= c.policy.threshold && !incident.verifying
-	if startFailover {
-		incident.verifying = true
-	}
-	score := incident.score
-	c.mu.Unlock()
-	slog.Warn("site active forwarding proxy verification failed",
-		"priority", expected.target.priority, "route_sequence", expected.sequence,
-		"fault_evidence", score, "real_request_failures", score, "fault_threshold", c.policy.threshold)
-	if startFailover {
-		go c.verifyAndFailover(ctx, expected, incident)
+	if matches {
+		c.restoreProvisionalRoute(incident, "fresh completed request")
 	}
 }
 
-func (c *forwardFailoverController) incidentCurrent(expected forwardRouteStamp, incident *forwardFaultIncident) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.incident == incident && incident.sequence == expected.sequence && incident.activePathFailed && incident.verifying
+func waitForContext(ctx context.Context, duration time.Duration) bool {
+	if duration <= 0 {
+		return true
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
-func (c *forwardFailoverController) verifyAndFailover(ctx context.Context, expected forwardRouteStamp, incident *forwardFaultIncident) {
-	active, targets := c.routes.snapshot()
-	if active.sequence != expected.sequence || !c.incidentCurrent(expected, incident) {
-		return
-	}
-	for index := active.index + 1; index < len(targets); index++ {
-		if !c.probe(ctx, targets[index]) {
-			continue
-		}
-		// A fresh completed request on the active path may have cleared the
-		// incident while the backup check was in flight. Do not switch then.
-		if !c.incidentCurrent(expected, incident) {
+func (c *forwardFailoverController) confirmProvisionalRoute(parent context.Context, incident *forwardFaultIncident) {
+	// Two independent end-to-end checks span the six-second confirmation window.
+	// Any success immediately returns new traffic to the original route; two
+	// failures leave the already-working backup route in place.
+	for attempt := 0; attempt < 2; attempt++ {
+		checkAt := incident.started.Add(time.Duration(attempt) * c.policy.window / 2)
+		if !waitForContext(parent, time.Until(checkAt)) {
 			return
 		}
-		if c.routes.selectTarget(expected.sequence, index) {
-			slog.Warn("site forwarding failed over to a lower-priority proxy",
-				"from_priority", expected.target.priority, "to_priority", targets[index].priority,
-				"fault_threshold", c.policy.threshold, "fault_window_ms", c.policy.window.Milliseconds())
+		deadline := incident.started.Add(c.policy.window)
+		if !deadline.After(c.now()) {
+			break
 		}
+		ctx, cancel := context.WithDeadline(parent, deadline)
+		ok := c.probe(ctx, incident.origin.target)
+		cancel()
+		if ok {
+			c.restoreProvisionalRoute(incident, "active proxy verification")
+			return
+		}
+		c.mu.Lock()
+		current := c.incident == incident
+		score := incident.score
+		c.mu.Unlock()
+		if !current {
+			return
+		}
+		slog.Warn("site forwarding provisional active proxy verification failed",
+			"priority", incident.origin.target.priority, "route_sequence", incident.origin.sequence,
+			"attempt", attempt+1, "fault_evidence", score, "confirmation_window_ms", c.policy.window.Milliseconds())
+	}
+	if !waitForContext(parent, time.Until(incident.started.Add(c.policy.window))) {
 		return
 	}
+	c.confirmProvisionalFailure(incident)
+}
+
+func (c *forwardFailoverController) restoreProvisionalRoute(incident *forwardFaultIncident, reason string) {
+	active, _ := c.routes.snapshot()
 	c.mu.Lock()
-	if c.incident == incident {
-		incident.verifying = false
+	if c.incident != incident {
+		c.mu.Unlock()
+		return
+	}
+	dispatchSequence := incident.dispatchSequence
+	origin := incident.origin
+	if dispatchSequence == 0 {
+		c.incident = nil
+		c.recoverySince = map[string]time.Time{}
+		c.mu.Unlock()
+		slog.Info("site forwarding network fault evidence cleared by "+reason,
+			"priority", origin.target.priority, "route_sequence", origin.sequence)
+		return
+	}
+	if active.sequence != dispatchSequence {
+		c.mu.Unlock()
+		return
 	}
 	c.mu.Unlock()
-	slog.Warn("site forwarding proxy failover found no reachable lower-priority proxy",
-		"priority", expected.target.priority, "route_sequence", expected.sequence)
+	if c.routes.restoreProvisionalTarget(active.sequence, origin.index) {
+		slog.Info("site forwarding returned immediately after provisional verification succeeded",
+			"from_priority", active.target.priority, "to_priority", origin.target.priority,
+			"confirmation_reason", reason)
+	}
+}
+
+func (c *forwardFailoverController) confirmProvisionalFailure(incident *forwardFaultIncident) {
+	active, _ := c.routes.snapshot()
+	c.mu.Lock()
+	if c.incident != incident || (incident.dispatchSequence != 0 && active.sequence != incident.dispatchSequence) {
+		c.mu.Unlock()
+		return
+	}
+	c.incident = nil
+	c.recoverySince = map[string]time.Time{}
+	score := incident.score
+	origin := incident.origin
+	dispatchSequence := incident.dispatchSequence
+	c.mu.Unlock()
+	if dispatchSequence == 0 {
+		slog.Warn("site forwarding proxy failure confirmed without a configured backup",
+			"priority", origin.target.priority, "route_sequence", origin.sequence,
+			"fault_evidence", score, "confirmation_window_ms", c.policy.window.Milliseconds())
+		return
+	}
+	slog.Warn("site forwarding provisional diversion confirmed as failover",
+		"from_priority", origin.target.priority, "to_priority", active.target.priority,
+		"fault_evidence", score, "confirmation_window_ms", c.policy.window.Milliseconds())
 }
 
 func (c *forwardFailoverController) probeTarget(parent context.Context, target forwardTarget) bool {
@@ -311,6 +352,12 @@ func (c *forwardFailoverController) runRecovery(ctx context.Context) {
 }
 
 func (c *forwardFailoverController) recoveryStep(ctx context.Context) {
+	c.mu.Lock()
+	provisional := c.incident != nil
+	c.mu.Unlock()
+	if provisional {
+		return
+	}
 	active, targets := c.routes.snapshot()
 	if active.index <= 0 || active.index >= len(targets) {
 		return
@@ -329,7 +376,7 @@ func (c *forwardFailoverController) recoveryStep(ctx context.Context) {
 	now := c.now()
 	c.mu.Lock()
 	current, _ := c.routes.snapshot()
-	if current.sequence != active.sequence {
+	if current.sequence != active.sequence || c.incident != nil {
 		c.mu.Unlock()
 		return
 	}
