@@ -236,6 +236,10 @@ func classifyForwardFailure(err error, responseStarted bool) (string, bool) {
 		// This is the decisive signal for a silent traffic blackhole, even though
 		// syscall.Errno also implements net.Error.Timeout.
 		kind = "kernel_transport_timeout"
+	case errors.Is(err, context.DeadlineExceeded):
+		// A caller deadline is not evidence about the network path. The site's
+		// own phase timers were classified above as forwardTimeoutError.
+		kind = "request_deadline"
 	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
 		kind = "transport_reset"
 	default:
@@ -260,7 +264,8 @@ func (g *forwardGuard) observation(kind string) forwardObservation {
 	requestID, _ := g.requestID.(string)
 	return forwardObservation{
 		Route: g.route.get(), RequestID: requestID, ConnectionID: g.connectionID,
-		Kind: kind, Reused: g.reused, ResponseStarted: g.response,
+		Kind: kind, Phase: g.phase, Reused: g.reused,
+		RequestUploaded: g.uploaded, ResponseStarted: g.response,
 	}
 }
 

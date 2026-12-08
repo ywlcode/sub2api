@@ -250,7 +250,8 @@ func TestForwardFailoverCountsOnlyFreshPreResponseTransportFailures(t *testing.T
 		{Route: stamp, RequestID: "reused", ConnectionID: "reused", Kind: "transport_reset", Reused: true},
 		{Route: stamp, RequestID: "stream", ConnectionID: "stream", Kind: "transport_reset", ResponseStarted: true},
 		{Route: stamp, RequestID: "slow", ConnectionID: "slow", Kind: "timeout_response_headers"},
-		{Route: stamp, RequestID: "generic-timeout", ConnectionID: "generic-timeout", Kind: "network_timeout"},
+		{Route: stamp, RequestID: "generic-timeout", ConnectionID: "generic-timeout", Kind: "network_timeout", Phase: "response_headers", RequestUploaded: true},
+		{Route: stamp, RequestID: "caller-deadline", ConnectionID: "caller-deadline", Kind: "request_deadline", Phase: "upload_idle"},
 		{Route: stamp, RequestID: "proxy-auth", ConnectionID: "proxy-auth", Kind: "proxy_connect_rejected"},
 	}
 	for _, observation := range ignored {
@@ -260,10 +261,17 @@ func TestForwardFailoverCountsOnlyFreshPreResponseTransportFailures(t *testing.T
 	require.Nil(t, controller.incident)
 	controller.mu.Unlock()
 
-	for i, kind := range []string{"kernel_transport_timeout", "proxy_connect_unavailable", "transport_reset", "unexpected_eof"} {
-		controller.forwardFailed(forwardObservation{
-			Route: stamp, RequestID: fmt.Sprintf("request-%d", i), ConnectionID: fmt.Sprintf("connection-%d", i), Kind: kind,
-		})
+	eligible := []forwardObservation{
+		{Kind: "kernel_transport_timeout"},
+		{Kind: "proxy_connect_unavailable"},
+		{Kind: "network_timeout", Phase: "upload_idle", RequestUploaded: false},
+		{Kind: "unexpected_eof"},
+	}
+	for i, observation := range eligible {
+		observation.Route = stamp
+		observation.RequestID = fmt.Sprintf("request-%d", i)
+		observation.ConnectionID = fmt.Sprintf("connection-%d", i)
+		controller.forwardFailed(observation)
 	}
 	require.Eventually(t, func() bool {
 		active, _ := routes.snapshot()

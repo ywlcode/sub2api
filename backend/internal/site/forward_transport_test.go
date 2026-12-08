@@ -58,6 +58,10 @@ func TestClassifyForwardFailureSeparatesKernelAndApplicationTimeouts(t *testing.
 
 	kind, record := classifyForwardFailure(context.DeadlineExceeded, false)
 	require.True(t, record)
+	require.Equal(t, "request_deadline", kind)
+
+	kind, record = classifyForwardFailure(&url.Error{Op: "dial", URL: "https://primary.test", Err: &net.DNSError{IsTimeout: true}}, false)
+	require.True(t, record)
 	require.Equal(t, "network_timeout", kind)
 
 	kind, record = classifyForwardFailure(&forwardTimeoutError{phase: "response_headers"}, false)

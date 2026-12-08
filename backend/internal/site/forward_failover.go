@@ -16,7 +16,9 @@ type forwardObservation struct {
 	RequestID       string
 	ConnectionID    string
 	Kind            string
+	Phase           string
 	Reused          bool
+	RequestUploaded bool
 	ResponseStarted bool
 }
 
@@ -104,6 +106,12 @@ func failoverEligibleForwardObservation(observation forwardObservation) bool {
 		return false
 	}
 	switch observation.Kind {
+	case "network_timeout":
+		// A fresh TCP dial, CONNECT or TLS handshake can disappear into a
+		// silent blackhole without yielding syscall.ETIMEDOUT. It is transport
+		// evidence only before net/http has submitted the request. Application
+		// header/stream deadlines remain separate forwardTimeoutError kinds.
+		return observation.Phase == "upload_idle" && !observation.RequestUploaded
 	case "proxy_connect_unavailable", "kernel_transport_timeout", "transport_reset", "transport_error", "unexpected_eof", "http2_connection_lost":
 		return true
 	default:
