@@ -12,11 +12,12 @@ import (
 )
 
 type forwardObservation struct {
-	Route        forwardRouteStamp
-	RequestID    string
-	ConnectionID string
-	Kind         string
-	Reused       bool
+	Route           forwardRouteStamp
+	RequestID       string
+	ConnectionID    string
+	Kind            string
+	Reused          bool
+	ResponseStarted bool
 }
 
 type forwardRouteObserver interface {
@@ -41,14 +42,14 @@ var defaultForwardFailoverPolicy = forwardFailoverPolicy{
 }
 
 type forwardFaultIncident struct {
-	sequence       uint64
-	started        time.Time
-	connections    map[string]bool
-	requests       map[string]bool
-	proactiveAdded bool
-	proactiveRun   bool
-	verifying      bool
-	score          int
+	sequence         uint64
+	started          time.Time
+	connections      map[string]bool
+	requests         map[string]bool
+	activePathFailed bool
+	proactiveRun     bool
+	verifying        bool
+	score            int
 }
 
 type forwardFailoverController struct {
@@ -95,9 +96,15 @@ func (c *forwardFailoverController) routeChanged(old, next forwardRouteStamp) {
 		"route_sequence", next.sequence)
 }
 
-func failoverEligibleForwardKind(kind string) bool {
-	switch kind {
-	case "transport_error", "unexpected_eof", "http2_connection_lost":
+func failoverEligibleForwardObservation(observation forwardObservation) bool {
+	// The threshold describes independent failures to establish/use fresh
+	// tunnels. A reset on a reused connection or after response headers may hurt
+	// that request, but it does not prove that new traffic cannot use the route.
+	if observation.Reused || observation.ResponseStarted {
+		return false
+	}
+	switch observation.Kind {
+	case "proxy_connect_unavailable", "kernel_transport_timeout", "transport_reset", "transport_error", "unexpected_eof", "http2_connection_lost":
 		return true
 	default:
 		return false
@@ -105,7 +112,7 @@ func failoverEligibleForwardKind(kind string) bool {
 }
 
 func (c *forwardFailoverController) forwardFailed(observation forwardObservation) {
-	if !failoverEligibleForwardKind(observation.Kind) {
+	if !failoverEligibleForwardObservation(observation) {
 		return
 	}
 	active, _ := c.routes.snapshot()
@@ -146,7 +153,7 @@ func (c *forwardFailoverController) forwardFailed(observation forwardObservation
 	// until a fresh end-to-end check confirms that the active proxy is also
 	// broken. This prevents a short origin/application failure burst from
 	// switching network paths merely because it affected several connections.
-	startFailover := incident.proactiveAdded && incident.score >= c.policy.threshold && !incident.verifying
+	startFailover := incident.activePathFailed && incident.score >= c.policy.threshold && !incident.verifying
 	if startFailover {
 		incident.verifying = true
 	}
@@ -193,11 +200,17 @@ func (c *forwardFailoverController) proactiveCheck(ctx context.Context, expected
 			"priority", expected.target.priority, "route_sequence", expected.sequence)
 		return
 	}
-	if !incident.proactiveAdded {
-		incident.proactiveAdded = true
-		incident.score++
+	if c.now().Sub(incident.started) > c.policy.window {
+		c.incident = nil
+		c.mu.Unlock()
+		slog.Info("site forwarding network fault evidence expired before active proxy verification",
+			"priority", expected.target.priority, "route_sequence", expected.sequence)
+		return
 	}
-	startFailover := incident.score >= c.policy.threshold && !incident.verifying && c.now().Sub(incident.started) <= c.policy.window
+	// The active check confirms the path diagnosis, but is not a user-request
+	// failure and therefore does not count toward the four independent tunnels.
+	incident.activePathFailed = true
+	startFailover := incident.score >= c.policy.threshold && !incident.verifying
 	if startFailover {
 		incident.verifying = true
 	}
@@ -205,7 +218,7 @@ func (c *forwardFailoverController) proactiveCheck(ctx context.Context, expected
 	c.mu.Unlock()
 	slog.Warn("site active forwarding proxy verification failed",
 		"priority", expected.target.priority, "route_sequence", expected.sequence,
-		"fault_evidence", score, "fault_threshold", c.policy.threshold)
+		"fault_evidence", score, "real_request_failures", score, "fault_threshold", c.policy.threshold)
 	if startFailover {
 		go c.verifyAndFailover(ctx, expected, incident)
 	}
@@ -214,7 +227,7 @@ func (c *forwardFailoverController) proactiveCheck(ctx context.Context, expected
 func (c *forwardFailoverController) incidentCurrent(expected forwardRouteStamp, incident *forwardFaultIncident) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.incident == incident && incident.sequence == expected.sequence && incident.proactiveAdded && incident.verifying
+	return c.incident == incident && incident.sequence == expected.sequence && incident.activePathFailed && incident.verifying
 }
 
 func (c *forwardFailoverController) verifyAndFailover(ctx context.Context, expected forwardRouteStamp, incident *forwardFaultIncident) {

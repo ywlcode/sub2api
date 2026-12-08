@@ -194,6 +194,47 @@ func validateReceipts(ids []int64, accepted []int64, rejected []Rejection, compl
 	}
 	return nil
 }
+
+func (m *Manager) postDelivery(parent context.Context, input *SyncRequest, output *DeliveryResponse) (err error) {
+	targets := []forwardTarget{{priority: 1}}
+	if m.cfg.Egress != nil {
+		targets = m.cfg.Egress.controlTargets(1)
+	}
+	for attempt, target := range targets {
+		if parent.Err() != nil {
+			return parent.Err()
+		}
+		attemptCtx := parent
+		cancel := func() {}
+		if _, bounded := parent.Deadline(); bounded {
+			timeout := boundedControlAttemptTimeout(parent, 30*time.Second, len(targets)-attempt)
+			if timeout <= 0 {
+				return context.DeadlineExceeded
+			}
+			attemptCtx, cancel = context.WithTimeout(parent, timeout)
+		}
+		if m.cfg.Egress != nil {
+			attemptCtx = context.WithValue(attemptCtx, forwardProxyOverrideKey{}, target)
+		}
+		var candidate DeliveryResponse
+		_, err = m.postSite(attemptCtx, m.deliveryClient, DeliveryPath, input, &candidate)
+		cancel()
+		if err == nil {
+			*output = candidate
+			return nil
+		}
+		if parent.Err() != nil || !retryableSiteSyncError(err) {
+			return err
+		}
+		m.deliveryClient.CloseIdleConnections()
+		if attempt+1 < len(targets) {
+			slog.Warn("site upload retrying on next forwarding proxy", "node", m.cfg.ID,
+				"failed_priority", target.priority, "next_priority", targets[attempt+1].priority, "error", err)
+		}
+	}
+	return err
+}
+
 func (m *Manager) deliverOnce(parent context.Context) (bool, error) {
 	store, ok := m.store.(DeliveryStore)
 	if !ok {
@@ -234,7 +275,7 @@ func (m *Manager) deliverOnce(parent context.Context) (bool, error) {
 		input.ReplicaID = receipts.ReplicaID()
 	}
 	var out DeliveryResponse
-	_, err = m.postSite(parent, m.deliveryClient, DeliveryPath, &input, &out)
+	err = m.postDelivery(parent, &input, &out)
 	if err != nil {
 		return false, err
 	}

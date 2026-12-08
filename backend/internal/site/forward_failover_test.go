@@ -80,10 +80,11 @@ func TestForwardFailoverUsesRealTransportEvidenceAndReturnsAfterContinuousHealth
 	require.Eventually(t, func() bool {
 		controller.mu.Lock()
 		defer controller.mu.Unlock()
-		return controller.incident != nil && controller.incident.score == 2
+		return controller.incident != nil && controller.incident.score == 1 && controller.incident.activePathFailed
 	}, time.Second, time.Millisecond)
 	failure("request-2", "connection-2")
 	failure("request-3", "connection-3")
+	failure("request-4", "connection-4")
 	require.Eventually(t, func() bool {
 		active, _ := routes.snapshot()
 		return active.index == 1 && active.target.raw == "http://backup:17983"
@@ -146,7 +147,7 @@ func TestForwardFailoverRequiresFourEvidenceWithinSixSeconds(t *testing.T) {
 	require.Eventually(t, func() bool {
 		controller.mu.Lock()
 		defer controller.mu.Unlock()
-		return controller.incident != nil && controller.incident.score == 2
+		return controller.incident != nil && controller.incident.score == 1 && controller.incident.activePathFailed
 	}, time.Second, time.Millisecond)
 	now = now.Add(7 * time.Second)
 	controller.forwardFailed(forwardObservation{Route: stamp, RequestID: "two", ConnectionID: "two", Kind: "unexpected_eof"})
@@ -219,7 +220,7 @@ func TestForwardFailoverCancelsBackupSwitchAfterFreshActiveSuccess(t *testing.T)
 		return true
 	}
 	stamp, _ := routes.snapshot()
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		controller.forwardFailed(forwardObservation{
 			Route: stamp, RequestID: fmt.Sprintf("request-%d", i), ConnectionID: fmt.Sprintf("connection-%d", i), Kind: "unexpected_eof",
 		})
@@ -230,4 +231,78 @@ func TestForwardFailoverCancelsBackupSwitchAfterFreshActiveSuccess(t *testing.T)
 	time.Sleep(20 * time.Millisecond)
 	active, _ := routes.snapshot()
 	require.Equal(t, 0, active.index, "a fresh completed request must cancel an in-flight fallback decision")
+}
+
+func TestForwardFailoverCountsOnlyFreshPreResponseTransportFailures(t *testing.T) {
+	routes, err := NewEgressRoutes(EgressSettings{ForwardProxies: []ForwardProxySetting{
+		{URL: "http://primary:17984", Priority: 1}, {URL: "http://backup:17985", Priority: 2},
+	}})
+	require.NoError(t, err)
+	primary, _ := url.Parse("https://primary.test")
+	controller := newForwardFailoverController(routes, primary, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	controller.start(ctx)
+	controller.probe = func(_ context.Context, target forwardTarget) bool { return target.raw != "http://primary:17984" }
+	stamp, _ := routes.snapshot()
+
+	ignored := []forwardObservation{
+		{Route: stamp, RequestID: "reused", ConnectionID: "reused", Kind: "transport_reset", Reused: true},
+		{Route: stamp, RequestID: "stream", ConnectionID: "stream", Kind: "transport_reset", ResponseStarted: true},
+		{Route: stamp, RequestID: "slow", ConnectionID: "slow", Kind: "timeout_response_headers"},
+		{Route: stamp, RequestID: "generic-timeout", ConnectionID: "generic-timeout", Kind: "network_timeout"},
+		{Route: stamp, RequestID: "proxy-auth", ConnectionID: "proxy-auth", Kind: "proxy_connect_rejected"},
+	}
+	for _, observation := range ignored {
+		controller.forwardFailed(observation)
+	}
+	controller.mu.Lock()
+	require.Nil(t, controller.incident)
+	controller.mu.Unlock()
+
+	for i, kind := range []string{"kernel_transport_timeout", "proxy_connect_unavailable", "transport_reset", "unexpected_eof"} {
+		controller.forwardFailed(forwardObservation{
+			Route: stamp, RequestID: fmt.Sprintf("request-%d", i), ConnectionID: fmt.Sprintf("connection-%d", i), Kind: kind,
+		})
+	}
+	require.Eventually(t, func() bool {
+		active, _ := routes.snapshot()
+		return active.index == 1
+	}, time.Second, time.Millisecond)
+}
+
+func TestForwardFailoverTriesEveryLowerPriorityProxy(t *testing.T) {
+	routes, err := NewEgressRoutes(EgressSettings{ForwardProxies: []ForwardProxySetting{
+		{URL: "http://direct:17984", Priority: 10},
+		{URL: "http://cpe-relay:17985", Priority: 20},
+		{URL: "http://office-relay:17983", Priority: 30},
+	}})
+	require.NoError(t, err)
+	primary, _ := url.Parse("https://primary.test")
+	controller := newForwardFailoverController(routes, primary, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	controller.start(ctx)
+	var mu sync.Mutex
+	var probed []string
+	controller.probe = func(_ context.Context, target forwardTarget) bool {
+		mu.Lock()
+		probed = append(probed, target.raw)
+		mu.Unlock()
+		return target.raw == "http://office-relay:17983"
+	}
+	stamp, _ := routes.snapshot()
+	for i := 0; i < 4; i++ {
+		controller.forwardFailed(forwardObservation{
+			Route: stamp, RequestID: fmt.Sprintf("request-%d", i), ConnectionID: fmt.Sprintf("connection-%d", i), Kind: "proxy_connect_unavailable",
+		})
+	}
+	require.Eventually(t, func() bool {
+		active, _ := routes.snapshot()
+		return active.index == 2
+	}, time.Second, time.Millisecond)
+	mu.Lock()
+	require.Contains(t, probed, "http://cpe-relay:17985")
+	require.Contains(t, probed, "http://office-relay:17983")
+	mu.Unlock()
 }

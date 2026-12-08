@@ -258,6 +258,44 @@ func (r *EgressRoutes) alternateControlTarget() (forwardTarget, bool) {
 	return targets[(active.index+1)%len(targets)], true
 }
 
+// controlTargets returns a stable route order for one bounded synchronization
+// or billing round. Start with the user-traffic route, then walk every lower
+// priority and finally any higher priority route. Single-proxy nodes may append
+// a distinct deployment-time bootstrap route. minAttempts preserves the
+// historical reconnect-on-a-fresh-pool behavior.
+func (r *EgressRoutes) controlTargets(minAttempts int) []forwardTarget {
+	active, targets := r.snapshot()
+	ordered := make([]forwardTarget, 0, max(len(targets)+1, minAttempts))
+	appendUnique := func(target forwardTarget) {
+		for _, existing := range ordered {
+			if existing.raw == target.raw {
+				return
+			}
+		}
+		ordered = append(ordered, target)
+	}
+	if active.index >= 0 && active.index < len(targets) {
+		for index := active.index; index < len(targets); index++ {
+			appendUnique(targets[index])
+		}
+		for index := 0; index < active.index; index++ {
+			appendUnique(targets[index])
+		}
+	}
+	// Preserve the old one-proxy bootstrap recovery without bypassing an
+	// explicitly configured multi-proxy chain.
+	if len(targets) <= 1 {
+		appendUnique(r.bootstrap.forward.target)
+	}
+	if len(ordered) == 0 {
+		ordered = append(ordered, forwardTarget{priority: 1})
+	}
+	for len(ordered) < minAttempts {
+		ordered = append(ordered, ordered[0])
+	}
+	return ordered
+}
+
 func (r *EgressRoutes) Processing(original string) string {
 	if r != nil {
 		if p := r.active.Load().processing; p != "" {

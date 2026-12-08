@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -174,6 +176,38 @@ func (g *forwardGuard) cause(err error) error {
 	return err
 }
 
+func proxyConnectStatus(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	// net/http exposes a CONNECT rejection as url.Error{Err: errors.New(
+	// response.Status)}. In current Go releases Response.Status is reduced to
+	// the status text, so preserve both that form and older proxyconnect text.
+	var requestError *url.Error
+	if errors.As(err, &requestError) && requestError.Err != nil {
+		inner := strings.TrimSpace(requestError.Err.Error())
+		for status := 400; status <= 599; status++ {
+			if inner == http.StatusText(status) {
+				return status, true
+			}
+		}
+	}
+	text := err.Error()
+	marker := "proxyconnect tcp:"
+	index := strings.Index(strings.ToLower(text), marker)
+	if index < 0 {
+		return 0, false
+	}
+	for _, field := range strings.Fields(text[index+len(marker):]) {
+		field = strings.Trim(field, "()[]{}:;,.")
+		status, parseErr := strconv.Atoi(field)
+		if parseErr == nil && status >= 100 && status <= 599 {
+			return status, true
+		}
+	}
+	return 0, true
+}
+
 func classifyForwardFailure(err error, responseStarted bool) (string, bool) {
 	if errors.Is(err, context.Canceled) {
 		return "", false
@@ -197,16 +231,25 @@ func classifyForwardFailure(err error, responseStarted bool) (string, bool) {
 		kind = "http2_connection_lost"
 	case strings.Contains(err.Error(), "received from peer"):
 		kind = "http2_peer_reset"
-	// Linux reports dead sockets caused by TCP keepalive or TCP_USER_TIMEOUT as
-	// ETIMEDOUT. Although it implements net.Error.Timeout, it is a transport
-	// failure rather than an application response deadline. Keep it eligible for
-	// route-failure evidence together with reset and broken-pipe errors.
-	case errors.Is(err, syscall.ETIMEDOUT), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
-		kind = "transport_error"
-	case errors.As(err, &network) && network.Timeout():
-		kind = "network_timeout"
-	case errors.Is(err, io.ErrUnexpectedEOF):
-		kind = "unexpected_eof"
+	case errors.Is(err, syscall.ETIMEDOUT):
+		// Linux returns ETIMEDOUT for TCP_USER_TIMEOUT and keepalive failure.
+		// This is the decisive signal for a silent traffic blackhole, even though
+		// syscall.Errno also implements net.Error.Timeout.
+		kind = "kernel_transport_timeout"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		kind = "transport_reset"
+	default:
+		if status, proxyConnect := proxyConnectStatus(err); proxyConnect {
+			if status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout {
+				kind = "proxy_connect_unavailable"
+			} else if status != 0 {
+				kind = "proxy_connect_rejected"
+			}
+		} else if errors.As(err, &network) && network.Timeout() {
+			kind = "network_timeout"
+		} else if errors.Is(err, io.ErrUnexpectedEOF) {
+			kind = "unexpected_eof"
+		}
 	}
 	return kind, true
 }
@@ -215,7 +258,10 @@ func (g *forwardGuard) observation(kind string) forwardObservation {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	requestID, _ := g.requestID.(string)
-	return forwardObservation{Route: g.route.get(), RequestID: requestID, ConnectionID: g.connectionID, Kind: kind, Reused: g.reused}
+	return forwardObservation{
+		Route: g.route.get(), RequestID: requestID, ConnectionID: g.connectionID,
+		Kind: kind, Reused: g.reused, ResponseStarted: g.response,
+	}
 }
 
 func (g *forwardGuard) failure(err error) {
@@ -233,7 +279,7 @@ func (g *forwardGuard) failure(err error) {
 		g.mu.Unlock()
 		slog.Warn("site primary forwarding failed", "request_id", g.requestID, "kind", kind,
 			"phase", phase, "protocol", protocol, "connection_reused", observation.Reused,
-			"request_uploaded", uploaded, "response_bytes_read", responseBytes,
+			"response_started", observation.ResponseStarted, "request_uploaded", uploaded, "response_bytes_read", responseBytes,
 			"proxy_priority", observation.Route.target.priority, "route_sequence", observation.Route.sequence)
 		if g.observer != nil {
 			g.observer.forwardFailed(observation)

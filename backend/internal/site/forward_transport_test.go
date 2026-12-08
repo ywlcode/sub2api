@@ -3,6 +3,7 @@ package site
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -39,14 +40,19 @@ func TestClassifyForwardFailureDistinguishesPrematureAndNormalEOF(t *testing.T) 
 }
 
 func TestClassifyForwardFailureSeparatesKernelAndApplicationTimeouts(t *testing.T) {
-	for _, errno := range []syscall.Errno{syscall.ETIMEDOUT, syscall.ECONNRESET, syscall.EPIPE} {
+	wants := map[syscall.Errno]string{
+		syscall.ETIMEDOUT:  "kernel_transport_timeout",
+		syscall.ECONNRESET: "transport_reset",
+		syscall.EPIPE:      "transport_reset",
+	}
+	for errno, want := range wants {
 		t.Run(errno.Error(), func(t *testing.T) {
 			err := &url.Error{Op: "Post", URL: "https://primary.test", Err: &net.OpError{
 				Op: "read", Net: "tcp", Err: errno,
 			}}
 			kind, record := classifyForwardFailure(err, false)
 			require.True(t, record)
-			require.Equal(t, "transport_error", kind)
+			require.Equal(t, want, kind)
 		})
 	}
 
@@ -57,6 +63,20 @@ func TestClassifyForwardFailureSeparatesKernelAndApplicationTimeouts(t *testing.
 	kind, record = classifyForwardFailure(&forwardTimeoutError{phase: "response_headers"}, false)
 	require.True(t, record)
 	require.Equal(t, "timeout_response_headers", kind)
+
+	for _, test := range []struct {
+		err  string
+		want string
+	}{
+		{"proxyconnect tcp: 503 Service Unavailable", "proxy_connect_unavailable"},
+		{"proxyconnect tcp: status code 504", "proxy_connect_unavailable"},
+		{"proxyconnect tcp: 407 Proxy Authentication Required", "proxy_connect_rejected"},
+		{"proxyconnect tcp: dial tcp 10.0.0.1:17984: i/o timeout", "transport_error"},
+	} {
+		kind, record = classifyForwardFailure(errors.New(test.err), false)
+		require.True(t, record)
+		require.Equal(t, test.want, kind)
+	}
 }
 
 func TestSiteForwardDetectsSilentHTTP2Connection(t *testing.T) {
@@ -531,6 +551,34 @@ func TestSiteForwardHTTP200WithInterruptedBodyIsNotSuccess(t *testing.T) {
 			resp, err = client.Post(secondary.URL+"/v1/responses", "application/json", forwardTestBody())
 			requireForwardComplete(t, resp, err)
 			require.EqualValues(t, 3, calls.Load())
+		})
+	}
+}
+
+func TestClassifyActualProxyConnectStatuses(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusProxyAuthRequired, "proxy_connect_rejected"},
+		{http.StatusBadGateway, "proxy_connect_rejected"},
+		{http.StatusServiceUnavailable, "proxy_connect_unavailable"},
+		{http.StatusGatewayTimeout, "proxy_connect_unavailable"},
+	} {
+		t.Run(http.StatusText(test.status), func(t *testing.T) {
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.status)
+			}))
+			defer proxy.Close()
+			proxyURL, err := url.Parse(proxy.URL)
+			require.NoError(t, err)
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.Proxy = http.ProxyURL(proxyURL)
+			_, err = (&http.Client{Transport: transport}).Get("https://primary.test/")
+			require.Error(t, err)
+			kind, record := classifyForwardFailure(err, false)
+			require.True(t, record)
+			require.Equal(t, test.want, kind, "actual net/http proxy error: %v", err)
 		})
 	}
 }

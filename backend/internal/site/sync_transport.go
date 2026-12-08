@@ -15,8 +15,8 @@ import (
 
 const (
 	syncConnectionPools = 5
-	// Keep the existing per-round deadline independent of the pool count.
-	// More standby pools must not make one round hold the delivery gate longer.
+	// Single-proxy nodes still retry on an independent pool. Multi-proxy nodes
+	// use every configured route inside the same bounded syncOnce deadline.
 	syncAttemptsPerRound = 2
 	syncAttemptTimeout   = 12 * time.Second
 )
@@ -67,8 +67,27 @@ func retryableSiteSyncError(err error) bool {
 // at the next pool instead of restarting at the same failed connections.
 // No parallel snapshots: installation and the request-start lease remain owned
 // by syncOnce. A failed/partially decoded response is never installed or merged.
+func boundedControlAttemptTimeout(ctx context.Context, maximum time.Duration, attemptsLeft int) time.Duration {
+	if attemptsLeft <= 0 {
+		return maximum
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return maximum
+	}
+	share := time.Until(deadline) / time.Duration(attemptsLeft)
+	if share <= 0 || share < maximum {
+		return share
+	}
+	return maximum
+}
+
 func (m *Manager) postSync(ctx context.Context, input *SyncRequest, output *SyncResponse) (total siteTransfer, err error) {
-	for attempt := 0; attempt < syncAttemptsPerRound; attempt++ {
+	targets := []forwardTarget{{priority: 1}}
+	if m.cfg.Egress != nil {
+		targets = m.cfg.Egress.controlTargets(syncAttemptsPerRound)
+	}
+	for attempt, target := range targets {
 		if ctx.Err() != nil {
 			return total, ctx.Err()
 		}
@@ -79,17 +98,16 @@ func (m *Manager) postSync(ctx context.Context, input *SyncRequest, output *Sync
 		if input.Version == "" {
 			timeout = 90 * time.Second // retain the paged-bootstrap export allowance
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		// A control retry may use the next configured forwarding proxy without
-		// changing the user-traffic route. This keeps the lease repairable while
-		// real user transport failures remain the only automatic route trigger.
-		// A legacy single-proxy node retains its explicit bootstrap recovery path.
-		if attempt > 0 && m.cfg.Egress != nil {
-			if alternate, ok := m.cfg.Egress.alternateControlTarget(); ok {
-				attemptCtx = context.WithValue(attemptCtx, forwardProxyOverrideKey{}, alternate)
-			} else if m.cfg.Egress.bootstrap.forward.target.proxy != nil {
-				attemptCtx = context.WithValue(attemptCtx, bootstrapProxyKey{}, true)
+		timeout = boundedControlAttemptTimeout(ctx, timeout, len(targets)-attempt)
+		if timeout <= 0 {
+			if err := ctx.Err(); err != nil {
+				return total, err
 			}
+			return total, context.DeadlineExceeded
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		if m.cfg.Egress != nil {
+			attemptCtx = context.WithValue(attemptCtx, forwardProxyOverrideKey{}, target)
 		}
 		var candidate SyncResponse
 		var transfer siteTransfer
@@ -107,9 +125,10 @@ func (m *Manager) postSync(ctx context.Context, input *SyncRequest, output *Sync
 			return total, err
 		}
 		client.CloseIdleConnections()
-		if attempt+1 < syncAttemptsPerRound {
-			slog.Warn("site synchronization retrying on alternate connection", "node", m.cfg.ID,
-				"failed_pool", index+1, "next_pool", m.syncNextClient+1, "error", err)
+		if attempt+1 < len(targets) {
+			slog.Warn("site synchronization retrying on next forwarding proxy", "node", m.cfg.ID,
+				"failed_pool", index+1, "failed_priority", target.priority,
+				"next_pool", m.syncNextClient+1, "next_priority", targets[attempt+1].priority, "error", err)
 		}
 	}
 	return total, err

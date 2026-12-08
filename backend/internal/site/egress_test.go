@@ -174,3 +174,18 @@ func testForwardProxyRotation(t *testing.T, forwardHTTP1Only bool, wantMajor int
 	onceB()
 	finish(streamB)
 }
+
+func TestControlTargetsTraverseConfiguredChainWithoutBypass(t *testing.T) {
+	routes, err := NewEgressRoutes(EgressSettings{Forward: "http://bootstrap:17980"})
+	require.NoError(t, err)
+	require.NoError(t, routes.Apply(EgressSettings{ForwardProxies: []ForwardProxySetting{
+		{URL: "http://direct:17984", Priority: 10},
+		{URL: "http://cpe-relay:17985", Priority: 20},
+		{URL: "http://office-relay:17983", Priority: 30},
+	}}))
+	targets := routes.controlTargets(syncAttemptsPerRound)
+	require.Equal(t, []string{
+		"http://direct:17984", "http://cpe-relay:17985", "http://office-relay:17983",
+	}, []string{targets[0].raw, targets[1].raw, targets[2].raw})
+	require.Len(t, targets, 3, "an explicit proxy chain must never fall through to a direct/bootstrap route")
+}
