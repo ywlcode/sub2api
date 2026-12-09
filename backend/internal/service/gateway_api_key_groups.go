@@ -28,6 +28,15 @@ func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, mod
 	if s.checkChannelPricingRestriction(ctx, &group.ID, model) {
 		return APIKeyGroupAvailability{}, nil
 	}
+	routingModel := model
+	if rewrite, ok := channelRewriteForRoutingModel(ctx, routingModel); ok {
+		routingModel = rewrite.publicModel
+	}
+	channelMapping := s.ResolveChannelMapping(ctx, group.ID, routingModel)
+	ctx = channelMapping.WithModelRoutingContext(ctx, routingModel)
+	if channelMapping.MappedModel != "" {
+		model = channelMapping.MappedModel
+	}
 	accounts, _, err := s.listSchedulableAccounts(ctx, &group.ID, platform, forced)
 	if err != nil {
 		return APIKeyGroupAvailability{}, err
