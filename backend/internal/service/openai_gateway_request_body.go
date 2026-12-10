@@ -1534,8 +1534,13 @@ func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Ac
 }
 
 func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	protected := cfg != nil && cfg.RequestGateway().DisableEncryptedAgentOwnerBinding && len(openAIAgentRecoveryItemDigests(body)) > 0
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, PreserveInput: protected})
+	clean, removed := NormalizeOpenAIWebSearchHistory(body)
+	protected := cfg != nil && cfg.RequestGateway().DisableEncryptedAgentOwnerBinding && len(openAIAgentRecoveryItemDigests(clean)) > 0
+	next, changed, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(clean, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, PreserveInput: protected})
+	if err != nil {
+		return body, false, err
+	}
+	return next, changed || removed > 0, nil
 }
 
 type openAIResponsesCompatibilityOptions struct {

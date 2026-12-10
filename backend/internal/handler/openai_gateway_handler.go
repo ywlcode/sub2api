@@ -821,6 +821,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			zap.String("normalization", "call_output_to_user_message"),
 		)
 	}
+	if normalizedBody, removed := service.NormalizeOpenAIWebSearchHistory(body); removed > 0 {
+		body = normalizedBody
+		reqLog.Info("openai.invalid_web_search_history_removed", zap.Int("count", removed))
+	}
 
 	reqStream, ok := parseOpenAICompatibleStream(body)
 	if !ok {
