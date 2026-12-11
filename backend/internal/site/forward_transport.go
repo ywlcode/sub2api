@@ -35,9 +35,10 @@ func (c Config) forwardTimeouts() forwardTimeouts {
 // active HTTP/1.1 connection or resets this request's HTTP/2 stream.
 // A reset/timeout after output remains a truncated stream, never a forged success.
 type forwardRoundTripper struct {
-	base     http.RoundTripper
-	timeouts forwardTimeouts
-	observer forwardRouteObserver
+	base         http.RoundTripper
+	timeouts     forwardTimeouts
+	observer     forwardRouteObserver
+	bodyThrottle forwardBodyThrottlePolicy
 }
 
 func (t *forwardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -64,7 +65,7 @@ func (t *forwardRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 	upstream := req.Clone(httptrace.WithClientTrace(ctx, trace))
 	if req.Body != nil && req.Body != http.NoBody {
-		upstream.Body = &forwardUploadBody{ReadCloser: req.Body, guard: g}
+		upstream.Body = newForwardUploadBody(req.Body, g, t.bodyThrottle)
 	}
 	resp, err := t.base.RoundTrip(upstream)
 	if err != nil {
@@ -298,24 +299,6 @@ func (g *forwardGuard) success() {
 			g.observer.forwardSucceeded(g.observation("complete"))
 		}
 	})
-}
-
-type forwardUploadBody struct {
-	io.ReadCloser
-	guard *forwardGuard
-}
-
-func (b *forwardUploadBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
-		g := b.guard
-		g.mu.Lock()
-		if !g.closed && !g.response && !g.uploaded {
-			g.setPhaseLocked("upload_idle", g.timeouts.uploadIdle)
-		}
-		g.mu.Unlock()
-	}
-	return n, err
 }
 
 type forwardResponseBody struct {

@@ -2373,6 +2373,8 @@ func setDefaults() {
 	viper.SetDefault("site.processing_proxy_url", "")
 	viper.SetDefault("site.forward_proxy_url", "")
 	viper.SetDefault("site.forward_http1_only", false)
+	viper.SetDefault("site.forward_body_unthrottled_bytes", 4<<20)
+	viper.SetDefault("site.forward_body_rate_bits_per_second", 8_000_000)
 	viper.SetDefault("site.peers", []site.Peer{})
 	viper.SetDefault("site.forward_upload_idle_timeout_seconds", 120)
 	viper.SetDefault("site.forward_response_header_timeout_seconds", 600)

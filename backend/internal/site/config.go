@@ -21,14 +21,19 @@ const (
 )
 
 type Config struct {
-	ProcessingProxyURL string        `mapstructure:"processing_proxy_url"`
-	ForwardProxyURL    string        `mapstructure:"forward_proxy_url"`
-	ForwardHTTP1Only   bool          `mapstructure:"forward_http1_only"`
-	Egress             *EgressRoutes `mapstructure:"-" json:"-" yaml:"-"`
-	Mode               string        `mapstructure:"mode"`
-	ID                 string        `mapstructure:"id"`
-	PrimaryURL         string        `mapstructure:"primary_url"`
-	Token              string        `mapstructure:"token"`
+	ProcessingProxyURL string `mapstructure:"processing_proxy_url"`
+	ForwardProxyURL    string `mapstructure:"forward_proxy_url"`
+	ForwardHTTP1Only   bool   `mapstructure:"forward_http1_only"`
+	// ForwardBodyUnthrottledBytes and ForwardBodyRateBitsPerSecond are node-local.
+	// They pace only compressed model-forward request bodies on a secondary;
+	// control-plane synchronization, event delivery and responses use other paths.
+	ForwardBodyUnthrottledBytes  int64         `mapstructure:"forward_body_unthrottled_bytes"`
+	ForwardBodyRateBitsPerSecond int64         `mapstructure:"forward_body_rate_bits_per_second"`
+	Egress                       *EgressRoutes `mapstructure:"-" json:"-" yaml:"-"`
+	Mode                         string        `mapstructure:"mode"`
+	ID                           string        `mapstructure:"id"`
+	PrimaryURL                   string        `mapstructure:"primary_url"`
+	Token                        string        `mapstructure:"token"`
 	// Plain HTTP is permitted only by explicit operator configuration, e.g. a
 	// private encrypted tunnel. Certificates are always verified for HTTPS.
 	AllowHTTP bool   `mapstructure:"allow_http"`
@@ -62,6 +67,15 @@ func (c Config) EffectiveMode() string {
 var identifier = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func (c Config) Validate() error {
+	if c.ForwardBodyUnthrottledBytes < 0 || c.ForwardBodyUnthrottledBytes > 1<<30 {
+		return fmt.Errorf("site forwarding body unthrottled bytes must be between 0 and 1 GiB")
+	}
+	if c.ForwardBodyRateBitsPerSecond < 0 || c.ForwardBodyRateBitsPerSecond > 100_000_000_000 {
+		return fmt.Errorf("site forwarding body rate must be between 0 and 100 Gbps")
+	}
+	if (c.ForwardBodyUnthrottledBytes == 0) != (c.ForwardBodyRateBitsPerSecond == 0) {
+		return fmt.Errorf("site forwarding body throttle requires both an unthrottled allowance and a rate, or both zero")
+	}
 	for _, n := range []*int{c.ForwardUploadIdleTimeoutSeconds, c.ForwardResponseHeaderTimeoutSeconds, c.ForwardResponseIdleTimeoutSeconds} {
 		if n != nil && (*n < 0 || *n > 86400) {
 			return fmt.Errorf("site forwarding timeouts must be between 0 and 86400 seconds")

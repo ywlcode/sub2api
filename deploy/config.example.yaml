@@ -10,6 +10,12 @@ site:
   # Secondary -> primary model requests only. Each active request gets its own
   # HTTP/1.1 connection; completed connections can serve later requests.
   forward_http1_only: false
+  # Secondary -> primary model request bodies only. The allowance is per request
+  # and counts the compressed outbound bytes; both zero values disable pacing.
+  forward_body_unthrottled_bytes: 4194304
+  forward_body_rate_bits_per_second: 8000000
+  # Throttled-request summaries contain no body data and rotate by Beijing date
+  # under data/logs/site-forward-throttle (14 days, 64 MiB total cap).
   # Secondary -> primary model forwarding, seconds. 0 disables a phase limit.
   # These do not limit total stream length or change synchronization deadlines.
   forward_upload_idle_timeout_seconds: 120

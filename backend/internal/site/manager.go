@@ -54,6 +54,7 @@ type Manager struct {
 	syncNextClient   int // owned by the single synchronization loop
 	deliveryClient   *http.Client
 	forwardTransport *http.Transport
+	throttleLog      *forwardBodyThrottleLog
 	proxy            *httputil.ReverseProxy
 	maxBody          int64
 	BodyLimit        func() int64
@@ -139,6 +140,16 @@ func New(cfg Config, store Store, maxBody int64) (*Manager, error) {
 		target, _ := url.Parse(cfg.PrimaryURL)
 		m.failover = newForwardFailoverController(cfg.Egress, target, newForward, m.closeSiteControlIdle)
 		cfg.Egress.setOnForwardChange(m.failover.routeChanged)
+		bodyThrottle := cfg.forwardBodyThrottlePolicy()
+		if bodyThrottle.enabled() {
+			m.throttleLog, err = newForwardBodyThrottleLog("")
+			if err != nil {
+				slog.Warn("site forwarding throttle log disabled", "error", err)
+			}
+			if m.throttleLog != nil {
+				bodyThrottle.report = m.throttleLog.report
+			}
+		}
 		m.proxy = &httputil.ReverseProxy{
 			Rewrite: func(r *httputil.ProxyRequest) {
 				r.SetURL(target)
@@ -148,7 +159,7 @@ func New(cfg Config, store Store, maxBody int64) (*Manager, error) {
 					r.Out.Header.Set("X-Request-ID", id)
 				}
 			},
-			Transport: &forwardRoundTripper{base: m.forwardPool, timeouts: cfg.forwardTimeouts(), observer: m.failover}, FlushInterval: -1,
+			Transport: &forwardRoundTripper{base: m.forwardPool, timeouts: cfg.forwardTimeouts(), observer: m.failover, bodyThrottle: bodyThrottle}, FlushInterval: -1,
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				// The forwarding transport records a bounded error category and
 				// request ID; do not log URL errors containing query credentials.
@@ -215,6 +226,9 @@ func (m *Manager) Stop() {
 	}
 	if m.forwardPool != nil {
 		m.forwardPool.closeIdle()
+	}
+	if m.throttleLog != nil {
+		m.throttleLog.close()
 	}
 }
 
