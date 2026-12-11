@@ -9,7 +9,7 @@ RETENTION_PG_IMAGE=postgres:15 bash tools/retention-test/run.sh
 ```
 
 需要 Linux Docker、bash、gzip、python3。默认使用 `postgres:18.1-alpine3.23` 和
-`golang:1.27.4-alpine`，可以用 `RETENTION_PG_IMAGE` / `RETENTION_GO_IMAGE` 覆盖。
+`golang:1.27.5-alpine`，可以用 `RETENTION_PG_IMAGE` / `RETENTION_GO_IMAGE` 覆盖。
 Go 构建使用命名缓存卷 `sub2api-go-mod`、`sub2api-go-build`。
 也可设置 `RETENTION_GO_BIN=/绝对路径/go` 复用本机工具链；数据库仍是本次独立容器。
 
