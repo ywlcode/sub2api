@@ -196,6 +196,9 @@ func (r *ModelPricingResolver) lookupChannelPricingNormalized(ctx context.Contex
 		return pricing
 	}
 	normalized := normalizeKnownOpenAICodexModel(model)
+	if normalized == "" {
+		normalized = normalizeGPT63PricingModel(model)
+	}
 	if normalized == "" || strings.EqualFold(normalized, strings.TrimSpace(model)) {
 		return nil
 	}
