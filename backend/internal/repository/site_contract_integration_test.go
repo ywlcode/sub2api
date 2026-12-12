@@ -288,3 +288,37 @@ func TestSiteContractOldBillsOptionalDetailsAndRequiredDebit(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorContains(t, validateSiteBillingFields(bad), "BalanceCost")
 }
+
+func TestSitePlacementChangeFiltersPrimaryAndRetainsSecondaryBilling(t *testing.T) {
+	p := newSiteFollowupPair(t)
+	ctx := context.Background()
+	var key string
+	require.NoError(t, p.db.QueryRow(`SELECT key FROM api_keys WHERE id=$1`, p.key).Scan(&key))
+	_, err := p.db.Exec(`UPDATE accounts SET credentials='{"model_mapping":{"deepseek-chat":"deepseek-chat"}}'::jsonb WHERE id=$1`, p.account)
+	require.NoError(t, err)
+	repo := newAccountRepositoryWithSQL(nil, p.db, nil)
+	set := func(secondary, disabled bool) {
+		_, err := p.db.Exec(`UPDATE accounts SET extra=extra||jsonb_build_object('site_secondary_enabled',$1::boolean,'site_primary_disabled',$2::boolean), schedulable=true WHERE id=$3`, secondary, disabled, p.account)
+		require.NoError(t, err)
+		blocked, err := repo.PerformancePaused(ctx, []int64{p.account})
+		require.NoError(t, err)
+		require.Equal(t, disabled, blocked[p.account], "cached candidate must still be checked before acquiring a slot")
+		p.sync(t)
+		require.Equal(t, secondary, p.local.MatchLocalModel(key, "deepseek-chat", service.CompositeRouteEndpointResponses))
+		var n int
+		require.NoError(t, p.replica.QueryRow(`SELECT count(*) FROM accounts WHERE id=$1 AND deleted_at IS NULL AND schedulable AND NOT (extra ? 'site_primary_disabled')`, p.account).Scan(&n))
+		require.Equal(t, secondary, n == 1)
+	}
+	set(true, true)
+	bill := p.bill(t)
+	set(false, false)
+	for range 2 {
+		ack, err := p.primary.Export(ctx, p.peer, []site.Event{bill}, nil)
+		require.NoError(t, err)
+		require.Empty(t, ack.Rejected)
+	}
+	var n int
+	require.NoError(t, p.db.QueryRow(`SELECT count(*) FROM usage_logs WHERE account_id=$1`, p.account).Scan(&n))
+	require.Equal(t, 1, n)
+	set(true, false)
+}

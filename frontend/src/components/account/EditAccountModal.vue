@@ -2101,7 +2101,7 @@
       />
 
       <RequestGzipField v-if="editingAccount.type === 'apikey'" v-model="requestGzipEnabled" />
-      <SecondaryProcessingField v-if="editingAccount.type === 'apikey' && !editingAccount.parent_account_id" v-model="secondaryProcessingEnabled" />
+      <SecondaryProcessingField v-if="editingAccount.type === 'apikey' && !editingAccount.parent_account_id" v-model="siteAccountPlacement" />
 
       <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div>
@@ -3923,6 +3923,7 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import RequestGzipField from '@/components/account/RequestGzipField.vue'
 import SecondaryProcessingField from '@/components/account/SecondaryProcessingField.vue'
+import { readSiteAccountPlacement, siteAccountPlacementExtra, type SiteAccountPlacement } from './siteAccountPlacement'
 import Toggle from '@/components/common/Toggle.vue'
 import APIKeyHealthSettings from '@/components/account/APIKeyHealthSettings.vue'
 import TransportCooldownSettings from '@/components/account/TransportCooldownSettings.vue'
@@ -4706,7 +4707,7 @@ const mixedScheduling = ref(false) // For antigravity accounts: enable mixed sch
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
 const requestGzipEnabled = ref(false)
-const secondaryProcessingEnabled = ref(false)
+const siteAccountPlacement = ref<SiteAccountPlacement>('primary')
 const readUpstreamRequestIdHeader = (extra: unknown): string => {
   const value = (extra as Record<string, unknown> | undefined)?.upstream_request_id_header
   return typeof value === 'string' ? value : ''
@@ -5357,7 +5358,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
 	requestGzipEnabled.value = extra?.request_gzip_enabled === true
-	secondaryProcessingEnabled.value = extra?.site_secondary_enabled === true
+	siteAccountPlacement.value = readSiteAccountPlacement(extra)
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
 	autoPause5hThreshold.value = typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null
 	autoPause7dThreshold.value = typeof extra?.auto_pause_7d_threshold === 'number' ? extra.auto_pause_7d_threshold * 100 : null
@@ -7528,10 +7529,10 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    if (editingAccount.value.type === 'apikey' && !editingAccount.value.parent_account_id && secondaryProcessingEnabled.value !== (editingAccount.value.extra?.site_secondary_enabled === true)) {
+    if (editingAccount.value.type === 'apikey' && !editingAccount.value.parent_account_id && siteAccountPlacement.value !== readSiteAccountPlacement(editingAccount.value.extra)) {
       updatePayload.extra = {
         ...(updatePayload.extra || editingAccount.value.extra || {}),
-        site_secondary_enabled: secondaryProcessingEnabled.value
+        ...siteAccountPlacementExtra(siteAccountPlacement.value)
       }
     }
 

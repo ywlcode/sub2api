@@ -39,3 +39,27 @@ func TestSiteAccountTransportCooldownPreserved(t *testing.T) {
 		}
 	}
 }
+
+func TestSecondaryOnlyGrantPreservesReplicaPayloadAndBlocksCachedPrimary(t *testing.T) {
+	for _, schema := range []string{siteConfigSchema, "542dbdcb821dfac5a0f906e5fd384c30038caf09c9011731b5461e1830e88ee8"} {
+		for _, schedulable := range []bool{true, false} {
+			account := service.Account{ID: 42, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: schedulable, Extra: map[string]any{
+				service.AccountExtraSecondaryEnabled: true, service.AccountExtraPrimaryDisabled: true, service.AccountExtraRequestGzipEnabled: false,
+			}}
+			metadata := buildSchedulerMetadataAccount(account)
+			require.True(t, metadata.PrimarySchedulingDisabled())
+			require.False(t, metadata.IsSchedulable())
+			input, err := json.Marshal(map[string]any{"id": 42, "type": "apikey", "platform": "deepseek", "status": "active", "schedulable": schedulable, "extra": account.Extra, "credentials": map[string]any{"base_url": "https://official.example"}})
+			require.NoError(t, err)
+			raw, err := redactSiteRow("accounts", input, site.Peer{ConfigSchema: schema})
+			require.NoError(t, err)
+			var replica service.Account
+			require.NoError(t, json.Unmarshal(raw, &replica))
+			require.NotContains(t, replica.Extra, service.AccountExtraPrimaryDisabled)
+			require.True(t, replica.SecondaryEnabled())
+			require.Equal(t, schedulable, replica.IsSchedulable())
+			require.False(t, replica.RequestGzipEnabled())
+			require.Equal(t, "https://official.example", replica.GetBaseURL())
+		}
+	}
+}

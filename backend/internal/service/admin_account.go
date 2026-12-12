@@ -1125,12 +1125,12 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err := ValidateRequestGzipExtra(updates); err != nil {
 		return err
 	}
-	if _, changed := updates[AccountExtraSecondaryEnabled]; changed {
+	if hasSiteAccountPlacement(updates) {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := ValidateSecondaryAccountExtra(account.Type, account.IsShadow(), updates); err != nil {
+		if err := validateSiteAccountPlacementPatch(account, updates); err != nil {
 			return err
 		}
 	}
@@ -1259,13 +1259,13 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		}
 	}
 
-	if _, changed := input.Extra[AccountExtraSecondaryEnabled]; changed {
+	if hasSiteAccountPlacement(input.Extra) {
 		accounts, err := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
 		if err != nil {
 			return nil, err
 		}
 		for _, account := range accounts {
-			if err := ValidateSecondaryAccountExtra(account.Type, account.IsShadow(), input.Extra); err != nil {
+			if err := validateSiteAccountPlacementPatch(account, input.Extra); err != nil {
 				return nil, err
 			}
 		}

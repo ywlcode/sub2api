@@ -462,6 +462,9 @@ func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected gemini account %d not found during hydration", account.ID)
 	}
+	if hydrated.PrimarySchedulingDisabled() || hydrated.PerformancePaused {
+		return nil, fmt.Errorf("%w: selected account %d is no longer eligible", ErrNoAvailableAccounts, account.ID)
+	}
 	return hydrated, nil
 }
 

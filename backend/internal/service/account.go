@@ -276,7 +276,7 @@ func accountLoadPreferenceRate(account *Account, loadRate int) int {
 }
 
 func (a *Account) IsSchedulable() bool {
-	if !a.IsActive() || !a.Schedulable || a.PerformancePaused {
+	if !a.IsActive() || !a.Schedulable || a.PerformancePaused || a.PrimarySchedulingDisabled() {
 		return false
 	}
 	now := time.Now()

@@ -27,6 +27,9 @@ func (h *GatewayHandler) BuildSiteCatalog(ctx context.Context, group *service.Gr
 		return site.CatalogGroup{}, errors.New("model discovery is not configured")
 	}
 
+	// A replica can also serve secondary-only accounts. Do not narrow its
+	// discovery catalog to the primary's scheduling pool.
+	ctx = service.WithSiteCatalogExport(ctx)
 	// Run the strict repository read first. A failed multi-group lookup must
 	// never be published as a successful empty list or a legacy default list.
 	var err error

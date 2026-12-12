@@ -75,10 +75,19 @@ func TestSiteSecondaryGatewayUsesLocalAuthSchedulerProtocolAndBilling(t *testing
 	group := repository.SiteTestGroup(t, primaryClient, &service.Group{Name: "domestic-" + uuid.NewString(), Platform: service.PlatformDeepseek, SubscriptionType: service.SubscriptionTypeStandard, RateMultiplier: 1, Status: service.StatusActive})
 	user := repository.SiteTestUser(t, primaryClient, &service.User{Email: uuid.NewString() + "@example.invalid", PasswordHash: "disabled", Balance: 100, Concurrency: 10, Status: service.StatusActive})
 	key := repository.SiteTestKey(t, primaryClient, &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: "sk-client-" + uuid.NewString(), Name: "client", Status: service.StatusActive, Quota: 100})
-	account := repository.SiteTestAccount(t, primaryClient, &service.Account{Name: "domestic-" + uuid.NewString(), Platform: service.PlatformDeepseek, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 10, Extra: map[string]any{service.AccountExtraSecondaryEnabled: true},
+	account := repository.SiteTestAccount(t, primaryClient, &service.Account{Name: "domestic-" + uuid.NewString(), Platform: service.PlatformDeepseek, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 10, Extra: map[string]any{service.AccountExtraSecondaryEnabled: true, service.AccountExtraPrimaryDisabled: true},
 		Credentials: map[string]any{"api_key": "domestic-secret", "model_mapping": map[string]any{"deepseek-chat": "deepseek-chat"}, "base_url": upstream.URL, service.DeepSeekVolcengineCompatibilityCredential: true, "api_protocol": service.APIProtocolResponses, "api_base_urls": map[string]any{service.APIProtocolResponses: upstream.URL, service.APIProtocolChatCompletions: upstream.URL, service.APIProtocolAnthropic: upstream.URL}}})
 	_, err := primaryDB.Exec(`INSERT INTO account_groups(account_id,group_id) VALUES($1,$2)`, account.ID, group.ID)
 	require.NoError(t, err)
+	// The primary retains the administrative row, but not an upstream route.
+	primaryAccounts := repository.NewAccountRepository(primaryClient, primaryDB, nil)
+	candidates, err := primaryAccounts.ListSchedulableByGroupID(ctx, group.ID)
+	require.NoError(t, err)
+	require.Empty(t, candidates)
+	published, err := primaryAccounts.ListSchedulableByGroupID(service.WithSiteCatalogExport(ctx), group.ID)
+	require.NoError(t, err)
+	require.Len(t, published, 1)
+	require.Equal(t, account.ID, published[0].ID)
 	peer := site.Peer{ID: "office", Token: strings.Repeat("t", 32)}
 	primary, err := repository.NewSiteStore(primaryDB, &config.Config{Site: site.Config{Mode: site.Primary, ID: "bosc"}})
 	require.NoError(t, err)
@@ -109,6 +118,11 @@ func TestSiteSecondaryGatewayUsesLocalAuthSchedulerProtocolAndBilling(t *testing
 	groups := repository.NewGroupRepository(localClient, localDB)
 	keys := repository.NewAPIKeyRepository(localClient, localDB)
 	accounts := repository.NewAccountRepository(localClient, localDB, nil)
+	installed, err := accounts.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.NotContains(t, installed.Extra, service.AccountExtraPrimaryDisabled)
+	require.True(t, installed.SecondaryEnabled())
+	require.True(t, installed.IsSchedulable())
 	slots := service.NewConcurrencyService(repository.NewConcurrencyCache(repository.Issue594TestRedis(), 1, 60))
 	billing := service.NewBillingCacheService(nil, users, nil, keys, nil, nil, cfg, nil)
 	defer billing.Stop()

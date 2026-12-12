@@ -6,8 +6,11 @@ export default {
         boundCredentials: '当前授权类型或影子账号与平台绑定。请在目标平台新建账号并完成授权。'
       },
       secondaryProcessing: {
-        title: '允许从站直接处理',
-        hint: '允许已配对的从站使用此账号及其支持的模型，主站仍可正常使用。保存后自动同步；从站须能访问账号配置的上游地址。'
+        title: '账号处理位置',
+        primary: '仅主站处理',
+        secondary: '仅从站处理',
+        both: '主从站都处理',
+        hint: '选择哪些站点可调度此账号。仅从站处理时，主站不会使用此账号兜底；请确认已配对的从站能访问其上游。'
       },
       requestGzip: {
         title: '请求体压缩',

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"strings"
@@ -8,10 +9,42 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
-const AccountExtraSecondaryEnabled = "site_secondary_enabled"
+const (
+	AccountExtraSecondaryEnabled = "site_secondary_enabled"
+	AccountExtraPrimaryDisabled  = "site_primary_disabled"
+)
 
-// SecondaryEnabled grants an additional serving location. Primary scheduling
-// does not consult this flag and continues to use the account normally.
+// PrimarySchedulingDisabled is local to the primary. The secondary receives
+// an account with the existing grant and without this flag.
+func (a *Account) PrimarySchedulingDisabled() bool {
+	if a == nil {
+		return false
+	}
+	disabled, _ := a.Extra[AccountExtraPrimaryDisabled].(bool)
+	return disabled
+}
+
+func hasSiteAccountPlacement(extra map[string]any) bool {
+	_, hasSecondary := extra[AccountExtraSecondaryEnabled]
+	_, hasPrimary := extra[AccountExtraPrimaryDisabled]
+	return hasSecondary || hasPrimary
+}
+
+// Partial edits are patches, so validate their effective placement rather than
+// requiring a caller to repeat a grant that is already present.
+func validateSiteAccountPlacementPatch(account *Account, patch map[string]any) error {
+	extra := make(map[string]any, 2)
+	for _, key := range []string{AccountExtraSecondaryEnabled, AccountExtraPrimaryDisabled} {
+		if value, ok := patch[key]; ok {
+			extra[key] = value
+		} else if value, ok := account.Extra[key]; ok {
+			extra[key] = value
+		}
+	}
+	return ValidateSecondaryAccountExtra(account.Type, account.IsShadow(), extra)
+}
+
+// SecondaryEnabled grants the secondary access to the account and credentials.
 func (a *Account) SecondaryEnabled() bool {
 	if a == nil || a.Type != AccountTypeAPIKey || a.ParentAccountID != nil {
 		return false
@@ -22,17 +55,34 @@ func (a *Account) SecondaryEnabled() bool {
 
 func ValidateSecondaryAccountExtra(accountType string, shadow bool, extra map[string]any) error {
 	value, present := extra[AccountExtraSecondaryEnabled]
-	if !present {
-		return nil
-	}
 	enabled, ok := value.(bool)
-	if !ok {
+	if present && !ok {
 		return infraerrors.BadRequest("INVALID_SITE_SECONDARY_ENABLED", "site_secondary_enabled must be a boolean")
+	}
+	primaryValue, primaryPresent := extra[AccountExtraPrimaryDisabled]
+	primaryDisabled, ok := primaryValue.(bool)
+	if primaryPresent && !ok {
+		return infraerrors.BadRequest("INVALID_SITE_PRIMARY_DISABLED", "site_primary_disabled must be a boolean")
 	}
 	if enabled && (accountType != AccountTypeAPIKey || shadow) {
 		return infraerrors.BadRequest("INVALID_SITE_SECONDARY_ACCOUNT", "secondary processing requires an account with its own API key")
 	}
+	if primaryDisabled && !enabled {
+		return infraerrors.BadRequest("INVALID_SITE_ACCOUNT_PLACEMENT", "secondary-only processing requires secondary authorization")
+	}
 	return nil
+}
+
+// Site catalog publication advertises both locally executable models and
+// models reachable by forwarding. This scope is never set by an inbound header.
+type siteCatalogExportKey struct{}
+
+func WithSiteCatalogExport(ctx context.Context) context.Context {
+	return context.WithValue(ctx, siteCatalogExportKey{}, true)
+}
+
+func IsSiteCatalogExport(ctx context.Context) bool {
+	return ctx.Value(siteCatalogExportKey{}) == true
 }
 
 // SiteModelRouter reuses account model matching, including default models,

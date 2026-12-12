@@ -309,3 +309,39 @@ func TestRequestGzipSettingsValidation(t *testing.T) {
 	_, err := gzipUpstreamRequest(req)
 	require.ErrorIs(t, err, getErr)
 }
+
+func TestNativeMessagesCompressionUsesWireCasingAndPreservesPreencodedBody(t *testing.T) {
+	for _, tc := range []struct {
+		size int
+		want string
+	}{{8192, "gzip"}, {600 << 10, "zstd"}} {
+		body := []byte(`{"model":"deepseek-chat","messages":[{"role":"user","content":"` + strings.Repeat("x", tc.size) + `"}]}`)
+		acct := volcengineTestAccount()
+		acct.Extra = map[string]any{AccountExtraRequestGzipEnabled: true}
+		upstream := gzipTestHTTP{send: func(req *http.Request) (*http.Response, error) {
+			require.Equal(t, tc.want, req.Header.Get("Content-Encoding"))
+			require.NotContains(t, req.Header, "content-length")
+			require.NotContains(t, req.Header, "content-encoding")
+			decoded, err := bodycompression.Reader(req.Body, tc.want)
+			require.NoError(t, err)
+			defer decoded.Close()
+			raw, err := io.ReadAll(decoded)
+			require.NoError(t, err)
+			require.JSONEq(t, string(body), string(raw))
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+		req, _, err := svc.buildNativeAnthropicUpstreamRequest(context.Background(), nil, acct, body, "fixture-key", "https://relay.example/api/compatible/v1/messages")
+		require.NoError(t, err)
+		req.Header["content-length"] = []string{"stale"}
+		req.Header["content-encoding"] = []string{"identity"}
+		resp, err := svc.doOpenAIUpstream(req, "", acct)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	}
+	req := gzipTestRequest(t, bytes.Repeat([]byte("a"), 4096))
+	req.Header["content-encoding"] = []string{"br"}
+	prepared, err := gzipUpstreamRequest(req)
+	require.NoError(t, err)
+	require.Same(t, req, prepared)
+}

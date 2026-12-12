@@ -243,6 +243,9 @@ func NewAccountService(accountRepo AccountRepository, groupRepo GroupRepository)
 
 // Create 创建账号
 func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (*Account, error) {
+	if err := ValidateSecondaryAccountExtra(req.Type, false, req.Extra); err != nil {
+		return nil, err
+	}
 	if err := ValidateAPIKeyHealthConfig(req.Credentials); err != nil {
 		return nil, err
 	}
@@ -375,6 +378,9 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 	}
 
 	if req.Extra != nil {
+		if err := ValidateSecondaryAccountExtra(account.Type, account.IsShadow(), *req.Extra); err != nil {
+			return nil, err
+		}
 		extra := make(map[string]any, len(*req.Extra))
 		for key, value := range *req.Extra {
 			extra[key] = value

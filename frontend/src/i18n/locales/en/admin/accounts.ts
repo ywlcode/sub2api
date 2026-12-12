@@ -6,8 +6,11 @@ export default {
         boundCredentials: 'This authorization type or shadow account is bound to its platform. Create and authorize an account on the target platform.'
       },
       secondaryProcessing: {
-        title: 'Allow direct processing on secondary sites',
-        hint: 'Allow paired secondary sites to use this account and its supported models. The primary can still use it. Changes sync automatically; the upstream must be reachable from secondary sites.'
+        title: 'Account processing location',
+        primary: 'Primary only',
+        secondary: 'Secondary only',
+        both: 'Primary and secondary',
+        hint: 'Choose where this account can be scheduled. For secondary-only accounts, the primary will not act as a fallback. Make sure paired secondary sites can reach the upstream.'
       },
       requestGzip: {
         title: 'Request body compression',

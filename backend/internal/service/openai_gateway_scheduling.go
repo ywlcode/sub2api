@@ -1932,6 +1932,9 @@ func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, accou
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected openai account %d not found during hydration", account.ID)
 	}
+	if hydrated.PrimarySchedulingDisabled() || hydrated.PerformancePaused {
+		return nil, fmt.Errorf("%w: selected account %d is no longer eligible", ErrNoAvailableAccounts, account.ID)
+	}
 	return hydrated, nil
 }
 

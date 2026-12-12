@@ -271,6 +271,9 @@ func redactSiteRow(table string, raw []byte, p site.Peer) (json.RawMessage, erro
 		for _, key := range []string{"openai_proxy_mode", "openai_proxy_ids", "openai_excel_bps_proxy_mode", "openai_excel_bps_proxy_ids"} {
 			delete(extra, key)
 		}
+		// Placement restriction is for the primary's own scheduler. Replica
+		// eligibility still uses the original grant and schedulable fields.
+		delete(extra, service.AccountExtraPrimaryDisabled)
 		obj["extra"], _ = json.Marshal(extra)
 		if siteLegacySchemas[p.ConfigSchema] && siteAccountNeedsCurrentReplica(obj) {
 			// A legacy replica cannot execute newly introduced platform or

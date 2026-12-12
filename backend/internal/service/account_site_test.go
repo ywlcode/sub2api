@@ -93,3 +93,28 @@ func TestSiteChannelAliasUsesSameMappingAsGateway(t *testing.T) {
 	require.True(t, router.Match("key", "office-alias", "responses"))
 	require.False(t, router.Match("key", "gpt-5", "responses"))
 }
+
+func TestAccountPlacementDoesNotOverrideManualSchedulingOrStickyRestrictions(t *testing.T) {
+	a := Account{Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	for _, tc := range []struct {
+		secondary, disabled, valid, primary bool
+	}{
+		{false, false, true, true}, {true, false, true, true}, {true, true, true, false}, {false, true, false, false},
+	} {
+		a.Extra = map[string]any{AccountExtraSecondaryEnabled: tc.secondary, AccountExtraPrimaryDisabled: tc.disabled}
+		require.Equal(t, tc.valid, ValidateSecondaryAccountExtra(a.Type, false, a.Extra) == nil)
+		require.Equal(t, tc.primary, a.IsSchedulable())
+		require.Equal(t, !tc.primary, shouldClearStickySession(&a, "deepseek-chat"))
+		require.Equal(t, tc.secondary, a.SecondaryEnabled())
+		require.True(t, a.Schedulable)
+	}
+	a.Extra = map[string]any{AccountExtraSecondaryEnabled: true, AccountExtraPrimaryDisabled: true}
+	require.Error(t, validateSiteAccountPlacementPatch(&a, map[string]any{AccountExtraSecondaryEnabled: false}))
+	require.NoError(t, validateSiteAccountPlacementPatch(&a, map[string]any{AccountExtraPrimaryDisabled: false}))
+	require.NoError(t, validateSiteAccountPlacementPatch(&a, map[string]any{AccountExtraSecondaryEnabled: false, AccountExtraPrimaryDisabled: false}))
+	for _, bad := range []any{nil, "true", 1} {
+		require.Error(t, validateSiteAccountPlacementPatch(&a, map[string]any{AccountExtraPrimaryDisabled: bad}))
+	}
+	require.Error(t, ValidateSecondaryAccountExtra(AccountTypeOAuth, false, a.Extra))
+	require.Error(t, ValidateSecondaryAccountExtra(AccountTypeAPIKey, true, a.Extra))
+}

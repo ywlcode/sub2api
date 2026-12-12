@@ -517,23 +517,23 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, platform)
     if (platform === 'OpenAI') {
-      expect(wrapper.find('[data-testid="secondary-processing-toggle"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="site-account-placement"]').exists()).toBe(false)
       await selectButtonByText(wrapper, 'API Key')
     }
-    const toggle = wrapper.get('[data-testid="secondary-processing-toggle"]')
-    expect(toggle.attributes('aria-checked')).toBe('false')
-    await toggle.trigger('click')
+    const placement = wrapper.get<HTMLSelectElement>('[data-testid="site-account-placement"]')
+    expect(placement.element.value).toBe('primary')
+    await placement.setValue('secondary')
     await wrapper.get('form#create-account-form input[type="text"]').setValue('Shared account')
     await wrapper.get('form#create-account-form input[type="password"]').setValue('fixture-key')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(createAccountMock.mock.calls[0]?.[0]).toMatchObject({
-      platform: platform.toLowerCase(), type: 'apikey', extra: { site_secondary_enabled: true }
+      platform: platform.toLowerCase(), type: 'apikey', extra: { site_secondary_enabled: true, site_primary_disabled: true }
     })
     await wrapper.setProps({ show: false })
     await wrapper.setProps({ show: true })
     await selectButtonByText(wrapper, 'DeepSeek')
-    expect(wrapper.get('[data-testid="secondary-processing-toggle"]').attributes('aria-checked')).toBe('false')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="site-account-placement"]').element.value).toBe('primary')
   })
 
   it('leaves upstream response-tier billing disabled by default', async () => {

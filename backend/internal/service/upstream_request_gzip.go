@@ -90,14 +90,20 @@ func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
 	if req.Method != http.MethodPost && req.Method != http.MethodPut && req.Method != http.MethodPatch {
 		return req, nil
 	}
-	if req.Header.Get("Upgrade") != "" || len(req.Trailer) != 0 {
+	if getHeaderRaw(req.Header, "upgrade") != "" || len(req.Trailer) != 0 {
 		return req, nil
 	}
-	encoding := strings.TrimSpace(strings.Join(req.Header.Values("Content-Encoding"), ","))
-	if encoding != "" && !strings.EqualFold(encoding, "identity") {
-		return req, nil
+	// Native Messages preserves wire casing, including lowercase content-type.
+	// Never double-compress an existing encoding or leave two encoding headers.
+	for key, values := range req.Header {
+		if strings.EqualFold(key, "Content-Encoding") {
+			encoding := strings.TrimSpace(strings.Join(values, ","))
+			if encoding != "" && !strings.EqualFold(encoding, "identity") {
+				return req, nil
+			}
+		}
 	}
-	mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	mediaType, _, err := mime.ParseMediaType(getHeaderRaw(req.Header, "content-type"))
 	if err != nil || (mediaType != "application/json" && (!strings.HasPrefix(mediaType, "application/") || !strings.HasSuffix(mediaType, "+json"))) {
 		return req, nil
 	}
@@ -129,8 +135,9 @@ func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
 	prepared.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
 	prepared.ContentLength = int64(len(data))
 	prepared.TransferEncoding = nil
+	deleteOpenAIHeaderEqualFold(prepared.Header, "Content-Encoding")
+	deleteOpenAIHeaderEqualFold(prepared.Header, "Content-Length")
 	prepared.Header.Set("Content-Encoding", encoding)
-	prepared.Header.Del("Content-Length")
 	return prepared, nil
 }
 

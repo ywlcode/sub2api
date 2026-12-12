@@ -1550,6 +1550,9 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Ac
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected gateway account %d not found during hydration", account.ID)
 	}
+	if hydrated.PrimarySchedulingDisabled() || hydrated.PerformancePaused {
+		return nil, fmt.Errorf("%w: selected account %d is no longer eligible", ErrNoAvailableAccounts, account.ID)
+	}
 	return hydrated, nil
 }
 

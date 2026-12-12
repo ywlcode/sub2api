@@ -562,24 +562,47 @@ describe('EditAccountModal', () => {
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     const wrapper = mountModal(account)
     await flushPromises()
-    const toggle = wrapper.get('[data-testid="secondary-processing-toggle"]')
-    expect(toggle.attributes('aria-checked')).toBe('false')
-    await toggle.trigger('click')
+    const placement = wrapper.get<HTMLSelectElement>('[data-testid="site-account-placement"]')
+    expect(placement.element.value).toBe('primary')
+    await placement.setValue('secondary')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
-    expect(extra).toMatchObject({ site_secondary_enabled: true, unrelated: 'preserve' })
+    expect(extra).toMatchObject({ site_secondary_enabled: true, site_primary_disabled: true, unrelated: 'preserve' })
     wrapper.unmount()
 
     const restored = mountModal({ ...account, extra })
     await flushPromises()
-    expect(restored.get('[data-testid="secondary-processing-toggle"]').attributes('aria-checked')).toBe('true')
-    await restored.get('[data-testid="secondary-processing-toggle"]').trigger('click')
+    expect(restored.get<HTMLSelectElement>('[data-testid="site-account-placement"]').element.value).toBe('secondary')
+    await restored.get('[data-testid="site-account-placement"]').setValue('primary')
     await restored.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(updateAccountMock).toHaveBeenCalledTimes(2)
-    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).toMatchObject({ site_secondary_enabled: false, unrelated: 'preserve' })
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).toMatchObject({ site_secondary_enabled: false, site_primary_disabled: false, unrelated: 'preserve' })
+  })
+
+  it('loads a legacy shared account and restores primary scheduling without changing its compression', async () => {
+    const account = buildAccount()
+    account.platform = 'deepseek'
+    account.credentials = { api_key: 'fixture-key', base_url: 'https://relay.example.com/v1', account_mode: 'payg' }
+    account.extra = { site_secondary_enabled: true, request_gzip_enabled: true }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const field = wrapper.get<HTMLSelectElement>('[data-testid="site-account-placement"]')
+    expect(field.element.value).toBe('both')
+    await wrapper.setProps({ account: { ...account, id: 2, extra: { ...account.extra, site_primary_disabled: true } } })
+    await flushPromises()
+    expect(field.element.value).toBe('secondary')
+    await field.setValue('both')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      site_secondary_enabled: true, site_primary_disabled: false, request_gzip_enabled: true
+    })
+    wrapper.unmount()
   })
 
   it('loads gzip per account and hides it for non-API-key accounts', async () => {

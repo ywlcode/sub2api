@@ -916,7 +916,7 @@ func (s *GatewayService) BuildCodexModelsManifestForGroup(
 		return BuildCodexModelsManifest(modelIDs)
 	}
 
-	if s.configCacheReady != nil && s.configCacheReady() {
+	if s.configCacheReady != nil && s.configCacheReady() && !IsSiteCatalogExport(ctx) {
 		body, err := s.cachedCodexCatalogResponse(ctx, group, effectivePlatform, modelIDs)
 		if !errors.Is(err, errCodexCatalogIncomplete) {
 			return body, err
