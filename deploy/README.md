@@ -12,21 +12,23 @@ This directory contains files for deploying Sub2API on Linux servers and Apple-s
 
 全量与定时精简备份的保留范围、计费恢复保障和测试方式见 [数据库备份](BACKUP.md)。
 
+bosc 在 ecos 上的每日暖备、人工 DNS 接管、撤销试机和账本回切见 [容灾手册](DISASTER_RECOVERY.md)。[主从站说明](SITES.md) 记录现役 xs199 的协议、出口和限速；实验代理配置不等于正式配置。
+
 自用分支从上游挑选并 cherry-pick 功能和修复、构建镜像及更新服务器的流程见 [dev-ywlcode 分支维护与 Docker 发布](DEV_YWLCODE.md)。移植涉及主从行为时，完成[主从字段兼容审查](DEV_YWLCODE.md#主从站的字段兼容要求)；涉及运行时关键路径时，完成[升级前后性能对照](DEV_YWLCODE.md#升级前后的性能对照)。仓库约定见 [AGENTS.md](../AGENTS.md)。
 
 **本机测试网络必须避让公司 `node*`／`open*` 网段。** 新建测试网络不得自动分配地址，须显式配置经核对的 IPAM，避开 `172.16.0.0/12`、`172.38.8.0/22` 及其他实际内网网段；测试结束移除容器和专属网络，不能只停止容器。详见 [本机 Docker 测试网络约束](DEV_YWLCODE.md#本机-docker-测试网络约束)。
 
-本机连接 Wi-Fi 时可使用 `10800` 代理加速上传；Wi-Fi 断开时跳过该代理，直接通过 SSH／SCP 继续部署。代理不可用不代表 SSH 不可用，详见 [传输路径选择](DEV_YWLCODE.md#按-wi-fi-状态选择代理或直连-ssh)。
+SSH／SCP 按 [各站传输路径](DEV_YWLCODE.md#按-wi-fi-状态选择代理或直连-ssh) 分别设置。`boscserver` 必须保留工作站别名经 `127.0.0.1:10800` 的固定路径，不回退直连；ecos 有独立通道，xs199 走公司内网。`oldboscserver` 不参与发布。
 
-**发布镜像不得携带开发机代理默认值。** 构建或上传使用的 `127.0.0.1:10800` 不能写入镜像的运行环境；复用旧镜像或从容器生成镜像时尤其要检查。导出前、双机导入后均须检查 `Config.Env`，并在切换前用候选镜像实际执行健康探测，详见 [镜像代理检查与修复](DEV_YWLCODE.md#发布镜像禁止携带本机代理)。
+**发布镜像不得携带开发机代理默认值。** 构建或上传使用的 `127.0.0.1:10800` 不能写入镜像的运行环境；复用旧镜像或从容器生成镜像时尤其要检查。导出前、各站导入后均须检查 `Config.Env`，并在切换前用候选镜像实际执行健康探测，详见 [镜像代理检查与修复](DEV_YWLCODE.md#发布镜像禁止携带本机代理)。
 
-## 强制部署顺序：双机上传，先 ecosserver，后 boscserver
+## 强制部署顺序
 
-**任何部署都必须将同一份镜像及校验文件上传到 `ecosserver` 和 `boscserver`。两机上传可以并行，应用切换必须串行：先在 `ecosserver` 部署并完成真实用户请求验收，再部署 `boscserver`。**
+**完整发布用同一份镜像和校验文件，按 `ecosserver → boscserver → 当前配对从站（现为 xs199）` 切换。** 可以并行上传；每站先验证完整业务，再切下一站。仅文档更新无需部署。
 
-Codex 使用的模型服务依赖 `boscserver` 上的 Sub2API。提前或同时切换 `boscserver`，可能中断执行部署的 Codex 自身，失去继续排障和恢复服务的能力。因此每次发布必须执行：
+Codex 使用的模型服务依赖 `boscserver` 上的 Sub2API。提前或同时切换 `boscserver`，可能中断执行部署的 Codex 自身，失去继续排障和恢复服务的能力。完整发布按以下步骤执行：
 
-1. 两台服务器都上传并导入同一镜像，核对归档 SHA256、镜像 ID、程序 commit 和 revision 一致；保留各机旧镜像及回退配置。
+1. 两台公网服务器都上传并导入同一镜像。核对归档 SHA‑256、平台、程序 commit 和 revision；Docker 显示的 Image ID 因存储后端不同而不同时，比较实际配置摘要与 RootFS 层。各站保留旧镜像及回退配置。
 2. 仅切换 `ecosserver` 的应用容器。此时 `boscserver` 只接收镜像，不修改运行配置、不重启或重建应用。
 3. 确认 `ecosserver` 为 healthy、版本正确、迁移完成，并确认**至少一个在新版启动后进入的真实用户模型请求已正常完成响应**。记录请求 ID、时间、模型、最终状态及响应完成证据；流式请求需确认正常结束，不能只看到 HTTP 200 或已发送首字。
 4. `/health`、版本输出、模型列表、单纯产生用量记录均不能代替用户请求完整响应验收。没有流量、请求仍在处理中或证据不足时继续等待；不得提前切换 `boscserver`。验收失败时先处理或回退 `ecosserver`。
@@ -36,14 +38,14 @@ Codex 使用的模型服务依赖 `boscserver` 上的 Sub2API。提前或同时�
 
 `ecosserver` 是独立站，先在它验收不改变主从对内的顺序：**boscserver（primary）先切换，配对 secondary 后切换**。不同节点不得同时重启；从站停机不能影响主站对外服务。
 
-这项顺序要求与下方 CI 条件同时生效。详细上传、切换和验证步骤见 [双机发布流程](DEV_YWLCODE.md#阶段-a双机导入镜像)。
+这项顺序要求与下方 CI 条件同时生效。详细上传、切换和验证步骤见 [三站发布流程](DEV_YWLCODE.md#阶段-a准备镜像)。发布后另查下一次 [ecos 暖备验收](DISASTER_RECOVERY.md#当前恢复点)，不能用应用发布成功代替备库验收。
 
 ## 部署前置条件：全部 CI 通过
 
-**部署镜像前，必须确认镜像对应提交的全部适用 CI 工作流和检查均已通过。** 此要求同样适用于手动部署到 `ecosserver`、`boscserver`；本地测试通过不能代替远端 CI 通过。
+**部署镜像前，必须确认镜像对应提交的全部适用 CI 工作流和检查均已通过。** 此要求同样适用于手动部署到 `ecosserver`、`boscserver` 和配对从站；本地测试通过不能代替远端 CI 通过。
 
 1. 提交并推送所有待发布改动，记录待部署提交的完整 SHA；在 GitHub Actions 中按该 SHA 核对结果，不能沿用其他提交的成功状态。
-2. 确认该提交应触发的全部 CI 均已完成且结果为 `success`，包括 `CI`、`Security Scan`、`Multi-host Caddy contract`、`Multi-host full application bootstrap` 及其他适用检查。应运行的检查缺失、排队、运行中、失败、取消或被跳过时，不得部署；修复或重新运行后仍须全部通过。
+2. 确认该提交应触发的全部 CI 均已完成且结果为 `success`，包括 `CI`、`Security Scan`、`Multi-host Caddy contract`、`Multi-host full application bootstrap` 及其他适用检查；工作流是否适用以该提交的 `.github/workflows/` 为准。应运行的检查缺失、排队、运行中、失败、取消或被跳过时，不得部署；修复或重新运行后仍须全部通过。
 3. 全部通过后，才从干净工作区构建该提交的镜像，并按 [Docker 发布流程](DEV_YWLCODE.md#本地构建分支镜像) 核对镜像标签、程序 commit 和 revision。部署前再次确认镜像对应 SHA 的 CI 结果，并保留提交 SHA、CI 链接、镜像标识及校验和作为发布记录。
 
 每个待发布提交（包括 cherry-pick 后的新 SHA 和仅修改文档的提交）都必须重新核对该 SHA 对应的全部 CI；不得沿用其他 SHA 的通过结果，也不得把检查未运行视为通过。
