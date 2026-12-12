@@ -34,18 +34,13 @@ func normalizeOpenAIResponsesNamespaces(c *gin.Context, account *Account, body [
 			return nil, err
 		}
 	}
-	if shouldStripOpenAIResponsesInputNamespaces(account, transport, passthroughEnabled) {
-		keepToolCallNamespaces := shouldKeepOpenAIResponsesToolCallNamespaces(
-			account, transport, passthroughEnabled, compactPath, body,
-		)
-		body, err = stripOpenAIResponsesInputNamespaces(body, keepToolCallNamespaces)
-		if err != nil {
-			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-				"type": "invalid_request_error", "message": err.Error(), "param": "input",
-			}})
-			return nil, err
-		}
+	body, err = stripOpenAIResponsesNamespacesForRoute(account, transport, passthroughEnabled, compactPath, body)
+	if err != nil {
+		setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+			"type": "invalid_request_error", "message": err.Error(), "param": "input",
+		}})
+		return nil, err
 	}
 
 	return body, nil
@@ -93,7 +88,7 @@ func prismBrowserResponsesURL(baseURL string) string {
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (result *OpenAIForwardResult, resultErr error) {
 	ctx, shadow := s.beginPromptCacheShadow(ctx, c, account)
 	defer func() { shadow.finish(result, resultErr) }()
-	preparedCtx, preparedBody, prepareErr := s.prepareOpenAIAgentOAuthReplay(ctx, account, body)
+	preparedCtx, preparedBody, prepareErr := s.prepareOpenAIAgentNativeReplay(ctx, account, body, GetOpenAIClientTransport(c) != OpenAIClientTransportWS)
 	if prepareErr != nil {
 		return nil, prepareErr
 	}

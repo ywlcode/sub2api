@@ -28,10 +28,15 @@ func (s *OpenAIGatewayService) PrepareOpenAIAgentReplayBody(c *gin.Context, body
 	return normalizeOpenAIReplayMetadata(body)
 }
 
-// Derive the selected account's native input from the immutable source before
-// other builders run. OAuth stateless metadata and administrator-enabled manual
-// timezone normalization are the only permitted projections here.
+// Keep historical callers on the original metadata-only projection.
 func (s *OpenAIGatewayService) prepareOpenAIAgentOAuthReplay(ctx context.Context, account *Account, body []byte) (context.Context, []byte, error) {
+	return s.prepareOpenAIAgentNativeReplay(ctx, account, body, false)
+}
+
+// Derive the selected account's expected wire from the immutable source,
+// before any forwarding builders run. Protected HTTP turns use HTTP Responses
+// even if the account normally accelerates through the native WS pool.
+func (s *OpenAIGatewayService) prepareOpenAIAgentNativeReplay(ctx context.Context, account *Account, body []byte, clientHTTP bool) (context.Context, []byte, error) {
 	r := openAIAgentRecoveryFromContext(ctx)
 	if r == nil || !r.preservesHistory() || r.omittedHistory || r.omittedErrorHistory || !r.supportsNativeAccount(account) {
 		return ctx, body, nil
@@ -43,7 +48,13 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentOAuthReplay(ctx context.Context
 	if account.IsDeepSeekVolcengineCompatibilityEnabled() {
 		return prepareVolcengineAgentReplay(ctx, account, body, r)
 	}
-	projected, err := s.projectOpenAIAgentAccountReplay(ctx, account, r.replaySource, "http")
+	// A protected API-key dispatch can use the native path even on an account
+	// configured for passthrough. The flattening adapter changes tool identities
+	// and is not an allowed projection for intact encrypted history.
+	passthroughEnabled := account.IsOpenAIPassthroughEnabled() && !openAI409UsesNativeAPIKey(ctx, account)
+	stripNamespaces := clientHTTP && !r.disallowLearning && !passthroughEnabled &&
+		!shouldFlattenOpenAIResponsesNamespaces(account, OpenAIUpstreamTransportHTTPSSE, false, false)
+	projected, err := s.projectOpenAIAgentAccountReplayWithNamespaces(ctx, account, r.replaySource, "http", stripNamespaces)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -65,6 +76,10 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentOAuthReplay(ctx context.Context
 }
 
 func (s *OpenAIGatewayService) projectOpenAIAgentAccountReplay(ctx context.Context, account *Account, source []byte, transport string) ([]byte, error) {
+	return s.projectOpenAIAgentAccountReplayWithNamespaces(ctx, account, source, transport, false)
+}
+
+func (s *OpenAIGatewayService) projectOpenAIAgentAccountReplayWithNamespaces(ctx context.Context, account *Account, source []byte, transport string, stripNamespaces bool) ([]byte, error) {
 	projected := append([]byte(nil), source...)
 	if account.UsesOpenAICodexProtocol() {
 		var err error
@@ -73,10 +88,19 @@ func (s *OpenAIGatewayService) projectOpenAIAgentAccountReplay(ctx context.Conte
 			return nil, err
 		}
 	}
+	if stripNamespaces {
+		// Share the actual wire policy for both OAuth and API Key accounts.
+		// In particular, API Key tool calls retain their namespace when a
+		// namespace catalog is declared, but tool results never carry it.
+		var err error
+		projected, err = stripOpenAIResponsesNamespacesForRoute(account, OpenAIUpstreamTransportHTTPSSE, false, false, projected)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Auto mode retains its existing transport-boundary body preservation.
 	projected = s.normalizeRequestTimezone(ctx, account, projected, transport)
-	// An opaque item's readable envelope is part of its protected identity,
-	// even when role=user makes it eligible for the general timezone builder.
+	// Even metadata on an opaque item is part of its protected identity.
 	// Refuse that projection; never authorize it by replacing the item proof.
 	if !slices.Equal(openAIAgentRecoveryItemDigests(source), openAIAgentRecoveryItemDigests(projected)) {
 		return nil, openAIAgentRecoveryRefusal(ctx, "input_integrity")

@@ -193,6 +193,16 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
 	return rebuilt, nil
 }
 
+// Use the same removal rules for the protected replay expectation and for
+// the ordinary forward builder. This never flattens or renames tool calls.
+func stripOpenAIResponsesNamespacesForRoute(account *Account, transport OpenAIUpstreamTransport, passthroughEnabled, compactPath bool, body []byte) ([]byte, error) {
+	if !shouldStripOpenAIResponsesInputNamespaces(account, transport, passthroughEnabled) || !bytes.Contains(body, []byte(`"namespace"`)) {
+		return body, nil
+	}
+	keep := shouldKeepOpenAIResponsesToolCallNamespaces(account, transport, passthroughEnabled, compactPath, body)
+	return stripOpenAIResponsesInputNamespaces(body, keep)
+}
+
 // stripOpenAIResponsesInputNamespaces removes namespace only from direct input
 // array items. Namespace declarations and nested namespace fields are left
 // untouched. Rebuilding the input array once keeps this linear for long
