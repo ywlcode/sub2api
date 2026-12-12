@@ -324,8 +324,8 @@ func TestNativeMessagesCompressionUsesWireCasingAndPreservesPreencodedBody(t *te
 			require.NotContains(t, req.Header, "content-encoding")
 			decoded, err := bodycompression.Reader(req.Body, tc.want)
 			require.NoError(t, err)
-			defer decoded.Close()
 			raw, err := io.ReadAll(decoded)
+			require.NoError(t, decoded.Close())
 			require.NoError(t, err)
 			require.JSONEq(t, string(body), string(raw))
 			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
