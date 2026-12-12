@@ -110,7 +110,8 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 	// OAuth snapshot can list only Fast even for a newly entitled subscription.
 	base := openai.GPT62ModelID(modelID)
 	planIncludesUltra := gpt62PlanIncludesUltrafast(account, base)
-	apiUltra := account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL) && (base != "" || isOpenAIGPT6AstraModel(modelID))
+	apiUltra := account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL) &&
+		(base != "" || isOpenAIGPT6AstraModel(modelID)) && openAIModelSupportsUltrafast(modelID)
 	tiers := capabilities["service_tiers"]
 	if (apiUltra && len(tiers) == 0) || (planIncludesUltra && !gjson.GetBytes(tiers, `#(id=="ultrafast")`).Exists()) {
 		if len(tiers) == 0 {

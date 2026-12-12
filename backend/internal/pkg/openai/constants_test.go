@@ -23,6 +23,36 @@ func TestDefaultModelsIncludeGPT6Astra(t *testing.T) {
 	require.Equal(t, "GPT-6 Astra", displayName)
 }
 
+func TestGPT63AstraIdentityCatalogAndEffort(t *testing.T) {
+	var catalogModel *Model
+	for i := range DefaultModels {
+		if DefaultModels[i].ID == "gpt-6.3-astra" {
+			catalogModel = &DefaultModels[i]
+			break
+		}
+	}
+	require.NotNil(t, catalogModel)
+	require.Equal(t, "GPT-6.3 Astra", catalogModel.DisplayName)
+	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, catalogModel.ReasoningEfforts)
+
+	for _, model := range []string{
+		"gpt-6.3-astra", "openai/GPT_6.3_ASTRA", "gpt-6.3-astra-max",
+		"gpt-6.3-astra-openai-compact", "gpt-6.3-astra-2026-12-11",
+	} {
+		require.Equal(t, "gpt-6.3-astra", GPT63ModelID(model), model)
+		require.True(t, RequiresResponsesForToolCalls(model), model)
+	}
+	for _, model := range []string{"gpt-6.3", "gpt-6.3-sol", "gpt-6.3-astra-preview", "gpt-6.3-astral"} {
+		require.Empty(t, GPT63ModelID(model), model)
+	}
+	for _, effort := range []string{"", "low", "medium", "high", "xhigh", "max"} {
+		require.NoError(t, ValidateGPT61ReasoningEffort("gpt-6.3-astra", effort))
+	}
+	for _, effort := range []string{"none", "minimal"} {
+		require.ErrorContains(t, ValidateGPT61ReasoningEffort("gpt-6.3-astra", effort), "gpt-6.3-astra does not support")
+	}
+}
+
 func TestDefaultModelsPreferConcreteGPT56SolForAccountTests(t *testing.T) {
 	require.NotEmpty(t, DefaultModels)
 	require.Equal(t, "gpt-5.6-sol", DefaultModels[0].ID)
