@@ -53,6 +53,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentNativeReplay(ctx context.Contex
 	// and is not an allowed projection for intact encrypted history.
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled() && !openAI409UsesNativeAPIKey(ctx, account)
 	stripNamespaces := clientHTTP && !r.disallowLearning && !passthroughEnabled &&
+		shouldStripOpenAIResponsesInputNamespaces(account, OpenAIUpstreamTransportHTTPSSE, false) &&
 		!shouldFlattenOpenAIResponsesNamespaces(account, OpenAIUpstreamTransportHTTPSSE, false, false)
 	projected, err := s.projectOpenAIAgentAccountReplayWithNamespaces(ctx, account, r.replaySource, "http", stripNamespaces)
 	if err != nil {
@@ -89,11 +90,11 @@ func (s *OpenAIGatewayService) projectOpenAIAgentAccountReplayWithNamespaces(ctx
 		}
 	}
 	if stripNamespaces {
-		// Share the actual wire policy for both OAuth and API Key accounts.
-		// In particular, API Key tool calls retain their namespace when a
-		// namespace catalog is declared, but tool results never carry it.
+		// Reuse the wire policy for declared calls, but never bless a change
+		// to a user message, reasoning item or opaque envelope as tool metadata.
+		keepCalls := shouldKeepOpenAIResponsesToolCallNamespaces(account, OpenAIUpstreamTransportHTTPSSE, false, false, projected)
 		var err error
-		projected, err = stripOpenAIResponsesNamespacesForRoute(account, OpenAIUpstreamTransportHTTPSSE, false, false, projected)
+		projected, err = stripOpenAIResponsesItemNamespaces(projected, keepCalls, true)
 		if err != nil {
 			return nil, err
 		}

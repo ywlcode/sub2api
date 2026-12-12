@@ -31,10 +31,11 @@ type issue842FaultCache struct {
 }
 
 // Exercise actual account builders after the handler has frozen the complete
-// input. These rewrites have semantics and are outside the metadata allowlist.
+// input. Only explicit metadata projections are allowed: tool output namespaces
+// may be removed, but the same field on a user message is still protected.
 func TestIssue842HTTPBuilderChangesStopBeforeNetwork(t *testing.T) {
 	for _, kind := range []string{service.AccountTypeAPIKey, service.AccountTypeOAuth} {
-		for _, change := range []string{"namespace", "timezone", "system_promotion"} {
+		for _, change := range []string{"namespace", "tool_output_namespace", "timezone", "system_promotion"} {
 			if kind == service.AccountTypeAPIKey && change == "system_promotion" {
 				continue
 			}
@@ -54,6 +55,8 @@ func TestIssue842HTTPBuilderChangesStopBeforeNetwork(t *testing.T) {
 				switch change {
 				case "namespace":
 					body, err = sjson.Set(body, "input.1.namespace", "semantic-namespace842")
+				case "tool_output_namespace":
+					body, err = sjson.Set(body, "input.3.namespace", "completed-tool-output")
 				case "system_promotion":
 					body, err = sjson.Set(body, "input.1.role", "system")
 				case "timezone":
@@ -69,10 +72,12 @@ func TestIssue842HTTPBuilderChangesStopBeforeNetwork(t *testing.T) {
 				h.cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 				issue805Policy(t, h.cfg, true)
 				answer := issue758Request(t, h, body)
-				if change == "timezone" {
-					require.Equal(t, http.StatusOK, answer.Code, "Issue892 permits the administrator's finite timezone projection: %s", answer.Body.String())
-					want, setErr := sjson.Set(want, "input.1.content", "<environment_context>\n<timezone>"+service.DefaultOpenAIRequestTimezone+"</timezone>\n</environment_context>")
-					require.NoError(t, setErr)
+				if change == "timezone" || change == "tool_output_namespace" {
+					require.Equal(t, http.StatusOK, answer.Code, answer.Body.String())
+					if change == "timezone" {
+						want, err = sjson.Set(want, "input.1.content", "<environment_context>\n<timezone>"+service.DefaultOpenAIRequestTimezone+"</timezone>\n</environment_context>")
+						require.NoError(t, err)
+					}
 					u.mu.Lock()
 					defer u.mu.Unlock()
 					require.Len(t, u.frames, 1)

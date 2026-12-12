@@ -193,16 +193,6 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
 	return rebuilt, nil
 }
 
-// Use the same removal rules for the protected replay expectation and for
-// the ordinary forward builder. This never flattens or renames tool calls.
-func stripOpenAIResponsesNamespacesForRoute(account *Account, transport OpenAIUpstreamTransport, passthroughEnabled, compactPath bool, body []byte) ([]byte, error) {
-	if !shouldStripOpenAIResponsesInputNamespaces(account, transport, passthroughEnabled) || !bytes.Contains(body, []byte(`"namespace"`)) {
-		return body, nil
-	}
-	keep := shouldKeepOpenAIResponsesToolCallNamespaces(account, transport, passthroughEnabled, compactPath, body)
-	return stripOpenAIResponsesInputNamespaces(body, keep)
-}
-
 // stripOpenAIResponsesInputNamespaces removes namespace only from direct input
 // array items. Namespace declarations and nested namespace fields are left
 // untouched. Rebuilding the input array once keeps this linear for long
@@ -212,6 +202,13 @@ func stripOpenAIResponsesNamespacesForRoute(account *Account, transport OpenAIUp
 // namespace，让 Codex 调用能按上游要求原样回传；判定见
 // shouldKeepOpenAIResponsesToolCallNamespaces。
 func stripOpenAIResponsesInputNamespaces(body []byte, keepToolCallNamespaces bool) ([]byte, error) {
+	return stripOpenAIResponsesItemNamespaces(body, keepToolCallNamespaces, false)
+}
+
+// An intact replay may project only known tool calls and their results. Any
+// other item stays in the expected input, so a later rewrite still fails the
+// wire check. Ordinary forwarding retains its existing broader sanitation.
+func stripOpenAIResponsesItemNamespaces(body []byte, keepToolCallNamespaces, toolsOnly bool) ([]byte, error) {
 	if !bytes.Contains(body, []byte(`"namespace"`)) {
 		return body, nil
 	}
@@ -228,9 +225,15 @@ func stripOpenAIResponsesInputNamespaces(body []byte, keepToolCallNamespaces boo
 	copyFrom := 0
 	var stripErr error
 	input.ForEach(func(_, item gjson.Result) bool {
-		if !item.IsObject() || !item.Get("namespace").Exists() ||
-			(keepToolCallNamespaces && isOpenAIResponsesToolCallItemType(item.Get("type").String())) {
+		if !item.IsObject() || !item.Get("namespace").Exists() {
 			return true
+		}
+		if keepToolCallNamespaces || toolsOnly {
+			kind := item.Get("type").String()
+			call := isOpenAIResponsesToolCallItemType(kind)
+			if (call && keepToolCallNamespaces) || (toolsOnly && !call && !isCodexToolCallOutputItemType(kind)) {
+				return true
+			}
 		}
 		itemBody, err := sjson.DeleteBytes([]byte(item.Raw), "namespace")
 		if err != nil {
