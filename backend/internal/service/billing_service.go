@@ -628,8 +628,8 @@ func (s *BillingService) initFallbackPricing() {
 		LongContextInputMultiplier:         2,
 		LongContextOutputMultiplier:        1.5,
 	}
-	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-astra-pro", "gpt-6.2-sol"} {
-		price := gpt62DefaultPricing(model)
+	for _, model := range []string{"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-astra-pro", "gpt-6.2-sol"} {
+		price := gpt6DefaultPricing(model)
 		s.fallbackPrices[model] = &ModelPricing{
 			InputPricePerToken:            price.InputCostPerToken,
 			OutputPricePerToken:           price.OutputCostPerToken,
