@@ -399,13 +399,13 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		return &AcquireResult{
 			Acquired:  true,
 			RequestID: requestID,
-			ReleaseFunc: func() {
+			ReleaseFunc: s.keepRegularSlot(accountID, 0, "", requestID, func() {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
 					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
 				}
-			},
+			}),
 		}, nil
 	}
 
@@ -434,7 +434,7 @@ func (s *ConcurrencyService) AcquireUserSlot(ctx context.Context, userID int64, 
 			if !acquired {
 				return &AcquireResult{}, nil
 			}
-			return &AcquireResult{Acquired: true, RequestID: requestID, ReleaseFunc: sync.OnceFunc(func() {
+			return &AcquireResult{Acquired: true, RequestID: requestID, ReleaseFunc: s.keepRegularSlot(0, userID, platform, requestID, func() {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if err := cache.ReleaseUserPlatformSlot(bgCtx, userID, platform, requestID); err != nil {
@@ -463,13 +463,13 @@ func (s *ConcurrencyService) AcquireUserSlot(ctx context.Context, userID int64, 
 		return &AcquireResult{
 			Acquired:  true,
 			RequestID: requestID,
-			ReleaseFunc: func() {
+			ReleaseFunc: s.keepRegularSlot(0, userID, "", requestID, func() {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if err := s.cache.ReleaseUserSlot(bgCtx, userID, requestID); err != nil {
 					logger.LegacyPrintf("service.concurrency", "Warning: failed to release user slot for %d (req=%s): %v", userID, requestID, err)
 				}
-			},
+			}),
 		}, nil
 	}
 
@@ -513,6 +513,9 @@ func (s *ConcurrencyService) trackUnlimitedUserSlot(ctx context.Context, userID 
 				logger.LegacyPrintf("service.concurrency", "Warning: failed to release tracked user slot for %d: %v", userID, err)
 			}
 		})
+	}
+	if err == nil {
+		result.ReleaseFunc = s.keepRegularSlot(0, userID, "", requestID, result.ReleaseFunc)
 	}
 	return result
 }
