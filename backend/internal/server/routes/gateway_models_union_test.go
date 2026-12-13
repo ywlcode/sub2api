@@ -655,3 +655,24 @@ func TestMultiGroupModelsUnionDefaultAndAccountSources(t *testing.T) {
 		})
 	}
 }
+
+func TestRetrieveProviderQualifiedModelUsesVisibleGroup(t *testing.T) {
+	const slug = "provider/gpt-6.3-astra"
+	for _, prefix := range []string{"/models/", "/v1/models/"} {
+		f := newUnionFixture()
+		f.groups.groups[1].ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{"text-model"}}
+		f.accounts.groups[2][0].Credentials["model_mapping"] = map[string]any{slug: "gpt-6.3-astra"}
+		f.groups.groups[2].ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{slug}}
+		r := f.router(t, "", nil, nil)
+		w := unionRequest(r, http.MethodGet, prefix+slug)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var model struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &model))
+		require.Equal(t, slug, model.ID)
+		f.rates.denied[2] = []string{slug}
+		w = unionRequest(f.router(t, "", nil, nil), http.MethodGet, prefix+slug)
+		require.NotEqual(t, http.StatusOK, w.Code, w.Body.String())
+	}
+}

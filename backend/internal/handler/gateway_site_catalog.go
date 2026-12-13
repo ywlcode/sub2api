@@ -30,6 +30,11 @@ func (h *GatewayHandler) BuildSiteCatalog(ctx context.Context, group *service.Gr
 	// A replica can also serve secondary-only accounts. Do not narrow its
 	// discovery catalog to the primary's scheduling pool.
 	ctx = service.WithSiteCatalogExport(ctx)
+	// A live provider list cannot be reconstructed from local account mappings.
+	// Omit it, so the secondary uses the existing authenticated primary path.
+	if live, err := h.openAIGatewayService.RequiresLiveOpenAICatalog(ctx, group); live || err != nil {
+		return catalog, err
+	}
 	// Run the strict repository read first. A failed multi-group lookup must
 	// never be published as a successful empty list or a legacy default list.
 	var err error

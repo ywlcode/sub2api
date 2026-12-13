@@ -252,6 +252,25 @@ func TestSiteCatalogPinnedAndLiveNeverFetchUpstream(t *testing.T) {
 	require.Empty(t, upstream.accountIDs())
 }
 
+func TestSiteCatalogLiveOpenAIUsesPrimaryWithoutUpstreamFetch(t *testing.T) {
+	group := &service.Group{ID: 24, Platform: service.PlatformOpenAI}
+	account := newPinnedCodexAccount(5, service.StatusActive, true, false)
+	account.Extra = map[string]any{"openai_passthrough": true}
+	upstream := &codexModelsPinnedHTTPUpstream{}
+	codex := newPinnedCodexTestHandler([]service.Account{account}, upstream, 3)
+	h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: {account}}})
+	h.openAIGatewayService = codex.gatewayService
+	catalogs := buildSiteCatalogsForTest(t, h, group)
+	require.Empty(t, catalogs[group.ID].Plain)
+	require.Empty(t, catalogs[group.ID].Union)
+	require.Empty(t, catalogs[group.ID].Codex)
+	for _, path := range []string{"/v1/models", "/backend-api/codex/models?client_version=1"} {
+		c, _ := catalogRequestForTest(path, "", catalogKeyForTest(group), nil)
+		require.False(t, serveLocalModelCatalog(c, catalogs.lookup))
+	}
+	require.Empty(t, upstream.accountIDs())
+}
+
 func TestSiteCatalogUnionPerGroupDenyAndDuplicateMetadata(t *testing.T) {
 	lower := &service.Group{ID: 25, Platform: service.PlatformOpenAI}
 	higher := &service.Group{ID: 26, Platform: service.PlatformGrok}

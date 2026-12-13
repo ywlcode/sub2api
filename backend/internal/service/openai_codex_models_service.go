@@ -135,7 +135,15 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 		return nil, false, fmt.Errorf("load group configured Codex models: %w", err)
 	}
 	configuredModels := openAIConfiguredCodexModelIDsForGroup(visible, group)
-	if len(configuredModels) == 0 {
+	// Preserve the native provider manifest when this group has no aliases.
+	if len(configuredModels) > 0 {
+		if discovered, ok := s.discoverOpenAIModels(ctx, group, visible, true); ok {
+			configuredModels = discovered
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	} else {
 		return nil, false, nil
 	}
 
@@ -272,7 +280,7 @@ func openAIConfiguredCodexModelIDs(accounts []Account, groupID *int64) []string 
 	}
 	for i := range accounts {
 		account := &accounts[i]
-		if account.Platform != PlatformOpenAI {
+		if account.Platform != PlatformOpenAI || (account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled() && !account.hasOAuthInitialModelSelection()) {
 			continue
 		}
 		mapping := account.GetModelMapping()
@@ -1666,6 +1674,7 @@ type openAIModelsRequest struct {
 	requestProxy        bool
 	// Cached bodies have already been converted to their requested format.
 	standardModelsList bool
+	discovery          bool
 }
 
 type openAIModelsCacheEntry struct {
@@ -1776,7 +1785,7 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifestWithPolicy(ctx cont
 	if credAccount.IsExcelOAuth() {
 		return nil, errExcelOAuthRouteUnavailable
 	}
-	if policy == openAIModelsReadWhitelist && credAccount.IsOpenAIAgentIdentity() {
+	if policy != openAIModelsReadDefault && credAccount.IsOpenAIAgentIdentity() {
 		// Even building these headers can create/persist a task. Whitelist
 		// discovery never owns the agent identity task lifecycle.
 		return nil, infraerrors.BadRequest("OPENAI_MODELS_READ_ONLY_ACCOUNT_UNSUPPORTED", "Read-only model discovery does not support agent identity accounts")
@@ -1876,6 +1885,7 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifestWithPolicy(ctx cont
 		accountConcurrency:  account.Concurrency,
 		useAPIKeyUpstream:   useAPIKeyUpstream,
 		requestProxy:        requestProxy,
+		discovery:           policy == openAIModelsReadDiscovery,
 	}
 	if !useCache {
 		request.headers.Del("If-None-Match")
@@ -1886,7 +1896,7 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifestWithPolicy(ctx cont
 		// Return the actual response before OAuth health handling/task recovery.
 		return s.fetchCodexModelsManifestUpstream(ctx, request, "")
 	}
-	if useAPIKeyUpstream {
+	if useAPIKeyUpstream || policy == openAIModelsReadDiscovery {
 		if !useCache {
 			return s.fetchCodexModelsManifestUpstream(ctx, request, "")
 		}
@@ -1969,6 +1979,20 @@ func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, requ
 		return nil, err
 	}
 	cacheKey := buildOpenAIModelsCacheKey(request)
+	if request.discovery {
+		rawFetch := fetch
+		fetch = func(fetchCtx context.Context, tag string) (*OpenAIModelsResponse, error) {
+			bounded, cancel := context.WithTimeout(fetchCtx, passthroughDiscoveryBudget)
+			defer cancel()
+			select {
+			case passthroughCatalogSlots <- struct{}{}:
+				defer func() { <-passthroughCatalogSlots }()
+			case <-bounded.Done():
+				return nil, bounded.Err()
+			}
+			return rawFetch(bounded, tag)
+		}
+	}
 	manifest, state := s.openAIModelsCache.get(cacheKey, time.Now())
 	if state == openAIModelsCacheFresh {
 		return openAIModelsResponseForClient(manifest, ifNoneMatch), nil
@@ -2008,7 +2032,11 @@ func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, requ
 }
 
 func (s *OpenAIGatewayService) refreshCachedOpenAIModels(cacheKey string, request openAIModelsRequest, fetch func(ctx context.Context, ifNoneMatch string) (*OpenAIModelsResponse, error)) <-chan singleflight.Result {
-	return s.openAIModelsCache.refresh.DoChan(cacheKey, func() (any, error) {
+	flightKey := cacheKey
+	if request.discovery {
+		flightKey += "|discovery"
+	}
+	return s.openAIModelsCache.refresh.DoChan(flightKey, func() (any, error) {
 		cached, state := s.openAIModelsCache.get(cacheKey, time.Now())
 		// 调用方读缓存之后、进入 singleflight 之前，上一轮刷新可能已写入新鲜结果：直接复用，不重复请求上游。
 		if state == openAIModelsCacheFresh {

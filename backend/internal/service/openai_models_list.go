@@ -20,6 +20,8 @@ const (
 	// A replacement whitelist needs this request's complete upstream response.
 	// It must not refresh credentials, recover tasks or change account health.
 	openAIModelsReadWhitelist
+	// Listing is cached but must not mutate provider health or start identity tasks.
+	openAIModelsReadDiscovery
 )
 
 // FetchOpenAIModelsList discovers a single account's raw public model catalog.
@@ -74,7 +76,7 @@ func (s *OpenAIGatewayService) fetchNativeOpenAIModelsListWithPolicy(ctx context
 		proxyURL: upstreamModelsProxyURL(account), accountID: account.ID,
 		credentialAccountID: credentialAccount.ID, credentialAccount: credentialAccount,
 		accountConcurrency: account.Concurrency, useAPIKeyUpstream: true,
-		standardModelsList: true,
+		standardModelsList: true, discovery: policy == openAIModelsReadDiscovery,
 	}
 	fetch := func(fetchCtx context.Context, etag string) (*OpenAIModelsResponse, error) {
 		response, err := s.fetchOpenAIModelsUpstream(fetchCtx, request, etag)

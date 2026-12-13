@@ -39,7 +39,7 @@ func isModelDiscoveryRequest(c *gin.Context) bool {
 		return false
 	}
 	switch c.FullPath() {
-	case "/v1/models", "/v1/models/:model", "/models", "/models/:model",
+	case "/v1/models", "/v1/models/:model", "/v1/models/*model", "/models", "/models/:model", "/models/*model",
 		"/backend-api/codex/models", "/v1beta/models", "/v1beta/models/:model",
 		"/antigravity/models", "/antigravity/v1/models",
 		"/antigravity/v1beta/models", "/antigravity/v1beta/models/:model":

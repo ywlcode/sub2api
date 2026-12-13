@@ -147,6 +147,10 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to apply model mappings")
 			return
 		}
+		if err := h.gatewayService.FilterLiveCodexManifest(c.Request.Context(), apiKey.Group, account, manifest); err != nil {
+			h.errorResponse(c, http.StatusServiceUnavailable, "upstream_error", "Model discovery is temporarily unavailable")
+			return
+		}
 		if err := h.gatewayService.MergeGroupConfiguredCodexModels(c.Request.Context(), apiKey.Group, manifest, ifNoneMatch); err != nil {
 			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
 			return

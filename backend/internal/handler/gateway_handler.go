@@ -1220,6 +1220,17 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
+	if platform == service.PlatformOpenAI && h.openAIGatewayService != nil {
+		ids, live, err := h.openAIGatewayService.DiscoverOpenAIModels(c.Request.Context(), group)
+		if err != nil {
+			writeOpenAIModelsError(c, http.StatusServiceUnavailable, "upstream_error", "Model discovery is temporarily unavailable")
+			return
+		}
+		if live {
+			writeModelsListResponse(c, modelsListEntries(platform, ids))
+			return
+		}
+	}
 	writeModelsListResponse(c, h.plainModelEntries(c.Request.Context(), group, platform))
 }
 

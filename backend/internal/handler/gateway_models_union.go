@@ -97,6 +97,19 @@ func (h *GatewayHandler) groupModelCatalog(c *gin.Context, key *service.APIKey) 
 		}
 		return catalog.Data, nil
 	}
+	if platform == service.PlatformOpenAI && h.openAIGatewayService != nil {
+		ids, live, err := h.openAIGatewayService.DiscoverOpenAIModels(c.Request.Context(), group)
+		if err != nil {
+			return nil, err
+		}
+		if live {
+			body, err := json.Marshal(modelsListEntries(platform, ids))
+			if err != nil {
+				return nil, err
+			}
+			return decodeUnionCatalog(body)
+		}
+	}
 	body, err := h.generatedUnionCatalog(c.Request.Context(), group, platform)
 	if err != nil {
 		return nil, err
