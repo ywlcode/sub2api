@@ -165,12 +165,18 @@ func (m *openAIWSPassthroughUsageMeta) initFromFirstFrame(policyOutput []byte, m
 		return
 	}
 	m.serviceTier.Store(extractOpenAIServiceTierFromBody(policyOutput))
-	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, m.sessionRequestModel))
+	_, payload := openAIRequestPayload(policyOutput)
+	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(payload, mappedModel, m.sessionRequestModel))
 	m.storeTurnModels(m.sessionRequestModel, policyOutput)
 }
 
 func (m *openAIWSPassthroughUsageMeta) captureRequestedReasoningEffort(originalBody []byte, modelCandidates ...string) {
 	if m == nil {
+		return
+	}
+	_, originalBody = openAIRequestPayload(originalBody)
+	if mode := astraResponsesEffort(originalBody, modelCandidates...); mode != "" {
+		m.requestedReasoningEffort.Store(&mode)
 		return
 	}
 	candidates := append([]string{m.sessionRequestModel}, modelCandidates...)
@@ -201,7 +207,8 @@ func (m *openAIWSPassthroughUsageMeta) updateFromResponseCreate(policyOutput []b
 		return
 	}
 	m.serviceTier.Store(extractOpenAIServiceTierFromBody(policyOutput))
-	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, requestModelForFrame))
+	_, payload := openAIRequestPayload(policyOutput)
+	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(payload, mappedModel, requestModelForFrame))
 	m.storeTurnModels(requestModelForFrame, policyOutput)
 }
 
@@ -828,6 +835,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if capturedSessionModel != "" && capturedSessionModel != strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String()) {
 		firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
 	}
+	if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(firstClientMessage, firstNonEmpty(capturedSessionModel, initialRequestModel), hooks); policyErr != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
+	} else {
+		firstClientMessage = next
+	}
 	firstMessageResponsesLite := isOpenAIResponsesLiteWebSocketPayload(firstClientMessage)
 	if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, firstClientMessage, account, firstMessageResponsesLite); normalizeErr != nil {
 		return fmt.Errorf("normalize first websocket response.create: %w", normalizeErr)
@@ -1346,6 +1358,16 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						err = openAIWSUnsentTurn(err, clientPayload, requestModelForThisFrame, turnNo)
 					}
 					return payload, nil, err
+				}
+			}
+			if isResponseCreate {
+				if mode := astraResponsesEffort(clientPayload, model); mode != "" {
+					usageMeta.requestedReasoningEffort.Store(&mode)
+				}
+				if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(payload, model, hooks); policyErr != nil {
+					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
+				} else {
+					payload = next
 				}
 			}
 			var turnLatencyCtx context.Context

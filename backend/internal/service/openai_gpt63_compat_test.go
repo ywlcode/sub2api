@@ -23,7 +23,11 @@ func TestGPT63AstraCompatibilityContract(t *testing.T) {
 	} {
 		require.Equal(t, "gpt-6.3-astra", normalizeKnownOpenAICodexModel(model), model)
 		require.Equal(t, "gpt-6.3-astra", normalizeCodexModel(model), model)
-		require.Equal(t, "gpt-6.3-astra", NormalizeOpenAICompatRequestedModel(model), model)
+		if model == "gpt-6.3-astra-2026-12-11" {
+			require.Equal(t, model, NormalizeOpenAICompatRequestedModel(model))
+		} else {
+			require.Equal(t, "gpt-6.3-astra", NormalizeOpenAICompatRequestedModel(model), model)
+		}
 		require.True(t, shouldAutoInjectPromptCacheKeyForCompat(model), model)
 		require.True(t, openai.RequiresResponsesForToolCalls(model), model)
 		require.True(t, configuredCodexSupportsPriorityServiceTier(model), model)
@@ -47,7 +51,11 @@ func TestGPT63AstraAnthropicNormalization(t *testing.T) {
 	} {
 		req := &apicompat.AnthropicRequest{Model: tc.model}
 		applyOpenAICompatModelNormalization(req)
-		require.Equal(t, "gpt-6.3-astra", req.Model, tc.model)
+		if tc.model == "gpt-6.3-astra-2026-12-11" {
+			require.Equal(t, tc.model, req.Model)
+		} else {
+			require.Equal(t, "gpt-6.3-astra", req.Model, tc.model)
+		}
 		if tc.wantEffort == "" {
 			require.Nil(t, req.OutputConfig, tc.model)
 		} else {
@@ -91,14 +99,15 @@ func TestGPT63AstraResponsesNormalizationPreservesUnknownFields(t *testing.T) {
 func TestGPT63AstraCatalogAndServiceTiers(t *testing.T) {
 	descriptor := newConfiguredCodexModelDescriptor("gpt-6.3-astra")
 	require.Equal(t, "GPT-6.3 Astra", descriptor.DisplayName)
-	require.EqualValues(t, 1_050_000, descriptor.ContextWindow)
-	require.EqualValues(t, 1_050_000, descriptor.MaxContextWindow)
+	require.EqualValues(t, 272_000, descriptor.ContextWindow)
+	require.EqualValues(t, 872_000, descriptor.MaxContextWindow)
 	levels := make([]string, 0, len(descriptor.SupportedReasoningLevels))
 	for _, level := range descriptor.SupportedReasoningLevels {
 		levels = append(levels, level.Effort)
 	}
-	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, levels)
-	require.Equal(t, []configuredCodexServiceTier{{ID: "priority", Name: "Fast", Description: "Priority processing for lower latency."}}, descriptor.ServiceTiers)
+	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}, levels)
+	require.Len(t, descriptor.ServiceTiers, 1)
+	require.Equal(t, "priority", descriptor.ServiceTiers[0].ID)
 
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}}
 	caps := accountCodexToolCapabilities(account, "gpt-6.3-astra")

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -76,8 +77,7 @@ func ApplyAPIKeyOpenAIReasoningEffortPolicy(body []byte, forced, maxEffort strin
 	if forced == "" {
 		return ApplyOpenAIReasoningEffortPolicy(body, maxEffort, mappings, overLimit, requestModels...)
 	}
-	view := openAIRequestPayloadView(body)
-	payload := []byte(view.Raw)
+	view, payload := openAIRequestPayload(body)
 	path := "reasoning.effort"
 	if view.Get("messages").Exists() {
 		path = "reasoning_effort"
@@ -85,6 +85,20 @@ func ApplyAPIKeyOpenAIReasoningEffortPolicy(body []byte, forced, maxEffort strin
 	updated, err := setAPIKeyCanonicalJSONField(payload, strings.Split(path, "."), forced)
 	if err != nil {
 		return body, false, err
+	}
+	// The key preference also replaces the active session update. Leave
+	// earlier entries and unrelated experimental options byte-for-byte intact.
+	if hasPersistentReasoning(updated) {
+		updated, err = setFixedResponsesEffort(updated, "", forced)
+		if err != nil {
+			return body, false, err
+		}
+	}
+	if idx, _ := activeResponsesUpdate(updated, true); idx >= 0 {
+		updated, err = setFixedResponsesEffort(updated, fmt.Sprintf("input.%d.", idx), forced)
+		if err != nil {
+			return body, false, err
+		}
 	}
 	// Some compatibility clients send both forms. Normalize every present
 	// effort field so a later adapter cannot recover the client's old value.
@@ -101,9 +115,8 @@ func ApplyAPIKeyOpenAIReasoningEffortPolicy(body []byte, forced, maxEffort strin
 	} else if changed {
 		updated = capped
 	}
-	root := gjson.ParseBytes(body)
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(root.Get("type").String())), "response.") && root.Get("response").IsObject() {
-		updated, err = sjson.SetBytes(body, "response", json.RawMessage(updated))
+	if len(payload) != len(body) {
+		updated, err = sjson.SetRawBytes(body, "response", updated)
 		if err != nil {
 			return body, false, err
 		}

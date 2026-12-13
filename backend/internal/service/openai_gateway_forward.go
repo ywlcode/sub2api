@@ -93,8 +93,15 @@ func prismBrowserResponsesURL(baseURL string) string {
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (result *OpenAIForwardResult, resultErr error) {
 	ctx, shadow := s.beginPromptCacheShadow(ctx, c, account)
 	defer func() { shadow.finish(result, resultErr) }()
+	// The verified replay projection can cap an active configuration_update
+	// before Forward reaches the ordinary effort extractor. Retain the original
+	// request label for aliases resolved only by this account.
+	clientBody := body
 	preparedCtx, preparedBody, prepareErr := s.prepareOpenAIAgentNativeReplay(ctx, account, body, GetOpenAIClientTransport(c) != OpenAIClientTransportWS)
 	if prepareErr != nil {
+		if IsReasoningEffortPolicyDenied(prepareErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, prepareErr)
+		}
 		return nil, prepareErr
 	}
 	ctx, body = preparedCtx, preparedBody
@@ -181,6 +188,34 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if shouldForwardOpenAIResponsesViaChatCompletions(account, body) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
+	if account.IsOpenAI() {
+		requested := gjson.GetBytes(body, "model").String()
+		compact := isOpenAIResponsesCompactPath(c) && !shouldForwardOpenAIResponsesViaRawChatCompletions(account)
+		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
+		if compact {
+			if fallback := s.resolveOpenAICompactFallbackModel(account, requested); fallback != "" {
+				model = fallback
+			}
+		}
+		if openai.GPT63ModelID(model) != "" && RequestedReasoningEffortFromContext(ctx) == nil && astraResponsesEffort(clientBody, model) == "persistent" {
+			defer func() {
+				if result != nil && result.RequestedReasoningEffort == nil {
+					result.RequestedReasoningEffort = optionalTrimmedStringPtr("persistent")
+				}
+			}()
+		}
+		normalized, err := normalizeGPT63ResponsesRequest(body, model)
+		if err != nil {
+			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+				MarkResponseCommitted(c)
+				writeOpenAICompactSSEFailureMessage(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			} else {
+				writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			}
+			return nil, err
+		}
+		body = normalized
+	}
 	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
 	if filterErr != nil {
 		return nil, filterErr
@@ -193,6 +228,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	var projectionErr error
 	ctx, body, projectionErr = s.prepareOpenAI409HTTPProjection(ctx, c, account, body)
 	if projectionErr != nil {
+		if IsReasoningEffortPolicyDenied(projectionErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, projectionErr)
+		}
 		return nil, projectionErr
 	}
 	if projected := openAIAgentRecoveryFromContext(ctx); projected != openAIAgentRecoveryFromContext(c.Request.Context()) {
@@ -548,7 +586,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 		}
 		// 透传分支只需要轻量提取字段，避免热路径全量 Unmarshal。
-		mappedModel := account.GetMappedModel(reqModel)
+		mappedModel := resolveOpenAIAccountUpstreamModelForRequest(account, reqModel, isOpenAIResponsesCompactPath(c))
 		reasoningEffort := extractOpenAIReasoningEffortFromBody(body, mappedModel)
 		// 国产模型默认 effort 补充：也要用 mappedModel 判定是否是 passback-required 上游。
 		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, mappedModel)
@@ -1027,6 +1065,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			requestView = newOpenAIRequestView(body)
 		}
+	}
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+		}
+		return nil, policyErr
+	} else if changed {
+		body = cappedBody
+		requestView = newOpenAIRequestView(body)
+		reqBody = nil
 	}
 	// Run after orphan-output filtering and all request-map rebuilds so a
 	// compaction trigger cannot remain ahead of surviving history items.

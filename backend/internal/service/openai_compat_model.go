@@ -9,6 +9,10 @@ import (
 
 func NormalizeOpenAICompatRequestedModel(model string) string {
 	if base := openai.GPT63ModelID(model); base != "" {
+		canonical := openai.CanonicalizeOpenAIModelAliasSpelling(model)
+		if suffix, ok := strings.CutPrefix(canonical, base+"-"); ok && !isOpenAICompatReasoningEffort(suffix) && suffix != "openai-compact" {
+			return canonical
+		}
 		return base
 	}
 	if base := openai.GPT62ModelID(model); base != "" {

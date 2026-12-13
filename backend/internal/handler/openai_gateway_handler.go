@@ -3799,7 +3799,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			zap.Int("candidate_count", scheduleDecision.CandidateCount),
 		)
 
-		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, _ := openAIReasoningEffortPolicyForRequest(c, apiKey)
+		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, policySet := openAIReasoningEffortPolicyForRequest(c, apiKey)
+		if !policySet && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && account.Platform == service.PlatformOpenAI {
+			maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit = apiKey.Group.MaxReasoningEffort, apiKey.Group.ReasoningEffortMappings, apiKey.Group.MaxReasoningEffortOverLimit
+		}
 		forcedReasoningEffort := ""
 		if effectiveAPIKeyPlatform(c, apiKey) == service.PlatformOpenAI {
 			forcedReasoningEffort = apiKey.ReasoningEffort

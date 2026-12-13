@@ -83,6 +83,11 @@ var instructionsGPT55 string
 //go:embed instructions_gpt6_astra.txt
 var instructionsGPT6Astra string
 
+// Codex descriptor from openai/codex rust-v0.177.3.
+//
+//go:embed codex_gpt63_astra.json
+var CodexGPT63AstraMetadata []byte
+
 // GPT-6.2 descriptors from the 2026-11-17 Codex models response, client 0.169.0.
 //
 //go:embed codex_gpt62_sol.json
@@ -174,9 +179,7 @@ func CodexBaseInstructionsForModel(model string) string {
 	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
 	switch {
 	case GPT63ModelID(canonical) != "":
-		if v := strings.TrimSpace(instructionsGPT6Astra); v != "" {
-			return instructionsGPT6Astra
-		}
+		return codexInstructionsTemplate(CodexGPT63AstraMetadata)
 	case GPT62ModelID(canonical) == "gpt-6.2-sol":
 		return codexInstructionsTemplate(CodexGPT62SolMetadata)
 	case GPT62ModelID(canonical) == "gpt-6.2-astra":
@@ -364,11 +367,11 @@ func ValidateGPT61ReasoningEffort(model, effort string) error {
 	return ValidateGPT61TerraReasoningEffort(model, effort)
 }
 
-// ValidateGPT63ReasoningEffort rejects disabled and minimal reasoning on
+// ValidateGPT63ReasoningEffort rejects unsupported raw API levels on
 // GPT-6.3 Astra. Its published fixed scale starts at low and ends at max.
 func ValidateGPT63ReasoningEffort(model, effort string) error {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "none", "minimal":
+	case "none", "minimal", "ultra", "persistent":
 		if base := GPT63ModelID(model); base != "" {
 			return fmt.Errorf("%s does not support reasoning effort %q; use low, medium, high, xhigh or max", base, effort)
 		}

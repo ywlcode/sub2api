@@ -419,8 +419,25 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 
-	// 4b. Apply OpenAI fast policy (may filter service_tier or block the request).
-	responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
+	// 4b. Apply post-mapping GPT-6.3 Persistent ceiling, sampling cleanup, and OpenAI fast policy.
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, responsesBody); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
+		}
+		return nil, policyErr
+	} else if changed {
+		responsesBody = cappedBody
+	}
+	if openai.GPT63ModelID(upstreamModel) != "" {
+		responsesBody, err = normalizeGPT63ResponsesRequest(responsesBody, upstreamModel)
+		if err != nil {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+	} else {
+		responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -531,7 +548,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 
 	// 9. Handle normal response
 	meta := convertedBillingRequest{serviceTier: resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody))}
-	if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
+	if openai.GPT63ModelID(upstreamModel) != "" {
+		meta.reasoningEffort = extractOpenAIReasoningEffortFromBody(responsesBody, upstreamModel)
+	} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
 		meta.reasoningEffort = &responsesReq.Reasoning.Effort
 	}
 	var handleErr error

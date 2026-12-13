@@ -728,6 +728,11 @@ func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Contex
 	if err != nil {
 		return ctx, body, err
 	}
+	model := resolveOpenAIAccountUpstreamModelForRequest(account, gjson.GetBytes(clean, "model").String(), false)
+	clean, _, err = enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, model, clean)
+	if err != nil {
+		return ctx, nil, err
+	}
 	snapshot := *r
 	snapshot.inputDigest = openAIAgentRecoveryInputDigest(clean)
 	snapshot.replayControlsDigest = openAI409ControlsDigest(clean)

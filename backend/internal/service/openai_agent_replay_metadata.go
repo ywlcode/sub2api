@@ -59,6 +59,13 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentNativeReplay(ctx context.Contex
 	if err != nil {
 		return ctx, nil, err
 	}
+	// A channel/account alias may first resolve to Astra here. Apply only
+	// the final ceiling to the verified source before freezing the native input.
+	model := resolveOpenAIAccountUpstreamModelForRequest(account, gjson.GetBytes(body, "model").String(), false)
+	projected, _, err = enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, model, projected)
+	if err != nil {
+		return ctx, nil, err
+	}
 	next, err := sjson.SetRawBytes(body, "input", []byte(gjson.GetBytes(projected, "input").Raw))
 	if err != nil {
 		return ctx, nil, err

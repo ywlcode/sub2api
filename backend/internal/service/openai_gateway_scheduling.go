@@ -79,14 +79,20 @@ func explicitOpenAISessionID(c *gin.Context, body []byte) string {
 // leaving ordinary HTTP objects untouched even when they contain a response
 // field for another purpose.
 func openAIRequestPayloadView(body []byte) gjson.Result {
+	view, _ := openAIRequestPayload(body)
+	return view
+}
+
+// Return a slice of the original request rather than copying long histories.
+func openAIRequestPayload(body []byte) (gjson.Result, []byte) {
 	root := parseRawJSONView(body)
 	eventType := strings.ToLower(strings.TrimSpace(root.Get("type").String()))
 	if strings.HasPrefix(eventType, "response.") {
 		if response := root.Get("response"); response.Exists() && response.IsObject() {
-			return response
+			return response, body[response.Index : response.Index+len(response.Raw)]
 		}
 	}
-	return root
+	return root, body
 }
 
 // explicitOpenAIRequestSessionID extends the common OpenAI session signals
