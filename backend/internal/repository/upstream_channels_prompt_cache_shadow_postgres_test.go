@@ -49,7 +49,7 @@ INSERT INTO accounts(id,name,platform,type) VALUES
 UPDATE accounts SET deleted_at=CURRENT_TIMESTAMP WHERE id=3;
 UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 	require.NoError(t, err)
-	for _, filename := range []string{"312_upstream_channel_entities.sql", "396_upstream_channel_prompt_cache_shadow.sql", "397_upstream_channel_prompt_cache_billing_mode.sql"} {
+	for _, filename := range []string{"312_upstream_channel_entities.sql", "396_upstream_channel_prompt_cache_shadow.sql", "397_upstream_channel_prompt_cache_billing_mode.sql", "402_upstream_channel_prompt_cache_client_policy.sql"} {
 		content, err := migrations.FS.ReadFile(filename)
 		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, strings.ReplaceAll(string(content), "CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE IF NOT EXISTS"))
@@ -99,17 +99,21 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 	defaultChannel := create("default", nil)
 	require.False(t, defaultChannel.PromptCacheShadowEnabled)
 	require.Equal(t, "upstream", defaultChannel.PromptCacheBillingMode)
+	require.Equal(t, service.DefaultPromptCacheClientPolicy(), defaultChannel.PromptCacheClientPolicy)
 	require.EqualValues(t, 1, defaultChannel.Revision)
 	defaultChannel = update(defaultChannel, nil)
 	require.False(t, defaultChannel.PromptCacheShadowEnabled)
 	a, b, off := create("enabled-a", &enabled), create("enabled-b", &enabled), create("disabled", &disabled)
+	custom := &service.PromptCacheClientPolicy{Mode: "whitelist", Blacklist: []string{}, Whitelist: []string{"codex", "pi"}}
 	off, err = repo.UpdateUpstreamChannel(ctx, off.ID, service.UpstreamChannelMutation{
 		Name: off.Name, Revision: &off.Revision, Confirm: true, PromptCacheBillingMode: new("max_cache"),
+		PromptCacheClientPolicy: custom,
 	})
 	require.NoError(t, err)
 	require.Equal(t, "max_cache", off.PromptCacheBillingMode)
 	off = update(off, nil)
 	require.Equal(t, "max_cache", off.PromptCacheBillingMode, "old clients can still edit a max channel")
+	require.Equal(t, custom, off.PromptCacheClientPolicy, "legacy updates preserve both saved lists")
 	require.True(t, a.PromptCacheShadowEnabled)
 	require.True(t, b.PromptCacheShadowEnabled)
 	require.False(t, off.PromptCacheShadowEnabled)
@@ -137,6 +141,7 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 		require.Equal(t, item.ID == a.ID || item.ID == b.ID, item.PromptCacheShadowEnabled)
 		if item.ID == off.ID {
 			require.Equal(t, "max_cache", item.PromptCacheBillingMode)
+			require.Equal(t, custom, item.PromptCacheClientPolicy)
 		} else {
 			require.Equal(t, "upstream", item.PromptCacheBillingMode)
 		}
@@ -163,6 +168,7 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 				require.Equal(t, current.Revision, binding.Channel.Revision)
 				require.Equal(t, current.PromptCacheShadowEnabled, binding.Channel.PromptCacheShadowEnabled)
 				require.Equal(t, current.PromptCacheBillingMode, binding.Channel.PromptCacheBillingMode)
+				require.Equal(t, current.PromptCacheClientPolicy, binding.Channel.PromptCacheClientPolicy)
 			}
 		}
 		return out
@@ -177,7 +183,7 @@ UPDATE accounts SET status='disabled',schedulable=false WHERE id=10`)
 	account := func(id, channelID int64) service.UpstreamChannelPromptCacheShadowAccount {
 		t.Helper()
 		c := get(channelID)
-		return service.UpstreamChannelPromptCacheShadowAccount{AccountID: id, ChannelID: channelID, Observe: c.PromptCacheShadowEnabled, Mode: c.PromptCacheBillingMode, Revision: c.Revision}
+		return service.UpstreamChannelPromptCacheShadowAccount{AccountID: id, ChannelID: channelID, Observe: c.PromptCacheShadowEnabled, Mode: c.PromptCacheBillingMode, Revision: c.Revision, ClientPolicy: c.PromptCacheClientPolicy}
 	}
 	assertAccounts()
 	// Deleted accounts retain analytics ownership, but are excluded from shadow

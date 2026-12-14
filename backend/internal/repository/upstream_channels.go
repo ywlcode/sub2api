@@ -10,13 +10,42 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const upstreamChannelColumns = `c.id,c.code,c.name,c.remark,c.revision,(SELECT count(*) FROM upstream_channel_bindings b WHERE b.channel_id=c.id),c.prompt_cache_shadow_enabled,c.prompt_cache_billing_mode`
+const upstreamChannelColumns = `c.id,c.code,c.name,c.remark,c.revision,(SELECT count(*) FROM upstream_channel_bindings b WHERE b.channel_id=c.id),c.prompt_cache_shadow_enabled,c.prompt_cache_billing_mode,c.prompt_cache_client_policy`
+
+func marshalPromptCacheClientPolicy(policy *service.PromptCacheClientPolicy) (*string, error) {
+	if policy == nil {
+		// SQL NULL preserves a policy omitted by an older client on update.
+		return nil, nil
+	}
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		return nil, err
+	}
+	return new(string(raw)), nil
+}
+
+func decodePromptCacheClientPolicy(raw []byte) (*service.PromptCacheClientPolicy, error) {
+	var policy service.PromptCacheClientPolicy
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		return nil, err
+	}
+	if err := policy.Normalize(); err != nil {
+		return nil, err
+	}
+	return &policy, nil
+}
 
 func scanUpstreamChannel(row interface{ Scan(...any) error }) (*service.UpstreamChannel, error) {
 	c := &service.UpstreamChannel{}
-	if err := row.Scan(&c.ID, &c.Code, &c.Name, &c.Remark, &c.Revision, &c.Members, &c.PromptCacheShadowEnabled, &c.PromptCacheBillingMode); err != nil {
+	var raw []byte
+	if err := row.Scan(&c.ID, &c.Code, &c.Name, &c.Remark, &c.Revision, &c.Members, &c.PromptCacheShadowEnabled, &c.PromptCacheBillingMode, &raw); err != nil {
 		return nil, err
 	}
+	policy, err := decodePromptCacheClientPolicy(raw)
+	if err != nil {
+		return nil, err
+	}
+	c.PromptCacheClientPolicy = policy
 	return c, nil
 }
 func (r *channelRepository) GetUpstreamChannel(ctx context.Context, id int64) (*service.UpstreamChannel, error) {
@@ -66,10 +95,14 @@ func (r *channelRepository) CreateUpstreamChannel(ctx context.Context, m service
 		return nil, e
 	}
 	enabled := m.PromptCacheShadowEnabled != nil && *m.PromptCacheShadowEnabled
+	policy, err := marshalPromptCacheClientPolicy(m.PromptCacheClientPolicy)
+	if err != nil {
+		return nil, err
+	}
 	c, e := scanUpstreamChannel(r.db.QueryRowContext(ctx, `
-		INSERT INTO upstream_channels AS c(code,name,remark,prompt_cache_shadow_enabled,prompt_cache_billing_mode)
-		VALUES($1,$2,$3,$4,COALESCE($5,'upstream')) RETURNING `+upstreamChannelColumns,
-		m.Code, m.Name, m.Remark, enabled, m.PromptCacheBillingMode))
+		INSERT INTO upstream_channels AS c(code,name,remark,prompt_cache_shadow_enabled,prompt_cache_billing_mode,prompt_cache_client_policy)
+		VALUES($1,$2,$3,$4,COALESCE($5,'upstream'),$6::jsonb) RETURNING `+upstreamChannelColumns,
+		m.Code, m.Name, m.Remark, enabled, m.PromptCacheBillingMode, policy))
 	if isUniqueViolation(e) {
 		return nil, service.ErrUpstreamChannelConflict
 	}
@@ -82,13 +115,18 @@ func (r *channelRepository) UpdateUpstreamChannel(ctx context.Context, id int64,
 	if e := service.ValidateUpstreamChannelMutation(&m, false); e != nil {
 		return nil, e
 	}
+	policy, err := marshalPromptCacheClientPolicy(m.PromptCacheClientPolicy)
+	if err != nil {
+		return nil, err
+	}
 	c, e := scanUpstreamChannel(r.db.QueryRowContext(ctx, `
 		UPDATE upstream_channels AS c SET name=$2,remark=$3,
 			prompt_cache_shadow_enabled=COALESCE($6,prompt_cache_shadow_enabled),
 			prompt_cache_billing_mode=COALESCE($7,prompt_cache_billing_mode),
+			prompt_cache_client_policy=COALESCE($8::jsonb,prompt_cache_client_policy),
 			revision=revision+1,updated_at=CURRENT_TIMESTAMP
 		WHERE id=$1 AND revision=$4 AND ($5='' OR code=$5) RETURNING `+upstreamChannelColumns,
-		id, m.Name, m.Remark, *m.Revision, m.Code, m.PromptCacheShadowEnabled, m.PromptCacheBillingMode))
+		id, m.Name, m.Remark, *m.Revision, m.Code, m.PromptCacheShadowEnabled, m.PromptCacheBillingMode, policy))
 	if e == sql.ErrNoRows || isUniqueViolation(e) {
 		return nil, service.ErrUpstreamChannelConflict
 	}
@@ -144,7 +182,7 @@ func readUpstreamChannelBindings(ctx context.Context, q sqlQueryer, ids []int64)
 	}
 	rows, e := q.QueryContext(ctx, `SELECT a.id,a.name,a.deleted_at IS NOT NULL,COALESCE(b.channel_id,0),COALESCE(b.revision,0),
 		COALESCE(c.code,''),COALESCE(c.name,''),COALESCE(c.remark,''),COALESCE(c.revision,0),
-		COALESCE(c.prompt_cache_shadow_enabled,false),COALESCE(c.prompt_cache_billing_mode,'upstream')
+		COALESCE(c.prompt_cache_shadow_enabled,false),COALESCE(c.prompt_cache_billing_mode,'upstream'),c.prompt_cache_client_policy
 		FROM accounts a LEFT JOIN upstream_channel_bindings b ON b.account_id=a.id LEFT JOIN upstream_channels c ON c.id=b.channel_id
 		WHERE a.id IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint) ORDER BY a.id`, string(raw))
 	if e != nil {
@@ -155,10 +193,15 @@ func readUpstreamChannelBindings(ctx context.Context, q sqlQueryer, ids []int64)
 	for rows.Next() {
 		var b service.UpstreamChannelBinding
 		var c service.UpstreamChannel
-		if e = rows.Scan(&b.AccountID, &b.AccountName, &b.Deleted, &b.ChannelID, &b.Revision, &c.Code, &c.Name, &c.Remark, &c.Revision, &c.PromptCacheShadowEnabled, &c.PromptCacheBillingMode); e != nil {
+		var policy []byte
+		if e = rows.Scan(&b.AccountID, &b.AccountName, &b.Deleted, &b.ChannelID, &b.Revision, &c.Code, &c.Name, &c.Remark, &c.Revision, &c.PromptCacheShadowEnabled, &c.PromptCacheBillingMode, &policy); e != nil {
 			return nil, e
 		}
 		if b.ChannelID > 0 {
+			c.PromptCacheClientPolicy, e = decodePromptCacheClientPolicy(policy)
+			if e != nil {
+				return nil, e
+			}
 			c.ID = b.ChannelID
 			b.Channel = &c
 		}
@@ -264,9 +307,9 @@ func (r *channelRepository) UpstreamChannelMembers(ctx context.Context, id int64
 }
 
 // ListPromptCacheShadowAccounts loads the bound OpenAI accounts and channel
-// revisions together so an attempt sees both settings from the same DB snapshot.
+// revisions together so an attempt sees all settings from the same DB snapshot.
 func (r *channelRepository) ListPromptCacheShadowAccounts(ctx context.Context) ([]service.UpstreamChannelPromptCacheShadowAccount, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT b.account_id,b.channel_id,c.prompt_cache_shadow_enabled,c.prompt_cache_billing_mode,c.revision
+	rows, err := r.db.QueryContext(ctx, `SELECT b.account_id,b.channel_id,c.prompt_cache_shadow_enabled,c.prompt_cache_billing_mode,c.revision,c.prompt_cache_client_policy
 		FROM upstream_channel_bindings b JOIN upstream_channels c ON c.id=b.channel_id JOIN accounts a ON a.id=b.account_id
 		WHERE a.deleted_at IS NULL AND a.platform=$1 ORDER BY b.account_id`, service.PlatformOpenAI)
 	if err != nil {
@@ -274,11 +317,20 @@ func (r *channelRepository) ListPromptCacheShadowAccounts(ctx context.Context) (
 	}
 	defer func() { _ = rows.Close() }()
 	out := []service.UpstreamChannelPromptCacheShadowAccount{}
+	policies := make(map[int64]*service.PromptCacheClientPolicy)
 	for rows.Next() {
 		var account service.UpstreamChannelPromptCacheShadowAccount
-		if err := rows.Scan(&account.AccountID, &account.ChannelID, &account.Observe, &account.Mode, &account.Revision); err != nil {
+		var raw []byte
+		if err := rows.Scan(&account.AccountID, &account.ChannelID, &account.Observe, &account.Mode, &account.Revision, &raw); err != nil {
 			return nil, err
 		}
+		if policies[account.ChannelID] == nil {
+			policies[account.ChannelID], err = decodePromptCacheClientPolicy(raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+		account.ClientPolicy = policies[account.ChannelID]
 		out = append(out, account)
 	}
 	if err := rows.Err(); err != nil {

@@ -36,7 +36,7 @@ func TestUpstreamChannelBillingAdminPostgres(t *testing.T) {
 		SET search_path TO pg_temp;
 		INSERT INTO accounts VALUES(1,'Test','openai',NULL)`)
 	require.NoError(t, err)
-	for _, file := range []string{"312_upstream_channel_entities.sql", "396_upstream_channel_prompt_cache_shadow.sql", "397_upstream_channel_prompt_cache_billing_mode.sql"} {
+	for _, file := range []string{"312_upstream_channel_entities.sql", "396_upstream_channel_prompt_cache_shadow.sql", "397_upstream_channel_prompt_cache_billing_mode.sql", "402_upstream_channel_prompt_cache_client_policy.sql"} {
 		migration, err := migrations.FS.ReadFile(file)
 		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, strings.ReplaceAll(string(migration), "CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE IF NOT EXISTS"))
@@ -69,6 +69,8 @@ func TestUpstreamChannelBillingAdminPostgres(t *testing.T) {
 	maxChannel := write("POST", "/upstream-channels", `{"code":"max","name":"Max","prompt_cache_billing_mode":"max_cache","confirm":true}`, 200)
 	maxID := maxChannel.Get("id").Int()
 	require.Positive(t, maxID)
+	require.Equal(t, "blacklist", maxChannel.Get("prompt_cache_client_policy.mode").String())
+	require.Equal(t, "codex", maxChannel.Get("prompt_cache_client_policy.whitelist.0").String())
 	initial := write("PUT", "/upstream-channel-bindings", fmt.Sprintf(`{"channel_id":%d,"bindings":[{"account_id":1,"channel_id":0,"revision":0}],"confirm":true}`, maxID), 200).Get("items.0")
 	checkPolicy(maxID, initial.Get("channel.revision").Int(), false, "max_cache")
 	require.Zero(t, svc.PromptCacheShadowChannelForAccount(ctx, 1))

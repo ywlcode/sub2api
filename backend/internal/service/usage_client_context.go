@@ -40,7 +40,9 @@ func NormalizeUsageClientContext(in *UsageClientContext) *UsageClientContext {
 	for _, field := range []*string{&out.SessionID, &out.ThreadID, &out.ParentThreadID, &out.AgentID, &out.ParentAgentID, &out.AgentType, &out.TurnID} {
 		*field = usageContextValue(*field)
 	}
-	out.Client = usageContextEnum(out.Client, "codex", "claude_code", "opencode", "dsh")
+	if UsageClientLabel(out.Client) == "" {
+		out.Client = ""
+	}
 	out.AgentRole = usageContextEnum(out.AgentRole, "main", "subagent")
 	out.RequestKind = usageContextEnum(out.RequestKind, "turn", "compaction", "auxiliary", "workflow", "prewarm", "memory")
 	out.IdentityStatus = usageContextEnum(out.IdentityStatus, "conflict", "invalid")
@@ -206,16 +208,16 @@ func ExtractUsageClientContext(c *gin.Context, body []byte) *UsageClientContext 
 	if c.Request.URL != nil && strings.HasSuffix(c.Request.URL.Path, "/responses/compact") {
 		out.RequestKind = "compaction"
 	}
-	ua := strings.ToLower(c.GetHeader("User-Agent"))
-	switch {
-	case strings.Contains(ua, "codex") || subagent != "" || out.ParentThreadID != "":
-		out.Client = "codex"
-	case strings.Contains(ua, "claude-cli") || strings.Contains(ua, "claude-code") || c.GetHeader("x-claude-code-session-id") != "" || out.AgentID != "" || get("class") != "":
-		out.Client = "claude_code"
-	case strings.Contains(ua, "opencode"):
-		out.Client = "opencode"
-	case strings.Contains(ua, "deepseek-harness") || strings.HasPrefix(ua, "dsh/"):
-		out.Client = "dsh"
+	out.Client = UsageClientFromUserAgent(c.GetHeader("User-Agent"))
+	// A transport library can carry more specific application metadata.
+	switch out.Client {
+	case "", "go_http_client", "python_httpx", "openai_sdk":
+		switch {
+		case subagent != "" || out.ParentThreadID != "":
+			out.Client = "codex"
+		case c.GetHeader("x-claude-code-session-id") != "" || out.AgentID != "" || get("class") != "":
+			out.Client = "claude_code"
+		}
 	}
 	return NormalizeUsageClientContext(out)
 }

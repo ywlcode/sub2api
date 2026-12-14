@@ -188,6 +188,26 @@ func TestUsageRecordsPreserveCustomerEvidenceAndSecondaryAttribution(t *testing.
 	}
 }
 
+func TestUsageRecordsClientAttribution(t *testing.T) {
+	for _, tc := range []struct{ ua, label string }{
+		{"ZCode/4.0.0 (Linux)", "ZCode"},
+		{"hapi/0.167.0", "HAPI"},
+		{"pi/0.5", "Pi"},
+		{"orca_desktop/2", "Orca"},
+		{"CLIProxyAPI/6", "CPA"},
+		{"codex_vscode/0.125", "Codex"},
+		{"happy-pie/1", "Unknown client"},
+	} {
+		row := usageRecord{UserAgent: &tc.ua}
+		_, source := usageCSVAttribution(row, false)
+		require.Equal(t, tc.label+" · Unidentified", source, tc.ua)
+	}
+	ua := "Go-http-client/2.0"
+	row := usageRecord{UserAgent: &ua, ClientContext: &service.UsageClientContext{Client: "zcode", AgentRole: "subagent"}}
+	_, source := usageCSVAttribution(row, true)
+	require.Equal(t, "ZCode · 子代理", source)
+}
+
 func TestUsageRecordsPagesAndVisibility(t *testing.T) {
 	start := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
 	stamp := start.Add(time.Minute + 123456*time.Microsecond)

@@ -19,6 +19,19 @@ export default {
   "cacheBillingUnavailable": "服务器尚未确认此处可编辑计费策略。其他渠道设置仍可保存。",
   "cacheBillingHint": "对于符合条件的 OpenAI 文本请求，选择“取较大缓存量”后，若能可靠比较，则取上游与模拟缓存命中 token 数中的较大值向用户计费。其余情况按上游原始用量计费。此策略独立于模拟缓存日志开关。",
   "cacheBillingCurrent": "已保存的计费策略：{mode}",
+  "cacheClients": "Max 计费适用客户端",
+  "cacheClientModes": {
+    "all": "全部客户端",
+    "blacklist": "黑名单",
+    "whitelist": "白名单"
+  },
+  "cacheClientExclude": "以下客户端按上游缓存量计费",
+  "cacheClientInclude": "仅以下客户端使用 Max 计费",
+  "cacheClientHint": "按 User-Agent 产品名匹配，忽略大小写和版本号。每行一个或用逗号分隔。codex 涵盖桌面端、TUI、CLI 和 VS Code。",
+  "cacheClientEmptyWhitelist": "白名单为空，所有客户端均按上游缓存量计费。",
+  "cacheClientEmptyBlacklist": "黑名单为空，所有符合条件的客户端均使用 Max 计费。",
+  "cacheClientInvalid": "{mode}最多 64 项，每项请填写不超过 80 个字符的有效产品名。",
+  "cacheClientCurrent": "已保存的客户端范围为{mode}",
 
   "title": "上游渠道对象",
   "manage": "管理上游渠道",

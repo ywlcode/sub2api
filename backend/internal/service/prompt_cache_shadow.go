@@ -262,7 +262,7 @@ func (s *OpenAIGatewayService) beginPromptCacheShadow(ctx context.Context, c *gi
 	var observe bool
 	var mode string
 	if s.cfg != nil && !s.cfg.IsSecondary() && account != nil && account.Platform == PlatformOpenAI {
-		channelID, observe, mode, revision = s.channelService.PromptCachePolicyForAccount(ctx, account.ID)
+		channelID, observe, mode, revision = s.channelService.promptCachePolicyForRequest(ctx, c, account.ID)
 	}
 	var key *APIKey
 	if mode == PromptCacheBillingModeMaxCache && revision > 0 && c != nil {

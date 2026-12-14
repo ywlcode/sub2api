@@ -324,7 +324,7 @@ func (s *OpenAIGatewayService) beginRegionalMeter(ctx context.Context, c *gin.Co
 	r.CachePolicy, r.CacheOutputLimit = nil, 0
 	if verifier, ok := m.Ledger.(ledger.CacheBillingPreparer); ok && verifier.SupportsCacheBilling(ledger.CacheBillingEventVersion) &&
 		r.LeaseID == "" && !s.cfg.IsSecondary() && p.CacheRead <= p.Input {
-		id, _, mode, revision := s.channelService.PromptCachePolicyForAccount(ctx, account.ID)
+		id, _, mode, revision := s.channelService.promptCachePolicyForRequest(ctx, c, account.ID)
 		policy := ledger.CachePolicy{EventVersion: ledger.CacheBillingEventVersion, Version: ledger.CacheDecisionVersion, Policy: mode, ChannelID: id, ChannelRevision: revision, Algorithm: promptCacheShadowSimulationAlgorithm}
 		if policy.Valid() {
 			r.CachePolicy = &policy

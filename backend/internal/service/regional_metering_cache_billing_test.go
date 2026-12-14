@@ -57,15 +57,19 @@ func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
 		wire       string
 		read       int
 		chat       bool
+		userAgent  string
 	}{
-		{"primary v2", 2, false, nil, receipt, 1024, false},
-		{"unconfirmed prepare", 2, false, errors.New("lost ACK"), receipt, 2, false},
-		{"old verifier", 1, false, nil, receipt, 2, false},
-		{"remote lease", 2, true, nil, receipt, 2, false},
-		{"raw alias conflict", 2, false, nil, strings.Replace(receipt, `"total_tokens":1203`, `"total_tokens":1203,"cache_read_tokens":9`, 1), 2, false},
-		{"chat JSON", 2, false, nil, chatBody, 1024, true},
-		{"chat stream", 2, false, nil, chatStream, 1024, true},
-		{"chat stream with remote lease", 2, true, nil, chatStream, 2, true},
+		{"primary v2", 2, false, nil, receipt, 1024, false, ""},
+		{"unconfirmed prepare", 2, false, errors.New("lost ACK"), receipt, 2, false, ""},
+		{"old verifier", 1, false, nil, receipt, 2, false, ""},
+		{"remote lease", 2, true, nil, receipt, 2, false, ""},
+		{"raw alias conflict", 2, false, nil, strings.Replace(receipt, `"total_tokens":1203`, `"total_tokens":1203,"cache_read_tokens":9`, 1), 2, false, ""},
+		{"chat JSON", 2, false, nil, chatBody, 1024, true, ""},
+		{"chat stream", 2, false, nil, chatStream, 1024, true, ""},
+		{"chat stream with remote lease", 2, true, nil, chatStream, 2, true, ""},
+		{"excluded Responses", 2, false, nil, receipt, 2, false, "ZCode/5.1"},
+		{"excluded chat stream", 2, false, nil, chatStream, 2, true, "claude-cli/2.1"},
+		{"eligible chat stream", 2, false, nil, chatStream, 1024, true, "codex_vscode/0.163"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := &cacheMeterTestLedger{version: tc.version, prepareErr: tc.prepareErr}
@@ -98,8 +102,22 @@ func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
 			c.Set("api_key", &APIKey{ID: 4, UserID: 5})
+			if tc.userAgent != "" {
+				c.Request.Header.Set("User-Agent", tc.userAgent)
+				_, attempt := s.beginPromptCacheShadow(t.Context(), c, account)
+				require.Equal(t, tc.read == 1024, attempt != nil && attempt.billing != nil)
+				if attempt == nil {
+					ctx = t.Context()
+				} else {
+					// Keep the deterministic 1024-token prediction in the wire fixture.
+					defer attempt.finishForTest(t, nil, context.Canceled)
+				}
+			}
 			ctx, finish, err := s.beginRegionalMeter(ctx, c, account, body)
 			require.NoError(t, err)
+			if tc.userAgent != "" {
+				require.Equal(t, tc.read == 1024, l.hold.CachePolicy != nil)
+			}
 			c.Request = c.Request.WithContext(ctx)
 			require.NoError(t, regionalMeterBeforeSend(ctx))
 			response := newOpenAIRejectedFieldTestResponse(http.StatusOK, tc.wire)
@@ -147,7 +165,11 @@ func TestRegionalCacheBillingClientAndLedger(t *testing.T) {
 				require.Nil(t, l.event.CacheBilling)
 				require.Equal(t, 1, l.event.Usage.SchemaVersion)
 				require.EqualValues(t, 1_204_000, l.event.Usage.Charge)
-				require.False(t, result.CacheBilling.Applied)
+				if tc.userAgent != "" {
+					require.Nil(t, result.CacheBilling)
+				} else {
+					require.False(t, result.CacheBilling.Applied)
+				}
 				if tc.prepareErr != nil {
 					require.Equal(t, l.quote, l.rawAfterError)
 				} else {

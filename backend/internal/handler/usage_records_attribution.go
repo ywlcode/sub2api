@@ -1,6 +1,10 @@
 package handler
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
 
 // Match the existing user CSV's bounded client-declared attribution. These
 // labels are display metadata, never authorization or billing identities.
@@ -36,25 +40,15 @@ func usageCSVAttribution(row usageRecord, zh bool) (string, string) {
 		add("parentThread", context.ParentThreadID)
 		add("parentAgent", context.ParentAgentID)
 	}
-	clients := map[string]string{"codex": "Codex", "claude_code": "Claude Code", "opencode": "OpenCode", "dsh": "dsh"}
 	client := ""
 	if context != nil {
-		client = clients[context.Client]
+		client = service.UsageClientLabel(context.Client)
 	}
 	if client == "" {
-		ua := strings.ToLower(usageCSVString(row.UserAgent))
-		switch {
-		case strings.Contains(ua, "codex"):
-			client = clients["codex"]
-		case strings.Contains(ua, "claude-cli"), strings.Contains(ua, "claude-code"):
-			client = clients["claude_code"]
-		case strings.Contains(ua, "opencode"):
-			client = clients["opencode"]
-		case strings.Contains(ua, "deepseek-harness"), strings.HasPrefix(ua, "dsh/"):
-			client = clients["dsh"]
-		default:
-			client = labels["unknownClient"]
-		}
+		client = service.UsageClientLabel(service.UsageClientFromUserAgent(usageCSVString(row.UserAgent)))
+	}
+	if client == "" {
+		client = labels["unknownClient"]
 	}
 	var kinds []string
 	if context != nil {

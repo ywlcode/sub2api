@@ -27,14 +27,15 @@ func validPromptCacheBillingMode(mode string) bool {
 }
 
 type UpstreamChannel struct {
-	ID                       int64  `json:"id"`
-	Code                     string `json:"code"`
-	Name                     string `json:"name"`
-	Remark                   string `json:"remark"`
-	Revision                 int64  `json:"revision"`
-	Members                  int64  `json:"members"`
-	PromptCacheShadowEnabled bool   `json:"prompt_cache_shadow_enabled"`
-	PromptCacheBillingMode   string `json:"prompt_cache_billing_mode"`
+	ID                       int64                    `json:"id"`
+	Code                     string                   `json:"code"`
+	Name                     string                   `json:"name"`
+	Remark                   string                   `json:"remark"`
+	Revision                 int64                    `json:"revision"`
+	Members                  int64                    `json:"members"`
+	PromptCacheShadowEnabled bool                     `json:"prompt_cache_shadow_enabled"`
+	PromptCacheBillingMode   string                   `json:"prompt_cache_billing_mode"`
+	PromptCacheClientPolicy  *PromptCacheClientPolicy `json:"prompt_cache_client_policy,omitempty"`
 }
 type UpstreamChannelMutation struct {
 	Code     string `json:"code"`
@@ -42,9 +43,10 @@ type UpstreamChannelMutation struct {
 	Remark   string `json:"remark"`
 	Revision *int64 `json:"revision"`
 	Confirm  bool   `json:"confirm"`
-	// An older admin client may omit either setting on update.
-	PromptCacheShadowEnabled *bool   `json:"prompt_cache_shadow_enabled,omitempty"`
-	PromptCacheBillingMode   *string `json:"prompt_cache_billing_mode,omitempty"`
+	// Older admin clients may omit cache settings on update.
+	PromptCacheShadowEnabled *bool                    `json:"prompt_cache_shadow_enabled,omitempty"`
+	PromptCacheBillingMode   *string                  `json:"prompt_cache_billing_mode,omitempty"`
+	PromptCacheClientPolicy  *PromptCacheClientPolicy `json:"prompt_cache_client_policy,omitempty"`
 }
 type UpstreamChannelPage struct {
 	Items    []UpstreamChannel `json:"items"`
@@ -80,13 +82,14 @@ type UpstreamChannelRepository interface {
 	UpstreamChannelMembers(context.Context, int64, int, int) (*UpstreamChannelMembers, error)
 }
 
-// Both prompt-cache settings follow explicit upstream account ownership.
+// Prompt-cache settings follow explicit upstream account ownership.
 type UpstreamChannelPromptCacheShadowAccount struct {
-	AccountID int64
-	ChannelID int64
-	Observe   bool
-	Mode      string
-	Revision  int64
+	AccountID    int64
+	ChannelID    int64
+	Observe      bool
+	Mode         string
+	Revision     int64
+	ClientPolicy *PromptCacheClientPolicy
 }
 
 type UpstreamChannelPromptCacheShadowRepository interface {
@@ -103,6 +106,13 @@ func (s *ChannelService) UpstreamChannelRepository() (UpstreamChannelRepository,
 func ValidateUpstreamChannelMutation(m *UpstreamChannelMutation, create bool) error {
 	if m.PromptCacheBillingMode != nil && !validPromptCacheBillingMode(*m.PromptCacheBillingMode) {
 		return ErrUpstreamChannelValidation
+	}
+	if m.PromptCacheClientPolicy != nil {
+		if err := m.PromptCacheClientPolicy.Normalize(); err != nil {
+			return err
+		}
+	} else if create {
+		m.PromptCacheClientPolicy = DefaultPromptCacheClientPolicy()
 	}
 	m.Name = strings.TrimSpace(m.Name)
 	m.Remark = strings.TrimSpace(m.Remark)

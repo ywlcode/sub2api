@@ -19,6 +19,19 @@ export default {
   "cacheBillingUnavailable": "The server has not confirmed that this billing policy can be edited here. You can still save other channel settings.",
   "cacheBillingHint": "For eligible OpenAI text requests, “Use larger cache count” bills customers using the higher of the upstream and simulated cached-token counts when the comparison is reliable. Otherwise, billing uses the original upstream usage. This policy works with simulated cache logging on or off.",
   "cacheBillingCurrent": "Saved billing policy: {mode}",
+  "cacheClients": "Clients eligible for Max billing",
+  "cacheClientModes": {
+    "all": "All clients",
+    "blacklist": "Blocklist",
+    "whitelist": "Allowlist"
+  },
+  "cacheClientExclude": "Use upstream cache counts for these clients",
+  "cacheClientInclude": "Only these clients use Max billing",
+  "cacheClientHint": "User-Agent product names match across versions and ignore case. Separate names with commas or new lines. codex covers desktop, TUI, CLI and VS Code.",
+  "cacheClientEmptyWhitelist": "The allowlist is empty. All clients use upstream cache counts.",
+  "cacheClientEmptyBlacklist": "The blocklist is empty. All eligible clients use Max billing.",
+  "cacheClientInvalid": "{mode} accepts up to 64 valid product names of up to 80 characters each.",
+  "cacheClientCurrent": "Saved client scope is {mode}",
 
   "title": "Upstream channel entities",
   "manage": "Manage upstream channels",

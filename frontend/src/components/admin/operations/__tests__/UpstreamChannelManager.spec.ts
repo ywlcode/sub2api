@@ -300,6 +300,9 @@ it.each(['empty', 'legacy'])('keeps new channels off and omits the field when th
 const supportedChannel: UpstreamChannelDetail = {
  ...entity, prompt_cache_billing_supported: true, prompt_cache_billing_mode: 'max_cache'
 }
+const defaultClients = {
+ mode: 'blacklist' as const, blacklist: ['ZCode', 'claude', 'Go-http-client', 'python-httpx'], whitelist: ['codex']
+}
 const openManager = async () => {
  const wrapper = mount(UpstreamChannelManager, { props: { expanded: true } })
  await flushPromises()
@@ -318,14 +321,76 @@ it.each(['upstream', 'max_cache'] as const)('creates with %s using explicit supp
  await w.get('[data-testid="channel-code"]').setValue('test')
  await w.get('[data-testid="channel-name"]').setValue('Test')
  await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
- const created = { ...supportedChannel, code: 'test', name: 'Test', remark: '', revision: 1, prompt_cache_billing_mode: mode }
+ const created = { ...supportedChannel, code: 'test', name: 'Test', remark: '', revision: 1, prompt_cache_billing_mode: mode, prompt_cache_client_policy: defaultClients }
  vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(created)
  vi.mocked(getUpstreamChannel).mockResolvedValueOnce(created)
  await w.get('[data-testid="save-upstream-channel"]').trigger('click')
  await flushPromises()
- expect(saveUpstreamChannel).toHaveBeenCalledWith(0, { code: 'test', name: 'Test', remark: '', revision: 0, confirm: true, prompt_cache_billing_mode: mode })
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(0, { code: 'test', name: 'Test', remark: '', revision: 0, confirm: true, prompt_cache_billing_mode: mode, prompt_cache_client_policy: defaultClients })
  expect(getUpstreamChannel).toHaveBeenCalledWith(created.id)
  expect(w.emitted('changed')).toHaveLength(1)
+ w.unmount()
+})
+
+it('keeps independent client lists across modes, invalidates confirmation and saves an empty whitelist', async () => {
+ const channel = { ...supportedChannel, prompt_cache_client_policy: defaultClients }
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(channel)
+ const w = await openManager()
+ await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
+ await flushPromises()
+ const rules = () => w.get<HTMLTextAreaElement>('[data-testid="channel-client-list"]')
+ expect(w.get<HTMLInputElement>('[data-testid="channel-client-blacklist"]').element.checked).toBe(true)
+ expect(rules().element.value).toBe(defaultClients.blacklist.join('\n'))
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ await rules().setValue('ZCode/，claude\nzcode, Orca, @vendor/tool')
+ expect(w.get<HTMLInputElement>('[data-testid="confirm-channel-edit"]').element.checked).toBe(false)
+ await w.get('[data-testid="channel-client-all"]').setValue(true)
+ expect(w.find('[data-testid="channel-client-list"]').exists()).toBe(false)
+ await w.get('[data-testid="channel-client-whitelist"]').setValue(true)
+ expect(rules().element.value).toBe('codex')
+ await rules().setValue(' ')
+ expect(w.text()).toContain('upstreamEntities.cacheClientEmptyWhitelist')
+ const policy = { mode: 'whitelist' as const, blacklist: ['ZCode/', 'claude', 'Orca', '@vendor/tool'], whitelist: [] }
+ const normalized = { ...policy, blacklist: ['ZCode', 'claude', 'Orca', '@vendor/tool'] }
+ const savedChannel = { ...channel, revision: 4, prompt_cache_client_policy: normalized }
+ vi.mocked(saveUpstreamChannel).mockResolvedValueOnce(savedChannel)
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(savedChannel)
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(7, expect.objectContaining({ prompt_cache_client_policy: policy }))
+ expect(w.emitted('changed')).toHaveLength(1)
+ w.unmount()
+})
+
+it('rereads a concurrent whitelist change without dropping the edited blacklist, and verifies both on save', async () => {
+ const channel = { ...supportedChannel, prompt_cache_client_policy: defaultClients }
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(channel)
+ const w = await openManager()
+ await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
+ await flushPromises()
+ for (const invalid of ['bad*', 'ZCode/4.2.0', 'x'.repeat(81), Array.from({ length: 65 }, (_, i) => 'cli' + i).join(',')]) {
+  await w.get('[data-testid="channel-client-list"]').setValue(invalid)
+  await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+  expect(w.get<HTMLButtonElement>('[data-testid="save-upstream-channel"]').element.disabled).toBe(true)
+ }
+ await w.get('[data-testid="channel-client-list"]').setValue('HAPI')
+ const changed = { ...defaultClients, mode: 'whitelist' as const, whitelist: ['codex', 'pi'] }
+ const fresh = { ...channel, revision: 8, prompt_cache_client_policy: changed }
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce(fresh)
+ await w.findAll('button').find(button => button.text() === 'upstreamEntities.readLatest')!.trigger('click')
+ await flushPromises()
+ expect(w.get<HTMLTextAreaElement>('[data-testid="channel-client-list"]').element.value).toBe('codex\npi')
+ await w.get('[data-testid="channel-client-all"]').setValue(true)
+ const policy = { ...changed, mode: 'all' as const, blacklist: ['HAPI'] }
+ vi.mocked(saveUpstreamChannel).mockResolvedValueOnce({ ...fresh, prompt_cache_client_policy: policy })
+ vi.mocked(getUpstreamChannel).mockResolvedValueOnce({ ...fresh, prompt_cache_client_policy: { ...policy, whitelist: [] } })
+ await w.get('[data-testid="confirm-channel-edit"]').setValue(true)
+ await w.get('[data-testid="save-upstream-channel"]').trigger('click')
+ await flushPromises()
+ expect(saveUpstreamChannel).toHaveBeenCalledWith(7, expect.objectContaining({ revision: 8, prompt_cache_client_policy: policy }))
+ expect(w.emitted('changed')).toBeUndefined()
+ expect(w.get('[data-testid="channel-entity-error"]').text()).toBe('upstreamEntities.readbackFailed')
  w.unmount()
 })
 
@@ -345,6 +410,7 @@ it.each([
  await w.get('[data-testid="edit-upstream-channel"]').trigger('click')
  await flushPromises()
  expect(w.get<HTMLSelectElement>('[data-testid="channel-billing-mode"]').element.disabled).toBe(true)
+ expect(w.find('[data-testid="channel-client-policy"]').exists()).toBe(false)
  // A replica rejects the shadow switch too; other servers still accept it.
  const replica = _case === 'replica'
  expect(w.get<HTMLInputElement>('[data-testid="channel-shadow-enabled"]').element.disabled).toBe(replica)

@@ -99,8 +99,8 @@ func (h *ChannelHandler) MutateUpstreamChannel(c *gin.Context) {
 		upstreamChannelError(c, service.ErrUpstreamChannelValidation)
 		return
 	}
-	// Replicas never observe or bill prompt caches, so neither switch would take effect.
-	if (m.PromptCacheBillingMode != nil || m.PromptCacheShadowEnabled != nil) && !h.channelService.PromptCacheBillingSupported() {
+	// Replicas never observe or bill prompt caches.
+	if (m.PromptCacheBillingMode != nil || m.PromptCacheShadowEnabled != nil || m.PromptCacheClientPolicy != nil) && !h.channelService.PromptCacheBillingSupported() {
 		upstreamChannelError(c, service.ErrUpstreamChannelBillingUnsupported)
 		return
 	}

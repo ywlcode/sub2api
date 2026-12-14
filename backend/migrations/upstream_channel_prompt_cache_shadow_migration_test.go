@@ -161,3 +161,46 @@ func TestUpstreamChannelPromptCacheBillingMigrationPostgres(t *testing.T) {
 	}
 	check(2, 11, true, "max_cache")
 }
+
+func TestUpstreamChannelPromptCacheClientPolicyMigrationPostgres(t *testing.T) {
+	ctx, db := channelMigrationTestDB(t)
+	_, err := db.ExecContext(ctx, `CREATE TEMP TABLE upstream_channels(
+		id bigint PRIMARY KEY, revision bigint NOT NULL DEFAULT 1, updated_at timestamptz DEFAULT now(),
+		prompt_cache_billing_mode text NOT NULL DEFAULT 'upstream');
+		SET search_path TO pg_temp;
+		INSERT INTO upstream_channels(id,revision,prompt_cache_billing_mode) VALUES
+		(1,4,'upstream'),(2,9,'max_cache')`)
+	require.NoError(t, err)
+	migration, err := FS.ReadFile("402_upstream_channel_prompt_cache_client_policy.sql")
+	require.NoError(t, err)
+	apply := func() {
+		t.Helper()
+		_, err := db.ExecContext(ctx, string(migration))
+		require.NoError(t, err)
+	}
+	check := func(id, wantRevision int, wantPolicy string) {
+		t.Helper()
+		var revision int
+		var policy string
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT revision,prompt_cache_client_policy FROM upstream_channels WHERE id=$1`, id).Scan(&revision, &policy))
+		require.Equal(t, wantRevision, revision)
+		require.JSONEq(t, wantPolicy, policy)
+	}
+	const defaults = `{"mode":"blacklist","blacklist":["ZCode","claude","Go-http-client","python-httpx"],"whitelist":["codex"]}`
+	const custom = `{"mode":"all","blacklist":[],"whitelist":["codex","pi"]}`
+	apply()
+	check(1, 4, defaults)
+	check(2, 10, defaults)
+	_, err = db.ExecContext(ctx, `INSERT INTO upstream_channels(id) VALUES(3)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `UPDATE upstream_channels SET prompt_cache_client_policy=$1,revision=revision+1 WHERE id=2`, custom)
+	require.NoError(t, err)
+	apply()
+	check(2, 11, custom)
+	check(3, 1, defaults)
+	for _, invalid := range []any{nil, `null`, `{}`, `{"mode":"invalid","blacklist":[],"whitelist":[]}`, `{"mode":"all","blacklist":null,"whitelist":[]}`} {
+		_, err = db.ExecContext(ctx, `UPDATE upstream_channels SET prompt_cache_client_policy=$1 WHERE id=2`, invalid)
+		require.Error(t, err)
+	}
+	check(2, 11, custom)
+}

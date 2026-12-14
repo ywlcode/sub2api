@@ -2062,7 +2062,9 @@ export interface CustomerCostDetails {
 
 /** Optional client-declared attribution; absent on legacy requests and older secondary events. */
 export interface UsageClientContext {
-  client?: 'codex' | 'claude_code' | 'opencode' | 'dsh'
+  client?: 'codex' | 'claude_code' | 'opencode' | 'dsh' | 'zcode' | 'hapi' | 'pi' | 'orca' | 'cpa'
+    | 'cursor' | 'cline' | 'roo_code' | 'kilo_code' | 'windsurf' | 'aider' | 'gemini_cli' | 'qwen_code'
+    | 'workbuddy' | 'omp' | 't3' | 'litellm' | 'go_http_client' | 'python_httpx' | 'openai_sdk' | 'kimi_cli' | 'goose'
   session_id?: string
   thread_id?: string
   parent_thread_id?: string

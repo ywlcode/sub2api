@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -47,15 +49,37 @@ func (s *ChannelService) PromptCacheBillingSupported() bool {
 // max_cache requires prediction even when observe is false. A missing or expired
 // snapshot returns the upstream default immediately while one refresh runs.
 func (s *ChannelService) PromptCachePolicyForAccount(ctx context.Context, accountID int64) (channelID int64, observe bool, mode string, revision int64) {
+	a := s.promptCacheAccount(ctx, accountID)
+	return a.ChannelID, a.Observe, a.Mode, a.Revision
+}
+
+// Use the inbound User-Agent before upstream identity rewrites. Only billing
+// changes for excluded clients. Observation is an independent channel setting.
+func (s *ChannelService) promptCachePolicyForRequest(ctx context.Context, c *gin.Context, accountID int64) (channelID int64, observe bool, mode string, revision int64) {
+	a := s.promptCacheAccount(ctx, accountID)
+	if a.Mode == PromptCacheBillingModeMaxCache {
+		var ua string
+		if c != nil && c.Request != nil {
+			ua = c.Request.UserAgent()
+		}
+		if !a.ClientPolicy.allowsMax(ua) {
+			a.Mode = PromptCacheBillingModeUpstream
+		}
+	}
+	return a.ChannelID, a.Observe, a.Mode, a.Revision
+}
+
+func (s *ChannelService) promptCacheAccount(ctx context.Context, accountID int64) UpstreamChannelPromptCacheShadowAccount {
+	fallback := UpstreamChannelPromptCacheShadowAccount{Mode: PromptCacheBillingModeUpstream}
 	if s == nil || accountID < 1 || s.siteReplica.Load() {
-		return 0, false, PromptCacheBillingModeUpstream, 0
+		return fallback
 	}
 	p := &s.promptCacheShadowPolicy
 	if v := p.snapshot.Load(); v.fresh() {
 		if a, ok := v.accounts[accountID]; ok {
-			return a.ChannelID, a.Observe, a.Mode, a.Revision
+			return a
 		}
-		return 0, false, PromptCacheBillingModeUpstream, 0
+		return fallback
 	}
 	if r, ok := s.repo.(UpstreamChannelPromptCacheShadowRepository); ok && p.refreshMu.TryLock() {
 		// Claim the refresh before starting a goroutine so misses never queue.
@@ -64,7 +88,7 @@ func (s *ChannelService) PromptCachePolicyForAccount(ctx context.Context, accoun
 			p.refreshLocked(ctx, r)
 		}()
 	}
-	return 0, false, PromptCacheBillingModeUpstream, 0
+	return fallback
 }
 
 // PromptCacheShadowChannelForAccount serves callers that only log observations.
