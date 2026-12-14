@@ -26,6 +26,8 @@ SSH／SCP 按 [各站传输路径](DEV_YWLCODE.md#按-wi-fi-状态选择代理�
 
 **完整发布用同一份镜像和校验文件，按 `ecosserver → boscserver → 当前配对从站（现为 xs199）` 切换。** 可以并行上传；每站先验证完整业务，再切下一站。仅文档更新无需部署。
 
+**三站常规发布和回退必须快速切换，禁止等待旧请求全部排空。** 镜像和回退方案提前就绪，确认 dry-run 只涉及应用后立即执行 `docker compose up -d --no-deps --no-build --pull never --timeout 3 sub2api`。手动操作和自动化脚本都要显式限制旧容器退出宽限为 3 秒，超时可能中断在途请求。新版就绪后再验收真实响应。各站 Compose 文件和计时要求见[三站快速切换](DEV_YWLCODE.md#三站快速切换)。
+
 Codex 使用的模型服务依赖 `boscserver` 上的 Sub2API。提前或同时切换 `boscserver`，可能中断执行部署的 Codex 自身，失去继续排障和恢复服务的能力。完整发布按以下步骤执行：
 
 1. 两台公网服务器都上传并导入同一镜像。核对归档 SHA‑256、平台、程序 commit 和 revision；Docker 显示的 Image ID 因存储后端不同而不同时，比较实际配置摘要与 RootFS 层。各站保留旧镜像及回退配置。
@@ -51,6 +53,8 @@ Codex 使用的模型服务依赖 `boscserver` 上的 Sub2API。提前或同时�
 每个待发布提交（包括 cherry-pick 后的新 SHA 和仅修改文档的提交）都必须重新核对该 SHA 对应的全部 CI；不得沿用其他 SHA 的通过结果，也不得把检查未运行视为通过。
 
 ## API Key 并发槽位 TTL 与升级切换
+
+下文统一排空流程仅适用于改变共享槽位有效 TTL 或回退到无法执行当前 TTL 的版本。有效 TTL 一致的常规镜像切换按[三站快速切换](DEV_YWLCODE.md#三站快速切换)执行。
 
 `gateway.api_key_slot_ttl_seconds` 只调整共享 Redis 实现的普通 API Key active slots。默认 `0` 继承 `gateway.concurrency_slot_ttl_minutes`；保持默认值升级不会缩短原租约。显式值至少为 30 秒，120 秒可作为运维评估起点；30 秒下限是配置策略，未经过负载测量，不构成安全 SLA。account/user 槽位、Live 自身租约、WS ingress 租约及 regional concurrency authority 继续沿用各自期限。
 

@@ -378,6 +378,16 @@ test "$ywlcode_upload_status" -eq 0
 
 完整发布同时把同一归档和校验文件传到 xs199 已确认的可写发布目录（现役项目工作目录为 `~/sub2api-bosc-secondary`）。在从站用同样的 `sha256sum -c`、`docker load`、离线 `-version` 和镜像配置检查预置，保留旧标签。此时只上传、校验和加载，尚不改变 `.env` 或运行服务。两台公网服务器分别通过上文的[镜像代理检查与健康探测](#发布镜像禁止携带本机代理)，从站也完成产物预置后，才进入切换。
 
+## 三站快速切换
+
+**ecosserver、boscserver、配对从站的常规镜像发布和回退，一律只给旧应用 3 秒退出宽限，禁止等待所有请求排空。** 在旧应用仍服务时完成镜像预置、配置核对、回退准备和 dry-run。确认只重建 `sub2api` 后立即执行切换，禁止先摘流等待、轮询在途请求归零或等长连接自然结束。
+
+- 手动命令和发布脚本的 dry-run、正式切换、自动及手动回退都必须向 `docker compose up` 显式传入 `--timeout 3`。复用历史脚本时检查实际参数。超过 3 秒，Docker 会强制终止仍在运行的旧容器，未完成的 HTTP、SSE 或 WebSocket 请求可能中断。
+- 3 秒只限制旧容器退出。保留新容器启动、迁移和健康检查所需时间。发布记录分别写明发起切换、新容器启动、首次就绪和首条验收请求完成的时间。新版本就绪后按下文验收真实请求，再切下一站。
+- 2026-12-14 的 xs199 发布曾沿用 `stop_grace_period: 120s`，旧应用等满 `server.graceful_shutdown_timeout: 90` 才退出，发起切换到健康验收耗时 97.39 秒。即使旧容器保留这些配置，本次重建也必须显式指定退出宽限。
+
+涉及共享 Redis 命名空间的 API Key 有效 TTL 变更时，单独按 [TTL 迁移流程](README.md#api-key-并发槽位-ttl-与升级切换) 执行，避免长短租约混用。
+
 ## 阶段 B：先切换 ecosserver
 
 先登录 `ecosserver`；本阶段不得在 `boscserver` 修改 `.env` 或重建应用。
@@ -405,13 +415,13 @@ SUB2API_IMAGE=sub2api-ywlcode:3f751ce65
 ```bash
 cd /root/sub2api-deploy
 docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' sub2api-postgres sub2api-redis
-docker compose --dry-run up -d --no-deps --pull never sub2api
+docker compose --dry-run up -d --no-deps --no-build --pull never --timeout 3 sub2api
 ```
 
 模拟输出应只涉及应用 `sub2api`。确认后再实际执行：
 
 ```bash
-docker compose up -d --no-deps --pull never sub2api
+docker compose up -d --no-deps --no-build --pull never --timeout 3 sub2api
 ```
 
 - `sub2api` 指定唯一更新目标，`--no-deps` 跳过 PostgreSQL、Redis 等依赖服务，`--pull never` 要求使用本地已经加载的镜像。
@@ -440,7 +450,7 @@ docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' sub2api-postgre
 
 ## 阶段 C：ecosserver 验收后再切换 boscserver
 
-核对并保存阶段 B 的服务和用户请求验收证据后，才登录 `boscserver`，按阶段 B 的步骤修改其 `SUB2API_IMAGE`、dry-run 并只重建应用容器，再验证版本、健康、迁移及真实用户请求。
+核对并保存阶段 B 的服务和用户请求验收证据后，才登录 `boscserver`，按阶段 B 的步骤修改其 `SUB2API_IMAGE`，使用相同的 `--timeout 3` 做 dry-run 并只重建应用容器，再验证版本、健康、迁移及真实用户请求。
 
 切换命令、健康检查及失败回退应通过独立 SSH／服务器端脚本执行，避免在 boscserver 模型 API 短暂不可用时依赖 Codex 再生成恢复命令。始终保留已验收的 ecosserver 和各机旧镜像；三站应用不得同时切换。
 
@@ -457,13 +467,13 @@ cd ~/sub2api-bosc-secondary
 ywlcode_xs_compose=(docker compose -f compose.yaml -f compose.override.yaml)
 docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' \
   sub2api-bosc-secondary-postgres sub2api-bosc-secondary-redis
-"${ywlcode_xs_compose[@]}" --dry-run up -d --no-deps --pull never sub2api
+"${ywlcode_xs_compose[@]}" --dry-run up -d --no-deps --no-build --pull never --timeout 3 sub2api
 ```
 
 确认只会重建应用后，才执行并验收：
 
 ```bash
-"${ywlcode_xs_compose[@]}" up -d --no-deps --pull never sub2api
+"${ywlcode_xs_compose[@]}" up -d --no-deps --no-build --pull never --timeout 3 sub2api
 "${ywlcode_xs_compose[@]}" ps
 docker exec sub2api-bosc-secondary /app/sub2api -version
 docker exec sub2api-bosc-secondary wget -q -T 5 -O /dev/null http://127.0.0.1:8080/readyz
@@ -475,7 +485,7 @@ docker inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' \
 
 ## 回退与后续更新
 
-保留上一个已验证镜像及其对应配置记录；回退时加载旧产物、将 `SUB2API_IMAGE` 改为它的实际标签，再只重新创建应用服务。先确认旧程序与已经升级的数据库兼容。保留新增字段不代表旧程序仍执行新策略：旧版不识别 OpenAI 专属封禁状态，回退需要同时复核审查配置和处罚行为，不自动删除迁移字段或修改 checksum。
+保留上一个已验证镜像及其对应配置记录。先确认旧程序与已经升级的数据库兼容。回退时加载旧产物、将 `SUB2API_IMAGE` 改为它的实际标签，按本站的[快速切换](#三站快速切换)命令带 `--timeout 3` 只重建应用并重新验收。保留新增字段不代表旧程序仍执行新策略：旧版不识别 OpenAI 专属封禁状态，回退需要同时复核审查配置和处罚行为，不自动删除迁移字段或修改 checksum。
 
 核实回退产物的实际程序版本。2026-10-26 曾发现旧镜像标签仍为 `2.17.1`、容器内程序却已被替换为 `2.17.3`；仅凭标签无法确认回退到当时的版本。
 
