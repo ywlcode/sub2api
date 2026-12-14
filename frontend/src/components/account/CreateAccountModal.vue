@@ -3287,7 +3287,7 @@
         :type="form.type"
       />
 
-      <RequestGzipField v-if="form.type === 'apikey'" v-model="requestGzipEnabled" />
+      <RequestGzipField v-if="form.type === 'apikey'" v-model="requestCompression" />
       <SecondaryProcessingField v-if="form.type === 'apikey'" v-model="siteAccountPlacement" />
 
       <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -4449,6 +4449,7 @@ import OpenAIProxySettings from '@/components/account/OpenAIProxySettings.vue'
 import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import RequestGzipField from '@/components/account/RequestGzipField.vue'
+import { requestCompressionExtra, type RequestCompression } from './requestCompression'
 import SecondaryProcessingField from '@/components/account/SecondaryProcessingField.vue'
 import { siteAccountPlacementExtra, type SiteAccountPlacement } from './siteAccountPlacement'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
@@ -4555,7 +4556,7 @@ const oauthStepTitle = computed(() => {
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const costMultiplier = ref(DEFAULT_ACCOUNT_COST_MULTIPLIER)
 const upstreamRequestIdHeader = ref('')
-const requestGzipEnabled = ref(false)
+const requestCompression = ref<RequestCompression>('off')
 const siteAccountPlacement = ref<SiteAccountPlacement>('primary')
 const withAccountExtraSettings = (extra?: Record<string, unknown>): Record<string, unknown> => {
   if (!isValidAccountCostMultiplier(costMultiplier.value)) {
@@ -4567,7 +4568,7 @@ const withAccountExtraSettings = (extra?: Record<string, unknown>): Record<strin
     cost_multiplier: costMultiplier.value,
     ...(form.type === 'apikey' && siteAccountPlacement.value !== 'primary' ? siteAccountPlacementExtra(siteAccountPlacement.value) : {}),
     ...(name ? { upstream_request_id_header: name } : {}),
-    ...(form.type === 'apikey' && requestGzipEnabled.value ? { request_gzip_enabled: true } : {})
+    ...(form.type === 'apikey' && requestCompression.value !== 'off' ? requestCompressionExtra(requestCompression.value) : {})
   }
 }
 
@@ -6211,7 +6212,7 @@ const resetForm = () => {
   providerSelection.value = null
   apiKeyValue.value = ''
   upstreamRequestIdHeader.value = ''
-  requestGzipEnabled.value = false
+  requestCompression.value = 'off'
   siteAccountPlacement.value = 'primary'
   upstreamBillingAutoProbeEnabled.value = true
   editQuotaLimit.value = null

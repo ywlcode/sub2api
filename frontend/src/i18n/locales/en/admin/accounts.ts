@@ -14,7 +14,10 @@ export default {
       },
       requestGzip: {
         title: 'Request body compression',
-        hint: 'Off by default. Enable only if the upstream accepts both gzip and zstd request bodies. JSON bodies under 1 KiB stay uncompressed; 1–512 KiB inclusive uses gzip, and larger bodies use zstd. The original body is used if compression does not save bytes. Does not apply to WebSocket or file uploads.'
+        off: 'Off',
+        gzip: 'Gzip only',
+        auto: 'Automatic (gzip / zstd)',
+        hint: 'Compress JSON requests of at least 1 KiB when it saves space. Automatic mode uses zstd above 512 KiB and gzip otherwise. Select Gzip only for upstreams without zstd support.'
       },
       timer: {
         "manage": "Scheduled tasks",

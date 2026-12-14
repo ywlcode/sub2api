@@ -91,6 +91,34 @@ func TestRequestGzipGatewayWireAndReplay(t *testing.T) {
 	}
 }
 
+func TestRequestGzipOnlyAcrossAccountRetries(t *testing.T) {
+	body := []byte(`{"input":"` + strings.Repeat("x", 600<<10) + `"}`)
+	req := gzipTestRequest(t, body)
+	var encodings []string
+	upstream := gzipTestHTTP{send: func(r *http.Request) (*http.Response, error) {
+		encoding := r.Header.Get("Content-Encoding")
+		encodings = append(encodings, encoding)
+		defer func() { _ = r.Body.Close() }()
+		reader, err := bodycompression.Reader(r.Body, encoding)
+		require.NoError(t, err)
+		decoded, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.Equal(t, body, decoded)
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}}
+	for _, tc := range []struct{ enabled, gzipOnly bool }{{true, true}, {true, false}, {false, true}} {
+		account := gzipTestAccount(PlatformOpenAI, tc.enabled)
+		account.Extra[AccountExtraRequestGzipOnly] = tc.gzipOnly
+		retry, err := cloneUpstreamRequestForRetry(t.Context(), req)
+		require.NoError(t, err)
+		resp, err := gatewayHTTPUpstream(upstream, nil, account, nil).DoWithTLS(retry, "", account.ID, 1, nil)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	}
+	require.Equal(t, []string{"gzip", "zstd", ""}, encodings)
+}
+
 func TestRequestGzipAccountIsolationAndTLS(t *testing.T) {
 	body := []byte(strings.Repeat("json body ", 1024))
 	var encodings []string
@@ -124,7 +152,7 @@ func TestRequestGzipSkipsOtherWireFormats(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := gzipTestRequest(t, bytes.Repeat([]byte("a"), 4096))
 			change(r)
-			prepared, err := gzipUpstreamRequest(r)
+			prepared, err := gzipUpstreamRequest(r, true)
 			require.NoError(t, err)
 			require.Same(t, r, prepared)
 		})
@@ -133,7 +161,7 @@ func TestRequestGzipSkipsOtherWireFormats(t *testing.T) {
 	_, err := rand.Read(random)
 	require.NoError(t, err)
 	r := gzipTestRequest(t, random)
-	prepared, err := gzipUpstreamRequest(r)
+	prepared, err := gzipUpstreamRequest(r, true)
 	require.NoError(t, err)
 	require.Same(t, r, prepared)
 	untouched, err := io.ReadAll(r.Body)
@@ -206,10 +234,16 @@ func TestRequestGzipKeepsStreamingResponses(t *testing.T) {
 
 func TestRequestGzipPreservesLateEgressTimezoneRewrite(t *testing.T) {
 	for _, tc := range []struct {
-		enc     string
-		repeats int
-	}{{"gzip", 1024}, {"zstd", 70000}} {
-		t.Run(tc.enc, func(t *testing.T) {
+		name     string
+		enc      string
+		repeats  int
+		gzipOnly bool
+	}{
+		{"small", "gzip", 1024, false},
+		{"large-auto", "zstd", 70000, false},
+		{"large-gzip-only", "gzip", 70000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Content-Encoding") != tc.enc {
 					http.Error(w, "expected compressed body", 400)
@@ -239,6 +273,7 @@ func TestRequestGzipPreservesLateEgressTimezoneRewrite(t *testing.T) {
 			}}
 			svc := timezoneAutoService(true, true, probe)
 			account := gzipTestAccount(PlatformOpenAI, true)
+			account.Extra[AccountExtraRequestGzipOnly] = tc.gzipOnly
 			ctx, cancel := context.WithTimeout(svc.withRequestTimezoneEgress(t.Context(), account), 5*time.Second)
 			defer cancel()
 			body := localeTestBody([]string{"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>", strings.Repeat("context ", tc.repeats)}, nil)
@@ -295,6 +330,7 @@ func TestRequestGzipSettingsValidation(t *testing.T) {
 	require.False(t, (&Account{Type: AccountTypeAPIKey}).RequestGzipEnabled())
 	for _, value := range []any{"true", 1, []any{true}} {
 		extra := map[string]any{AccountExtraRequestGzipEnabled: value}
+		require.Error(t, ValidateRequestGzipExtra(map[string]any{AccountExtraRequestGzipOnly: value}))
 		require.Error(t, ValidateRequestGzipExtra(extra))
 		s := &adminServiceImpl{}
 		_, err := s.UpdateAccount(context.Background(), 7, &UpdateAccountInput{Extra: extra})
@@ -306,7 +342,7 @@ func TestRequestGzipSettingsValidation(t *testing.T) {
 	getErr := errors.New("cannot rewind")
 	req := gzipTestRequest(t, bytes.Repeat([]byte("a"), 4096))
 	req.GetBody = func() (io.ReadCloser, error) { return nil, getErr }
-	_, err := gzipUpstreamRequest(req)
+	_, err := gzipUpstreamRequest(req, true)
 	require.ErrorIs(t, err, getErr)
 }
 
@@ -341,7 +377,7 @@ func TestNativeMessagesCompressionUsesWireCasingAndPreservesPreencodedBody(t *te
 	}
 	req := gzipTestRequest(t, bytes.Repeat([]byte("a"), 4096))
 	req.Header["content-encoding"] = []string{"br"}
-	prepared, err := gzipUpstreamRequest(req)
+	prepared, err := gzipUpstreamRequest(req, true)
 	require.NoError(t, err)
 	require.Same(t, req, prepared)
 }

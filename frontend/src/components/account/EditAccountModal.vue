@@ -2100,7 +2100,7 @@
         :type="editingAccount.type"
       />
 
-      <RequestGzipField v-if="editingAccount.type === 'apikey'" v-model="requestGzipEnabled" />
+      <RequestGzipField v-if="editingAccount.type === 'apikey'" v-model="requestCompression" />
       <SecondaryProcessingField v-if="editingAccount.type === 'apikey' && !editingAccount.parent_account_id" v-model="siteAccountPlacement" />
 
       <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -3922,6 +3922,7 @@ import Select from '@/components/common/Select.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import RequestGzipField from '@/components/account/RequestGzipField.vue'
+import { readRequestCompression, requestCompressionExtra, type RequestCompression } from './requestCompression'
 import SecondaryProcessingField from '@/components/account/SecondaryProcessingField.vue'
 import { readSiteAccountPlacement, siteAccountPlacementExtra, type SiteAccountPlacement } from './siteAccountPlacement'
 import Toggle from '@/components/common/Toggle.vue'
@@ -4706,7 +4707,7 @@ const isNewAPIUpstream = computed(() => editingAccount.value?.extra?.upstream_bi
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
-const requestGzipEnabled = ref(false)
+const requestCompression = ref<RequestCompression>('off')
 const siteAccountPlacement = ref<SiteAccountPlacement>('primary')
 const readUpstreamRequestIdHeader = (extra: unknown): string => {
   const value = (extra as Record<string, unknown> | undefined)?.upstream_request_id_header
@@ -5357,7 +5358,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	mixedScheduling.value = extra?.mixed_scheduling === true
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
-	requestGzipEnabled.value = extra?.request_gzip_enabled === true
+	requestCompression.value = readRequestCompression(extra)
 	siteAccountPlacement.value = readSiteAccountPlacement(extra)
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
 	autoPause5hThreshold.value = typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null
@@ -7536,10 +7537,10 @@ const handleSubmit = async () => {
       }
     }
 
-    if (editingAccount.value.type === 'apikey' && requestGzipEnabled.value !== (editingAccount.value.extra?.request_gzip_enabled === true)) {
+    if (editingAccount.value.type === 'apikey' && requestCompression.value !== readRequestCompression(editingAccount.value.extra)) {
       updatePayload.extra = {
         ...(updatePayload.extra || editingAccount.value.extra || {}),
-        request_gzip_enabled: requestGzipEnabled.value
+        ...requestCompressionExtra(requestCompression.value)
       }
     }
 

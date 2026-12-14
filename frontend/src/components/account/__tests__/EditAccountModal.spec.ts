@@ -533,24 +533,24 @@ describe('EditAccountModal', () => {
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     const wrapper = mountModal(account)
     await flushPromises()
-    const toggle = wrapper.get('[data-testid="request-gzip-toggle"]')
-    expect(toggle.attributes('aria-checked')).toBe('false')
-    await toggle.trigger('click')
+    const compression = wrapper.get<HTMLSelectElement>('[data-testid="request-compression"]')
+    expect(compression.element.value).toBe('off')
+    await compression.setValue('gzip')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
-    expect(extra).toMatchObject({ request_gzip_enabled: true, unrelated: 'preserve' })
+    expect(extra).toMatchObject({ request_gzip_enabled: true, request_gzip_only: true, unrelated: 'preserve' })
     wrapper.unmount()
 
     const restored = mountModal({ ...account, extra })
     await flushPromises()
-    expect(restored.get('[data-testid="request-gzip-toggle"]').attributes('aria-checked')).toBe('true')
-    await restored.get('[data-testid="request-gzip-toggle"]').trigger('click')
+    expect(restored.get<HTMLSelectElement>('[data-testid="request-compression"]').element.value).toBe('gzip')
+    await restored.get('[data-testid="request-compression"]').setValue('off')
     await restored.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(updateAccountMock).toHaveBeenCalledTimes(2)
-    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).toMatchObject({ request_gzip_enabled: false, unrelated: 'preserve' })
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).toMatchObject({ request_gzip_enabled: false, request_gzip_only: false, unrelated: 'preserve' })
   })
 
   it.each(['openai', 'deepseek'])('saves and explicitly disables secondary processing on %s without losing other settings', async (platform) => {
@@ -605,14 +605,26 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
+  it('clears the gzip-only restriction when switching to automatic compression', async () => {
+    const account = { ...buildAccount(), extra: { request_gzip_enabled: true, request_gzip_only: true } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    await wrapper.get('[data-testid="request-compression"]').setValue('auto')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({ request_gzip_enabled: true, request_gzip_only: false })
+  })
+
   it('loads gzip per account and hides it for non-API-key accounts', async () => {
     const wrapper = mountModal({ ...buildAccount(), extra: { request_gzip_enabled: true } })
-    expect(wrapper.get('[data-testid="request-gzip-toggle"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="request-compression"]').element.value).toBe('auto')
     await wrapper.setProps({ account: { ...buildAccount(), id: 2 } })
-    expect(wrapper.get('[data-testid="request-gzip-toggle"]').attributes('aria-checked')).toBe('false')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="request-compression"]').element.value).toBe('off')
     for (const type of ['oauth', 'setup-token', 'bedrock', 'service_account']) {
       await wrapper.setProps({ account: { ...buildAccount(), type } })
-      expect(wrapper.find('[data-testid="request-gzip-toggle"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="request-compression"]').exists()).toBe(false)
     }
   })
 

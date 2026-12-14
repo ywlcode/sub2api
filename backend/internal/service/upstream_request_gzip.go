@@ -15,7 +15,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 )
 
-const AccountExtraRequestGzipEnabled = "request_gzip_enabled"
+const (
+	AccountExtraRequestGzipEnabled = "request_gzip_enabled"
+	AccountExtraRequestGzipOnly    = "request_gzip_only"
+)
 
 const upstreamRequestGzipMinBytes = bodycompression.MinSize
 
@@ -30,9 +33,11 @@ func (a *Account) RequestGzipEnabled() bool {
 }
 
 func ValidateRequestGzipExtra(extra map[string]any) error {
-	if value, exists := extra[AccountExtraRequestGzipEnabled]; exists && value != nil {
-		if _, ok := value.(bool); !ok {
-			return infraerrors.BadRequest("INVALID_REQUEST_GZIP_ENABLED", "request_gzip_enabled must be a boolean")
+	for _, key := range []string{AccountExtraRequestGzipEnabled, AccountExtraRequestGzipOnly} {
+		if value := extra[key]; value != nil {
+			if _, ok := value.(bool); !ok {
+				return infraerrors.BadRequest("INVALID_"+strings.ToUpper(key), key+" must be a boolean")
+			}
 		}
 	}
 	return nil
@@ -44,7 +49,9 @@ func accountRequestGzipHTTP(upstream HTTPUpstream, account *Account) HTTPUpstrea
 	if !account.RequestGzipEnabled() {
 		return upstream
 	}
-	return &requestGzipUpstream{HTTPUpstream: upstream}
+	// Accounts created before gzip-only support use automatic selection.
+	gzipOnly, _ := account.Extra[AccountExtraRequestGzipOnly].(bool)
+	return &requestGzipUpstream{HTTPUpstream: upstream, allowZstd: !gzipOnly}
 }
 
 // Admin account probes should exercise the same opt-in as gateway traffic.
@@ -56,7 +63,10 @@ func (s *AccountTestService) accountHTTPUpstream(account *Account) HTTPUpstream 
 	return timedAccountTestUpstream(accountVolcengineHTTP(accountRequestGzipHTTP(s.httpUpstream, account), account, maxEventSize))
 }
 
-type requestGzipUpstream struct{ HTTPUpstream }
+type requestGzipUpstream struct {
+	HTTPUpstream
+	allowZstd bool
+}
 
 func (u *requestGzipUpstream) Do(req *http.Request, proxy string, accountID int64, concurrency int) (*http.Response, error) {
 	return u.send(req, func(prepared *http.Request) (*http.Response, error) {
@@ -71,7 +81,7 @@ func (u *requestGzipUpstream) DoWithTLS(req *http.Request, proxy string, account
 }
 
 func (u *requestGzipUpstream) send(req *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
-	prepared, err := gzipUpstreamRequest(req)
+	prepared, err := gzipUpstreamRequest(req, u.allowZstd)
 	// The transport owns the compressed body. Close the displaced original on
 	// every exit, including preparation failures, just as Client.Do would.
 	if (err != nil || prepared != req) && req != nil && req.Body != nil {
@@ -83,7 +93,7 @@ func (u *requestGzipUpstream) send(req *http.Request, send func(*http.Request) (
 	return send(prepared)
 }
 
-func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
+func gzipUpstreamRequest(req *http.Request, allowZstd bool) (*http.Request, error) {
 	if req == nil || req.Body == nil || req.GetBody == nil || req.ContentLength < upstreamRequestGzipMinBytes {
 		return req, nil
 	}
@@ -120,7 +130,7 @@ func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
 		return nil, errors.New("prepare compressed upstream request: GetBody returned no body")
 	}
 	defer func() { _ = body.Close() }()
-	data, encoding, err := bodycompression.Compress(req.Context(), body, req.ContentLength, true)
+	data, encoding, err := bodycompression.Compress(req.Context(), body, req.ContentLength, allowZstd)
 	if err != nil {
 		return nil, fmt.Errorf("compress upstream request: %w", err)
 	}
@@ -129,7 +139,9 @@ func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
 	}
 	// Retain the logical body for late transport rewrites, such as timezone
 	// binding after regional egress selection. Those rewrites reselect the encoding.
-	ctx := context.WithValue(req.Context(), upstreamRequestGzipBodyKey{}, req.GetBody)
+	ctx := context.WithValue(req.Context(), upstreamRequestGzipBodyKey{}, upstreamRequestGzipBody{
+		getBody: req.GetBody, allowZstd: allowZstd,
+	})
 	prepared := req.Clone(ctx)
 	prepared.Body = io.NopCloser(bytes.NewReader(data))
 	prepared.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
@@ -143,12 +155,18 @@ func gzipUpstreamRequest(req *http.Request) (*http.Request, error) {
 
 type upstreamRequestGzipBodyKey struct{}
 
+type upstreamRequestGzipBody struct {
+	getBody   func() (io.ReadCloser, error)
+	allowZstd bool
+}
+
 func upstreamRequestBodyForRewrite(req *http.Request) (io.ReadCloser, bool, error) {
-	getBody, compressed := req.Context().Value(upstreamRequestGzipBodyKey{}).(func() (io.ReadCloser, error))
+	original, compressed := req.Context().Value(upstreamRequestGzipBodyKey{}).(upstreamRequestGzipBody)
 	encoding := req.Header.Get("Content-Encoding")
 	compressed = compressed && (strings.EqualFold(encoding, "gzip") || strings.EqualFold(encoding, "zstd"))
-	if !compressed {
-		getBody = req.GetBody
+	getBody := req.GetBody
+	if compressed {
+		getBody = original.getBody
 	}
 	body, err := getBody()
 	return body, compressed, err
@@ -157,10 +175,11 @@ func upstreamRequestBodyForRewrite(req *http.Request) (io.ReadCloser, bool, erro
 func recompressRewrittenUpstreamRequest(req *http.Request) (*http.Request, error) {
 	// The rewritten Body/GetBody now contain JSON. Clear the old encoding even
 	// if the new body is too small or no longer benefits from compression.
+	original, _ := req.Context().Value(upstreamRequestGzipBodyKey{}).(upstreamRequestGzipBody)
 	req = req.WithContext(context.WithValue(req.Context(), upstreamRequestGzipBodyKey{}, nil))
 	req.Header.Del("Content-Encoding")
 	req.Header.Del("Content-Length")
-	prepared, err := gzipUpstreamRequest(req)
+	prepared, err := gzipUpstreamRequest(req, original.allowZstd)
 	if err != nil || prepared != req {
 		_ = req.Body.Close()
 	}

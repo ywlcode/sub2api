@@ -14,7 +14,10 @@ export default {
       },
       requestGzip: {
         title: '请求体压缩',
-        hint: '默认关闭。仅在上游同时支持 gzip 和 zstd 请求体时开启。JSON 请求小于 1 KiB 不压缩；1–512 KiB（含）用 gzip，更大时用 zstd。仅在压缩后更小时发送压缩正文。WebSocket 和文件上传不受影响。'
+        off: '关闭',
+        gzip: '仅 gzip',
+        auto: '自动（gzip / zstd）',
+        hint: '仅压缩至少 1 KiB 且压缩后更小的 JSON 请求。自动模式对超过 512 KiB 的请求使用 zstd，其余使用 gzip。上游只支持 gzip 时请选择「仅 gzip」。'
       },
       timer: {
         "manage": "定时任务",

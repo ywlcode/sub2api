@@ -15,7 +15,7 @@ func TestSiteAccountTransportCooldownPreserved(t *testing.T) {
 		for _, override := range []string{"", "https://domestic.example"} {
 			raw, err := json.Marshal(map[string]any{
 				"id": 42, "type": "apikey", "platform": "deepseek", "proxy_id": 7,
-				"extra": map[string]any{service.AccountExtraSecondaryEnabled: true},
+				"extra": map[string]any{service.AccountExtraSecondaryEnabled: true, service.AccountExtraRequestGzipEnabled: true, service.AccountExtraRequestGzipOnly: true},
 				"credentials": map[string]any{
 					"api_key": "test-key", "base_url": "https://primary-relay.example",
 					service.UpstreamTransportCooldownCredentialKey: service.UpstreamTransportCooldownConfig{Enabled: enabled, DurationMinutes: 7},
@@ -27,6 +27,8 @@ func TestSiteAccountTransportCooldownPreserved(t *testing.T) {
 			var account service.Account
 			require.NoError(t, json.Unmarshal(row, &account))
 			require.Nil(t, account.ProxyID)
+			require.True(t, account.RequestGzipEnabled())
+			require.Equal(t, true, account.Extra[service.AccountExtraRequestGzipOnly])
 			require.Equal(t, "test-key", account.Credentials["api_key"])
 			if override != "" {
 				require.Equal(t, override, account.Credentials["base_url"])

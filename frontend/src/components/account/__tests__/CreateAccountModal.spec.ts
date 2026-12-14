@@ -287,12 +287,12 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, platform)
     if (platform === 'OpenAI') {
-      expect(wrapper.find('[data-testid="request-gzip-toggle"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="request-compression"]').exists()).toBe(false)
       await selectButtonByText(wrapper, 'API Key')
     }
-    const toggle = wrapper.get('[data-testid="request-gzip-toggle"]')
-    expect(toggle.attributes('aria-checked')).toBe('false')
-    await toggle.trigger('click')
+    const compression = wrapper.get<HTMLSelectElement>('[data-testid="request-compression"]')
+    expect(compression.element.value).toBe('off')
+    await compression.setValue('gzip')
     await wrapper.get('form#create-account-form input[type="text"]').setValue('Gzip relay')
     await wrapper.get('form#create-account-form input[type="password"]').setValue('fixture-key')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
@@ -301,12 +301,12 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(createAccountMock.mock.calls[0]?.[0]).toMatchObject({
       platform: platform.toLowerCase(),
       type: 'apikey',
-      extra: { request_gzip_enabled: true }
+      extra: { request_gzip_enabled: true, request_gzip_only: true }
     })
     await wrapper.setProps({ show: false })
     await wrapper.setProps({ show: true })
     await selectButtonByText(wrapper, 'DeepSeek')
-    expect(wrapper.get('[data-testid="request-gzip-toggle"]').attributes('aria-checked')).toBe('false')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="request-compression"]').element.value).toBe('off')
   })
 
   it('offers one unified single or multiple proxy entry for ordinary OpenAI OAuth', async () => {

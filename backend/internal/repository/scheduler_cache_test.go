@@ -25,10 +25,11 @@ func TestFilterSchedulerCredentialsKeepsSubscriptionPlanType(t *testing.T) {
 func TestSchedulerMetadataAccountKeepsRequestGzip(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		account := service.Account{Type: service.AccountTypeAPIKey,
-			Extra: map[string]any{service.AccountExtraRequestGzipEnabled: enabled}}
+			Extra: map[string]any{service.AccountExtraRequestGzipEnabled: enabled, service.AccountExtraRequestGzipOnly: true}}
 		metadata := buildSchedulerMetadataAccount(account)
 		require.Equal(t, enabled, metadata.RequestGzipEnabled())
 		require.Equal(t, enabled, metadata.Extra[service.AccountExtraRequestGzipEnabled])
+		require.Equal(t, true, metadata.Extra[service.AccountExtraRequestGzipOnly])
 	}
 }
 
