@@ -84,7 +84,8 @@ func TestPromptCacheClientPolicyPerWebSocketTurn(t *testing.T) {
 	svc, account, c, _ := shadowTestService(t)
 	c.Set("api_key", &APIKey{ID: 7, UserID: 42})
 	c.Request.Header.Set("User-Agent", "ZCode/5")
-	repo := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	repo, ok := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	require.True(t, ok)
 	setMode := func(mode string, revision int64) {
 		policy := DefaultPromptCacheClientPolicy()
 		policy.Mode = mode
@@ -117,7 +118,8 @@ func TestPromptCacheExcludedClientStillObserves(t *testing.T) {
 	svc, account, c, events := shadowTestService(t)
 	c.Set("api_key", &APIKey{ID: 7, UserID: 42})
 	c.Request.Header.Set("User-Agent", "ZCode/4.1")
-	repo := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	repo, ok := svc.channelService.repo.(*shadowChannelPolicyTestRepository)
+	require.True(t, ok)
 	repo.set([]UpstreamChannelPromptCacheShadowAccount{{
 		AccountID: account.ID, ChannelID: 11, Mode: PromptCacheBillingModeMaxCache,
 		Observe: true, Revision: 1, ClientPolicy: DefaultPromptCacheClientPolicy(),
