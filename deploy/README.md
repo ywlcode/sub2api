@@ -26,7 +26,7 @@ SSH／SCP 按 [各站传输路径](DEV_YWLCODE.md#按-wi-fi-状态选择代理�
 
 **完整发布用同一份镜像和校验文件，按 `ecosserver → boscserver → 当前配对从站（现为 xs199）` 切换。** 可以并行上传；每站先验证完整业务，再切下一站。仅文档更新无需部署。
 
-**三站常规发布和回退必须快速切换，禁止等待旧请求全部排空。** 镜像和回退方案提前就绪，确认 dry-run 只涉及应用后立即执行 `docker compose up -d --no-deps --no-build --pull never --timeout 3 sub2api`。手动操作和自动化脚本都要显式限制旧容器退出宽限为 3 秒，超时可能中断在途请求。新版就绪后再验收真实响应。各站 Compose 文件和计时要求见[三站快速切换](DEV_YWLCODE.md#三站快速切换)。
+**三站常规发布和回退，每站必须在 10 秒内恢复接收新请求，禁止等待旧请求全部排空。** 镜像和回退方案提前就绪，确认 dry-run 只涉及应用后立即执行 `docker compose up -d --no-deps --no-build --pull never --timeout 3 sub2api`。从正式执行命令开始，到新实例就绪且本站用户入口能将新请求送达该实例为止，合计最多 10 秒，其中旧容器退出宽限为 3 秒。超时立即暂停后续站点，优先恢复服务。逐站计时和验收见[三站快速切换](DEV_YWLCODE.md#三站快速切换)。
 
 Codex 使用的模型服务依赖 `boscserver` 上的 Sub2API。提前或同时切换 `boscserver`，可能中断执行部署的 Codex 自身，失去继续排障和恢复服务的能力。完整发布按以下步骤执行：
 
