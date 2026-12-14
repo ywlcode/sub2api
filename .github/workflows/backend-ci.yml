@@ -128,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3, 4, 5]
     services:
       postgres:
         image: postgres:16-alpine
@@ -182,6 +182,7 @@ jobs:
           key: go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-${{ matrix.shard }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ env.EXPECTED_HEAD_SHA }}
           restore-keys: |
             go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-${{ matrix.shard }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
+            go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-2-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
             go-tests-v2-${{ runner.os }}-${{ runner.arch }}-integration-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
             ${{ steps.go-cache.outputs.bootstrap }}${{ hashFiles('backend/go.sum') }}
             ${{ steps.go-cache.outputs.bootstrap }}

@@ -226,6 +226,8 @@ class WiringTests(unittest.TestCase):
             workflow = yaml.safe_load((REPO / '.github/workflows' / filename).read_text())
             self.assertEqual(set(workflow['jobs']['changes']['outputs']), set(scopes), filename)
             for job in scopes:
+                if (filename, job) == ('backend-ci.yml', 'unit-test'):
+                    self.assertEqual(workflow['jobs'][job]['strategy']['matrix']['shard'], list(range(4)))
                 if (filename, job) == ('backend-ci.yml', 'integration-test'):
                     gate = workflow['jobs'][job]
                     self.assertEqual(gate['needs'], ['changes', 'integration-shard'])
@@ -233,7 +235,7 @@ class WiringTests(unittest.TestCase):
                     worker = workflow['jobs']['integration-shard']
                     self.assertEqual(worker['needs'], 'changes')
                     self.assertEqual(worker['if'], "needs.changes.outputs['integration-test'] == 'true'")
-                    self.assertEqual(worker['strategy'], {'fail-fast': False, 'matrix': {'shard': [0, 1, 2]}})
+                    self.assertEqual(worker['strategy'], {'fail-fast': False, 'matrix': {'shard': list(range(6))}})
                     for helper in ('go_tests.py', 'integration_shards.py', 'go-integration-weights.json'):
                         self.assertTrue(ci.matches('.github/ci/' + helper, scopes[job]))
                     continue

@@ -19,25 +19,35 @@ class IntegrationShardsTests(unittest.TestCase):
     def test_go_flags_match_the_full_make_target(self):
         command = subprocess.check_output(['make', '-n', '--no-print-directory', 'test-integration',
                                            'TEST_FLAGS=-json -count=1'], cwd=go_tests.BACKEND, text=True)
-        self.assertEqual(shlex.split(command), [*ci.GO_TEST, './...'])
+        self.assertEqual(shlex.split(command), [*go_tests.GO_TEST['integration'], './...'])
 
     def test_reference_balance_and_dynamic_packages(self):
-        h = json.loads(ci.WEIGHTS.read_text())
-        packages = h['package_seconds']
-        repo = h['split_package']
-        focus = sum(h['focus_seconds'].values())
-        overhead = packages[repo] - h['top_level_seconds']
-        seconds = packages | {repo + '#focus': overhead + focus,
-                              repo + '#rest': packages[repo] - focus}
-        shards = ci.plan(packages, h)
-        self.assertLessEqual(max(map(len, shards)) - min(map(len, shards)), 1)
-        self.assertLess(max(sum(seconds[u] for u in units) for units in shards),
-                        sum(seconds[u] for units in shards for u in units) / 3 + 1)
-        with_new = [*packages, 'new/package']
-        discovered = ci.plan(list(reversed(with_new)), h)
-        units = [u for shard in discovered for u in shard]
-        self.assertEqual(discovered, ci.plan(with_new, h))
-        self.assertCountEqual(units, [p for p in with_new if p != repo] + [repo + '#focus', repo + '#rest'])
+        cases = [(go_tests.UNIT_WEIGHTS, 'unit_seconds', 4), (ci.WEIGHTS, 'package_seconds', ci.TOTAL)]
+        for path, key, total in cases:
+            history = json.loads(path.read_text())
+            weights = history[key].copy()
+            packages = [*weights, 'new/package']
+            expected = list(packages)
+            for package, groups in history['focus_groups'].items():
+                expected.remove(package)
+                remaining = weights[package]
+                for index, group in enumerate(groups):
+                    unit = f'{package}#{index}'
+                    expected.append(unit)
+                    weights[unit] = sum(group.values())
+                    remaining -= weights[unit]
+                expected.append(package + '#rest')
+                weights[package + '#rest'] = remaining
+            shards = ci.plan(packages, total, history)
+            self.assertEqual(len(shards), total)
+            self.assertEqual(shards, ci.plan(list(reversed(packages)), total, history))
+            self.assertCountEqual([u for shard in shards for u in shard], expected)
+            self.assertLess(max(sum(weights.get(u, 1) for u in units) for units in shards) + 135, 600)
+
+    def test_overlapping_groups_rejected(self):
+        history = {'package_seconds': {'repo': 10}, 'focus_groups': {'repo': [{'TestA': 2}, {'TestA': 3}]}}
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            ci.plan(['repo'], ci.TOTAL, history)
 
     def test_real_go_execution_coverage_failures_and_partial_rerun(self):
         with tempfile.TemporaryDirectory() as td, redirect_stdout(io.StringIO()):
@@ -59,10 +69,12 @@ func Example() { fmt.Println(42)
 }
 ''')
             (repo / 'external_test.go').write_text('package repo_test\nimport "testing"\nfunc TestExternal(t *testing.T) {}\n')
-            (plain / 'suite_test.go').write_text('package plain\nimport "testing"\nfunc TestOrdinary(t *testing.T) {}\n')
+            (plain / 'suite_test.go').write_text('package plain\nimport "testing"\nfunc TestOrdinary(t *testing.T) {}\nfunc TestSecond(t *testing.T) {}\n')
             repo_name = 'example.org/fixture/repo'
-            history = {'package_seconds': {repo_name: 10}, 'split_package': repo_name,
-                       'top_level_seconds': 8, 'focus_seconds': {'TestFocus': 4, 'TestRemoved': 0}}
+            plain_name = 'example.org/fixture/plain'
+            history = {'package_seconds': {repo_name: 12, plain_name: 6},
+                       'focus_groups': {repo_name: [{'TestFocus': 4, 'TestRemoved': 0}, {'TestExternal': 4}],
+                                        plain_name: [{'TestOrdinary': 3}]}}
             weights = root / 'weights.json'
             weights.write_text(json.dumps(history))
             inputs, merged = root / 'input', root / 'merged'
@@ -71,7 +83,7 @@ func Example() { fmt.Println(42)
                    'GITHUB_RUN_ID': '123', 'GOWORK': 'off', 'GOPROXY': 'off', 'GOFLAGS': '-p=1'}
             with patch.object(go_tests, 'BACKEND', backend), patch.object(ci, 'WEIGHTS', weights), patch.dict('os.environ', env):
                 for shard in range(ci.TOTAL):
-                    with patch.object(sys, 'argv', ['go_tests.py', 'integration', '--shard', str(shard), '--total', '3',
+                    with patch.object(sys, 'argv', ['go_tests.py', 'integration', '--shard', str(shard), '--total', str(ci.TOTAL),
                                                     '--output', str(inputs / f'{key}{shard}-1')]):
                         self.assertEqual(go_tests.main(), 0)
 
@@ -80,14 +92,16 @@ func Example() { fmt.Println(42)
 
                 self.assertEqual(merge(), 0)
                 summary = json.loads((merged / 'timings.json').read_text())
-                self.assertEqual(summary['coverage'], '3 packages, 6 unique top-level tests (5 in repository)')
+                self.assertEqual(summary['coverage'], '3 packages, 7 unique top-level tests (2 split packages)')
                 raw = [json.loads(line) for line in (merged / 'integration.jsonl').read_text().splitlines()]
                 tests = Counter((e['Test'], e['Action']) for e in raw if 'Test' in e and e['Action'] in ('pass', 'skip'))
-                for item in ('TestFocus', 'TestFocus/child', 'TestExternal', 'FuzzInputs', 'FuzzInputs/seed#0', 'Example', 'TestOrdinary'):
+                for item in ('TestFocus', 'TestFocus/child', 'TestExternal', 'FuzzInputs', 'FuzzInputs/seed#0', 'Example', 'TestOrdinary', 'TestSecond'):
                     self.assertEqual(tests[item, 'pass'], 1, item)
                 self.assertEqual(tests['TestFocusNew', 'skip'], 1)
                 self.assertIn('fixture', (merged / 'integration.log').read_text())
-                owner = next(r['shard'] for r in summary['runs'] if r['part'] == 'rest')
+                self.assertEqual(set(summary['shard_attempts']), {str(i) for i in range(6)})
+                owner = next(r['shard'] for r in summary['runs']
+                             if '-skip' in r['command'] and r['command'][-1] == repo_name)
                 first = inputs / f'{key}{owner}-1'
                 second = inputs / f'{key}{owner}-2'
                 shutil.copytree(first, second)
@@ -97,7 +111,7 @@ func Example() { fmt.Println(42)
                 path.write_text(json.dumps(newer))
                 self.assertEqual(merge(), 0)
                 self.assertEqual(json.loads((merged / 'timings.json').read_text())['shard_attempts'][str(owner)], 2)
-                rest = next(r for r in newer['runs'] if r['part'] == 'rest')
+                rest = next(r for r in newer['runs'] if '-skip' in r['command'] and r['command'][-1] == repo_name)
                 event = next(e for e in rest['events'] if e.get('Test') == 'TestFocusNew')
                 rest['events'].remove(event)
                 path.write_text(json.dumps(newer))

@@ -8,7 +8,13 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+UNIT_WEIGHTS = Path(__file__).with_name('go-test-weights.json')
 BACKEND = ROOT / 'backend'
+INTEGRATION_TOTAL = 6
+GO_TEST = {
+    'unit': ['go', 'test', '-json', '-tags=unit'],
+    'integration': ['go', 'test', '-json', '-count=1', '-tags=integration', '-timeout=30m'],
+}
 
 
 def partition(packages, total, weights):
@@ -22,6 +28,123 @@ def partition(packages, total, weights):
         shards[index].append(package)
         loads[index] += weights.get(package, 1.0)
     return [sorted(shard) for shard in shards]
+
+
+def plan(packages, total, history):
+    if not packages or len(set(packages)) != len(packages):
+        raise ValueError('go list must return distinct, nonempty packages')
+    weights = dict(history['unit_seconds'] if 'unit_seconds' in history else history['package_seconds'])
+    units = list(packages)
+    for package, groups in history['focus_groups'].items():
+        if package not in packages:
+            continue
+        names = [name for group in groups for name in group]
+        if (not groups or not all(groups) or len(set(names)) != len(names)
+                or not all(name.isidentifier() for name in names)):
+            raise ValueError(f'{package}: invalid or overlapping test groups')
+        units.remove(package)
+        remaining = weights[package]
+        for index, group in enumerate(groups):
+            unit = f'{package}#{index}'
+            units.append(unit)
+            weights[unit] = sum(group.values())
+            remaining -= weights[unit]
+        units.append(package + '#rest')
+        weights[package + '#rest'] = max(0, remaining)
+
+    # Zero-time packages still compile. Distribute them by count.
+    shards = partition([u for u in units if weights.get(u) != 0], total, weights)
+    for unit in sorted(u for u in units if weights.get(u) == 0):
+        min(shards, key=len).append(unit)
+    return [sorted(shard) for shard in shards]
+
+
+def selection(unit, history):
+    package, part = unit.split('#')
+    groups = history['focus_groups'][package]
+    if part == 'rest':
+        return '-skip', {name for group in groups for name in group}
+    return '-run', set(groups[int(part)])
+
+
+def commands(units, history, suite):
+    whole = sorted(u for u in units if '#' not in u)
+    if whole:
+        if suite == 'unit':
+            command = ['make', 'test-unit-packages', 'TEST_FLAGS=-json', 'TEST_PACKAGES=' + ' '.join(whole)]
+        else:
+            command = [*GO_TEST[suite], *whole]
+        yield 'packages', whole, command
+    for index, unit in enumerate(sorted(u for u in units if '#' in u)):
+        flag, names = selection(unit, history)
+        # An exact, top-level match keeps children with their parent. The
+        # complement automatically includes every new or renamed test.
+        pattern = '^(' + '|'.join(sorted(names)) + ')$'
+        yield f'split-{index}', [unit], [*GO_TEST[suite], flag, pattern, unit.split('#')[0]]
+
+
+def list_tests(backend, package, suite):
+    raw = subprocess.check_output([*GO_TEST[suite], '-list', '^(Test|Fuzz|Example)', package],
+                                  cwd=backend, text=True)
+    names = []
+    for line in raw.splitlines():
+        event = json.loads(line)
+        name = event.get('Output', '').strip()
+        if (event.get('Package') == package and event.get('Action') == 'output'
+                and name.startswith(('Test', 'Fuzz', 'Example')) and name.isidentifier()):
+            names.append(name)
+    if not names or len(set(names)) != len(names):
+        raise ValueError(f'{package}: missing or duplicate Go test inventory')
+    return sorted(names)
+
+
+def require_counts(label, actual, expected):
+    a, e = Counter(actual), Counter(expected)
+    if a != e:
+        raise ValueError(f'{label}: missing={list((e-a).elements())[:5]}, extra={list((a-e).elements())[:5]}')
+
+
+def verify_run(run, units, history, inventory):
+    events = run['events']
+    if run['exit_code'] or any(e['Action'] == 'fail' for e in events):
+        raise ValueError(f"{run['part']}: failed tests")
+    packages = [u.split('#')[0] for u in units]
+    completed = [e['Package'] for e in events if 'Test' not in e and e['Action'] in ('pass', 'skip')]
+    require_counts('package results', completed, packages)
+    top = [(e['Package'], e['Test']) for e in events if 'Test' in e and '/' not in e['Test']]
+    require_counts('unique top-level tests', top, set(top))
+    if '#' in units[0]:
+        package = packages[0]
+        names = inventory.get(package)
+        if not names or len(set(names)) != len(names):
+            raise ValueError(f'{package}: missing or duplicate Go test inventory')
+        flag, selected = selection(units[0], history)
+        expected = [(package, name) for name in names if (name in selected) == (flag == '-run')]
+        require_counts(units[0], top, expected)
+    return top
+
+
+def run_unit(report, output):
+    packages = sorted(subprocess.check_output(['go', 'list', '-tags=unit', './...'], cwd=BACKEND, text=True).splitlines())
+    history = json.loads(UNIT_WEIGHTS.read_text())
+    if report['total'] == 1:
+        history['focus_groups'] = {}
+    shards = plan(packages, report['total'], history)
+    (output / 'shards.json').write_text(json.dumps(shards, indent=2) + '\n')
+    # The collection engine is a nested module outside ./... .
+    if report['shard'] == 0:
+        report['runs'].append(run_command(['make', 'test-collection', 'TEST_FLAGS=-json'], output, 'collection'))
+    inventory = {}
+    for part, units, command in commands(shards[report['shard']], history, 'unit'):
+        run = dict(run_command(command, output, part), part=part)
+        report['runs'].append(run)
+        if run['exit_code']:
+            continue
+        if '#' in units[0]:
+            package = units[0].split('#')[0]
+            inventory[package] = list_tests(BACKEND, package, 'unit')
+        verify_run(run, units, history, inventory)
+    (output / 'unit-tests.json').write_text(json.dumps(inventory, indent=2) + '\n')
 
 
 def collect(stream, events, log):
@@ -59,8 +182,10 @@ def run_command(command, output, name):
 
 
 def markdown(report):
-    title = (f"Go tests: {report['suite']} (3 parallel shards)" if 'shard_attempts' in report else
-             f"Go tests: {report['suite']} shard {report['shard'] + 1}/{report['total']}")
+    if 'shard_attempts' in report:
+        title = f"Go tests: {report['suite']} ({len(report['shard_attempts'])} parallel shards)"
+    else:
+        title = f"Go tests: {report['suite']} shard {report['shard'] + 1}/{report['total']}"
     rows = [f"### {title}", '',
             '| Command | Wall seconds | Exit code |', '| --- | ---: | ---: |']
     for result in report['runs']:
@@ -99,28 +224,16 @@ def main():
     parser.add_argument('--total', type=int, default=1)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    if not 0 <= args.shard < args.total or (args.suite == 'integration' and args.total not in (1, 3)):
-        parser.error('invalid shard; integration supports one or three runners')
+    if not 0 <= args.shard < args.total or (args.suite == 'integration' and args.total not in (1, INTEGRATION_TOTAL)):
+        parser.error(f'invalid shard; integration supports 1 or {INTEGRATION_TOTAL} runners')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     report = {'suite': args.suite, 'shard': args.shard, 'total': args.total, 'runs': []}
     status = 0
     try:
         if args.suite == 'unit':
-            # Do not use process substitution: a failed go list must fail the job.
-            packages = subprocess.check_output(['go', 'list', '-tags=unit', './...'], cwd=BACKEND, text=True).splitlines()
-            if not packages:
-                raise RuntimeError('go list returned no packages')
-            weights = json.loads(Path(__file__).with_name('go-test-weights.json').read_text())['unit_seconds']
-            shards = partition(packages, args.total, weights)
-            (output / 'shards.json').write_text(json.dumps(shards, indent=2) + '\n')
-            # test-unit normally includes this nested module prerequisite. Run once.
-            if args.shard == 0:
-                report['runs'].append(run_command(['make', 'test-collection', 'TEST_FLAGS=-json'], output, 'collection'))
-            if shards[args.shard]:
-                report['runs'].append(run_command(['make', 'test-unit-packages', 'TEST_FLAGS=-json',
-                                                  'TEST_PACKAGES=' + ' '.join(shards[args.shard])], output, 'unit'))
-        elif args.total == 3:
+            run_unit(report, output)
+        elif args.total == INTEGRATION_TOTAL:
             from integration_shards import run_shard
             run_shard(report, output, BACKEND, run_command)
         else:

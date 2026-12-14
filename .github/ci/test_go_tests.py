@@ -56,7 +56,9 @@ class GoTestRunnerTests(unittest.TestCase):
     def test_nested_collection_runs_once_and_failure_cannot_be_masked(self):
         with tempfile.TemporaryDirectory() as tmp:
             def command(args, *unused):
-                return {'command': args, 'exit_code': int('test-collection' in args), 'wall_seconds': 0, 'events': []}
+                packages = [arg.split('=', 1)[1] for arg in args if arg.startswith('TEST_PACKAGES=')]
+                events = [{'Package': package, 'Action': 'pass'} for package in packages]
+                return {'command': args, 'exit_code': int('test-collection' in args), 'wall_seconds': 0, 'events': events}
             with patch.object(runner.subprocess, 'check_output', return_value='a\nb\nc\nd\n'), \
                     patch.object(runner, 'run_command', side_effect=command) as calls, \
                     patch.dict('os.environ', {'GITHUB_STEP_SUMMARY': ''}):
@@ -68,6 +70,50 @@ class GoTestRunnerTests(unittest.TestCase):
                 self.assertEqual(sum('test-collection' in c.args[0] for c in calls.call_args_list), 1)
                 selected = [arg for c in calls.call_args_list for arg in c.args[0] if arg.startswith('TEST_PACKAGES=')]
                 self.assertEqual(sorted(selected), ['TEST_PACKAGES=a', 'TEST_PACKAGES=b', 'TEST_PACKAGES=c', 'TEST_PACKAGES=d'])
+
+    def test_real_unit_shards_keep_new_tests_and_check_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('sys.stdout', io.StringIO()):
+            root = Path(tmp)
+            backend = root / 'module'
+            backend.mkdir()
+            (backend / 'go.mod').write_text('module example.org/fixture\n\ngo 1.22\n')
+            (backend / 'Makefile').write_text('test-collection:\n\t@echo collection\n'
+                                             'test-unit-packages:\n\tgo test $(TEST_FLAGS) -tags=unit $(TEST_PACKAGES)\n')
+            history = {'unit_seconds': {}, 'focus_groups': {}}
+            for name in ('handler', 'service'):
+                package = 'example.org/fixture/' + name
+                history['unit_seconds'][package] = 10
+                history['focus_groups'][package] = [{'TestHeavy': 5, 'TestRemoved': 0}]
+                (backend / name).mkdir()
+                (backend / name / 'suite_test.go').write_text('''//go:build unit
+package fixture
+import "testing"
+func TestHeavy(t *testing.T) { t.Run("child", func(t *testing.T){}) }
+func TestHeavyNew(t *testing.T) { t.Skip("fixture") }
+''')
+            weights = root / 'weights.json'
+            weights.write_text(json.dumps(history))
+            env = {'GITHUB_STEP_SUMMARY': '', 'GOWORK': 'off', 'GOPROXY': 'off'}
+            seen = []
+            with patch.object(runner, 'BACKEND', backend), patch.object(runner, 'UNIT_WEIGHTS', weights), \
+                    patch.dict('os.environ', env):
+                for index in range(4):
+                    output = root / str(index)
+                    with patch.object(sys, 'argv', ['go_tests.py', 'unit', '--shard', str(index), '--total', '4',
+                                                    '--output', str(output)]):
+                        self.assertEqual(runner.main(), 0)
+                    report = json.loads((output / 'timings.json').read_text())
+                    run = report['runs'][-1]
+                    seen.extend((e['Package'], e['Test']) for e in run['events'] if 'Test' in e)
+                    units = json.loads((output / 'shards.json').read_text())[index]
+                    inventory = json.loads((output / 'unit-tests.json').read_text())
+                    with self.assertRaises(ValueError):
+                        runner.verify_run(run, units, history, {})
+                    run['events'] = [e for e in run['events'] if 'Test' not in e]
+                    with self.assertRaises(ValueError):
+                        runner.verify_run(run, units, history, inventory)
+            self.assertCountEqual(seen, [(p, name) for p in history['unit_seconds']
+                                         for name in ('TestHeavy', 'TestHeavy/child', 'TestHeavyNew')])
 
     def test_discovery_failure_does_not_succeed_with_empty_suite(self):
         with tempfile.TemporaryDirectory() as tmp, \
