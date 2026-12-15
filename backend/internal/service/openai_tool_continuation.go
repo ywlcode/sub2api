@@ -18,6 +18,7 @@ type ToolContinuationSignals struct {
 
 // FunctionCallOutputValidation 汇总 function_call_output 关联性校验结果。
 type FunctionCallOutputValidation struct {
+	ContextCoversAllCallIDs            bool
 	HasFunctionCallOutput              bool
 	HasToolCallContext                 bool
 	HasFunctionCallOutputMissingCallID bool
@@ -160,65 +161,93 @@ func AnalyzeToolContinuationSignals(reqBody map[string]any) ToolContinuationSign
 	return signals
 }
 
-// ValidateFunctionCallOutputContextBytes 基于 raw JSON 校验工具输出续链，避免 handler 预校验阶段全量解码大 input。
-func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValidation {
-	result := FunctionCallOutputValidation{}
-	if len(body) == 0 {
+// Collect IDs across the whole input. Calls and references can follow their
+// results, and one matching pair says nothing about the rest of the history.
+type toolOutputValidation struct {
+	result                     FunctionCallOutputValidation
+	outputs, calls, references map[string]struct{}
+}
+
+func (v *toolOutputValidation) observe(kind, id, execution string) {
+	id = strings.TrimSpace(id)
+	switch {
+	case isCodexToolCallOutputItemType(kind):
+		// Hosted tool discovery has no client call ID, including the implicit
+		// server form accepted by native Responses providers.
+		if kind == "tool_search_output" && (execution == "server" || (execution == "" && id == "")) {
+			return
+		}
+		v.result.HasFunctionCallOutput = true
+		if id == "" {
+			v.result.HasFunctionCallOutputMissingCallID = true
+			return
+		}
+		if v.outputs == nil {
+			v.outputs = make(map[string]struct{})
+		}
+		v.outputs[id] = struct{}{}
+	case id != "" && isCodexToolCallContextItemType(kind):
+		v.result.HasToolCallContext = true
+		if v.calls == nil {
+			v.calls = make(map[string]struct{})
+		}
+		v.calls[id] = struct{}{}
+	case id != "" && kind == "item_reference":
+		if v.references == nil {
+			v.references = make(map[string]struct{})
+		}
+		v.references[id] = struct{}{}
+	}
+}
+
+func (v *toolOutputValidation) finish() FunctionCallOutputValidation {
+	result := v.result
+	if len(v.outputs) == 0 || result.HasFunctionCallOutputMissingCallID {
 		return result
 	}
-	// handler 热路径只读扫描 input，避免 GetBytes 为大 Responses body 复制整段 JSON。
+	result.HasItemReferenceForAllCallIDs = true
+	for id := range v.outputs {
+		if _, ok := v.references[id]; ok {
+			continue
+		}
+		result.HasItemReferenceForAllCallIDs = false
+		if _, ok := v.calls[id]; !ok {
+			return result
+		}
+	}
+	result.ContextCoversAllCallIDs = true
+	return result
+}
+
+// ValidateFunctionCallOutputContextBytes reads only tool metadata, without
+// decoding large input texts or tool results. Str rejects non-string IDs.
+func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValidation {
+	var validation toolOutputValidation
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
-		return result
+		return validation.result
 	}
-
-	var callIDs map[string]struct{}
-	var referenceIDs map[string]struct{}
 	input.ForEach(func(_, item gjson.Result) bool {
-		if !item.IsObject() {
-			return true
-		}
-		itemType := item.Get("type").String()
+		kind := strings.TrimSpace(item.Get("type").Str)
 		switch {
-		case isCodexToolCallOutputItemType(itemType):
-			result.HasFunctionCallOutput = true
-			callID := strings.TrimSpace(item.Get("call_id").String())
-			if callID == "" {
-				result.HasFunctionCallOutputMissingCallID = true
-				return true
+		case kind == "item_reference":
+			validation.observe(kind, item.Get("id").Str, "")
+		case kind == "tool_search_output":
+			validation.observe(kind, item.Get("call_id").Str, item.Get("execution").Str)
+		case isCodexToolCallOutputItemType(kind):
+			validation.observe(kind, item.Get("call_id").Str, "")
+		case isCodexToolCallContextItemType(kind):
+			// Match the call-side fallback in sanitizeOpenAIResponsesOrphanToolOutputs.
+			// A result's own item ID cannot substitute for its call_id.
+			id := item.Get("call_id").Str
+			if strings.TrimSpace(id) == "" {
+				id = item.Get("id").Str
 			}
-			if callIDs == nil {
-				callIDs = make(map[string]struct{})
-			}
-			callIDs[callID] = struct{}{}
-		case isCodexToolCallContextItemType(itemType):
-			if strings.TrimSpace(item.Get("call_id").String()) != "" {
-				result.HasToolCallContext = true
-			}
-		case itemType == "item_reference":
-			idValue := strings.TrimSpace(item.Get("id").String())
-			if idValue == "" {
-				return true
-			}
-			if referenceIDs == nil {
-				referenceIDs = make(map[string]struct{})
-			}
-			referenceIDs[idValue] = struct{}{}
+			validation.observe(kind, id, "")
 		}
-		return !result.HasFunctionCallOutput || !result.HasToolCallContext
+		return true
 	})
-	if !result.HasFunctionCallOutput || result.HasToolCallContext || len(callIDs) == 0 || len(referenceIDs) == 0 {
-		return result
-	}
-	allReferenced := true
-	for callID := range callIDs {
-		if _, ok := referenceIDs[callID]; !ok {
-			allReferenced = false
-			break
-		}
-	}
-	result.HasItemReferenceForAllCallIDs = allReferenced
-	return result
+	return validation.finish()
 }
 
 // ToolCallOutputContextCoverage 描述 input 中工具输出与可重建上下文的覆盖关系，
@@ -306,84 +335,24 @@ func AnalyzeToolCallOutputContextCoverageBytes(body []byte) ToolCallOutputContex
 	return coverage
 }
 
-// ValidateFunctionCallOutputContext 为 handler 提供低开销校验结果：
-// 1) 无工具输出直接返回
-// 2) 若已存在工具调用上下文则提前返回
-// 3) 仅在无工具上下文时才构建 call_id / item_reference 集合
-// 字段名保留 FunctionCallOutput 是为了兼容既有调用点；语义覆盖所有 Codex 工具输出。
+// ValidateFunctionCallOutputContext uses the same HTTP rules on decoded input.
 func ValidateFunctionCallOutputContext(reqBody map[string]any) FunctionCallOutputValidation {
-	result := FunctionCallOutputValidation{}
-	if reqBody == nil {
-		return result
-	}
-	input, ok := reqBody["input"].([]any)
-	if !ok {
-		return result
-	}
-
-	for _, item := range input {
-		itemMap, ok := item.(map[string]any)
-		if !ok {
-			continue
+	var validation toolOutputValidation
+	input, _ := reqBody["input"].([]any)
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		kind, _ := item["type"].(string)
+		kind = strings.TrimSpace(kind)
+		id, _ := item["call_id"].(string)
+		if kind == "item_reference" {
+			id, _ = item["id"].(string)
+		} else if isCodexToolCallContextItemType(kind) {
+			id = firstNonEmptyString(id, item["id"])
 		}
-		itemType, _ := itemMap["type"].(string)
-		switch {
-		case isCodexToolCallOutputItemType(itemType):
-			result.HasFunctionCallOutput = true
-		case isCodexToolCallContextItemType(itemType):
-			callID, _ := itemMap["call_id"].(string)
-			if strings.TrimSpace(callID) != "" {
-				result.HasToolCallContext = true
-			}
-		}
-		if result.HasFunctionCallOutput && result.HasToolCallContext {
-			return result
-		}
+		execution, _ := item["execution"].(string)
+		validation.observe(kind, id, execution)
 	}
-
-	if !result.HasFunctionCallOutput || result.HasToolCallContext {
-		return result
-	}
-
-	callIDs := make(map[string]struct{})
-	referenceIDs := make(map[string]struct{})
-	for _, item := range input {
-		itemMap, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		itemType, _ := itemMap["type"].(string)
-		switch {
-		case isCodexToolCallOutputItemType(itemType):
-			callID, _ := itemMap["call_id"].(string)
-			callID = strings.TrimSpace(callID)
-			if callID == "" {
-				result.HasFunctionCallOutputMissingCallID = true
-				continue
-			}
-			callIDs[callID] = struct{}{}
-		case itemType == "item_reference":
-			idValue, _ := itemMap["id"].(string)
-			idValue = strings.TrimSpace(idValue)
-			if idValue == "" {
-				continue
-			}
-			referenceIDs[idValue] = struct{}{}
-		}
-	}
-
-	if len(callIDs) == 0 || len(referenceIDs) == 0 {
-		return result
-	}
-	allReferenced := true
-	for callID := range callIDs {
-		if _, ok := referenceIDs[callID]; !ok {
-			allReferenced = false
-			break
-		}
-	}
-	result.HasItemReferenceForAllCallIDs = allReferenced
-	return result
+	return validation.finish()
 }
 
 // HasFunctionCallOutput 判断 input 是否包含任意 Codex 工具输出，用于触发续链校验。

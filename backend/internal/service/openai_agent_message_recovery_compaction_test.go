@@ -3,11 +3,64 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/sjson"
 )
+
+func TestSubagentCompactionRechecksFirstUse(t *testing.T) {
+	svc := newOpenAIRejectedFieldTestService(nil)
+	account := newOpenAIRejectedFieldTestAccount()
+	issue715LearnRoute(t, svc, account, issue715OpaqueBody)
+	body, err := sjson.SetRaw(issue715OpaqueBody, "input.-1", `{"type":"compaction_trigger"}`)
+	require.NoError(t, err)
+	body, err = sjson.Set(body, "stream", true)
+	require.NoError(t, err)
+	c, _ := newTurnStateTestContext(t, 716, "fixture-session")
+	c.Set("api_key", &APIKey{ID: 716, GroupID: int64Ptr(715)})
+	c.Request.Header.Set(openAISubagentHeader, "thread_spawn")
+	MarkOpenAINativeCompactionV2(c)
+	ctx := svc.WithOpenAIAgentMessageRecovery(context.Background(), c, []byte(body), "fixture-session", "gpt-6-astra")
+	r := openAIAgentRecoveryFromContext(ctx)
+	require.Nil(t, r.owner, "a different key cannot inherit an owner")
+	require.Len(t, r.keys, 1)
+	require.True(t, OpenAIAgentRecoveryNoReplay(ctx))
+	attempt := func(wire string) error {
+		req, err := http.NewRequest(http.MethodPost, "https://native.example/v1/responses", bytes.NewBufferString(wire))
+		require.NoError(t, err)
+		complete, err := svc.prepareOpenAIAgentRecoveryAttempt(ctx, account, req)
+		complete(err == nil)
+		return err
+	}
+	require.NoError(t, attempt(body))
+	require.Nil(t, r.delivery)
+	require.NotContains(t, svc.agentMessageRecovery.bindings, r.keys[0])
+	for path, value := range map[string]string{
+		"input.0.content.0.text":              "different task",
+		"input.0.content.1.encrypted_content": "changed",
+		"previous_response_id":                "resp_foreign",
+		"conversation":                        "conv_foreign",
+	} {
+		changed, err := sjson.Set(body, path, value)
+		require.NoError(t, err)
+		require.Error(t, attempt(changed), path)
+	}
+	// Simulate a concurrent producer between the initial lookup and send.
+	for _, binding := range []openAIAgentRecoveryBinding{
+		{accountID: account.ID + 1}, {pending: "in-flight"}, {failed: true}, {conflicted: true},
+	} {
+		binding.expiresAt = time.Now().Add(time.Minute)
+		svc.agentMessageRecovery.bindings[r.keys[0]] = binding
+		var refusal *OpenAIAgentRecoveryError
+		require.ErrorAs(t, attempt(body), &refusal)
+		require.Equal(t, "owner_conflict", refusal.Reason)
+	}
+}
 
 func TestWithoutOpenAIRemoteCompactionV2FeatureKeepsOtherWireIdentity(t *testing.T) {
 	header := http.Header{}

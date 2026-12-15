@@ -106,6 +106,33 @@ func TestOpenAIResponsesCodexPageContextReachesUpstream(t *testing.T) {
 	}
 }
 
+func TestOpenAIResponses_FunctionCallOutputAfterContextNormalization(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const history = `{"type":"function_call","name":"lookup","call_id":"call_a","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_a","output":"ok"}`
+	const missingID = `,{"type":"function_call_output","name":"read_file","output":"result"}`
+	for _, suffix := range []string{"", missingID} {
+		upstream := &codexPageContextUpstreamOriginal{}
+		h := newOpenAIResponsesFailoverTestHandler(t, upstream, service.Account{
+			ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "fixture"},
+		})
+		body := `{"model":"gpt-5.5","stream":true,"input":[` + codexAdditionalContextInput + "," + history + suffix + `]}`
+		c, rec := newAstraProFailoverContext(t, body)
+		h.Responses(c)
+		if suffix == "" {
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, "user", gjson.GetBytes(upstream.body, "input.0.role").String())
+			require.Equal(t, "call_a", gjson.GetBytes(upstream.body, `input.#(type=="function_call_output").call_id`).String())
+			continue
+		}
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+		require.Contains(t, rec.Body.String(), "function_call_output requires call_id")
+		require.Empty(t, upstream.body)
+	}
+}
+
 func TestNormalizeCodexPageContextPreservesHistoryAndOrder(t *testing.T) {
 	const history = `{"type":"function_call","name":"lookup","call_id":"call-1","arguments":"{}"},{"type":"function_call_output","call_id":"call-1","output":"done"},{"type":"item_reference","id":"item-1"}`
 	body := []byte(`{"model":"gpt-5.5","previous_response_id":"resp-1","metadata":{"integer":9007199254740993},"input":[{"role":"developer","content":"before"},` + codexPageContextInput + `,` + history + `,{"role":"user","content":"after"}]}`)

@@ -752,12 +752,8 @@ func OpenAIAgentRecoveryNoReplay(ctx context.Context) bool {
 	return OpenAIAgentToolResultContinuation(ctx) || openAIAgentRecoveryPreservesHistory(ctx)
 }
 
-// Native remote compaction v2 consumes an already proven task but proves no new
-// route, so it is never published. It must reach the recorded owner with the
-// same account configuration, URL, identity headers, model and intact opaque
-// items. The only tolerated wire difference is the remote_compaction_v2
-// negotiation token that the gateway adds to every v2 compaction turn (API key
-// routes do not advertise it on ordinary turns).
+// Native compaction never publishes ownership. A proven task must reach its
+// recorded route, allowing only the remote_compaction_v2 negotiation token.
 func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryCompaction(ctx context.Context, account *Account, req *http.Request) error {
 	request := openAIAgentRecoveryFromContext(ctx)
 	if request == nil || (request.owner == nil && !request.preservesHistory() && request.previousResponseID == "") {
@@ -780,8 +776,15 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryCompaction(ctx context.Co
 	if err != nil || !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
 		return openAIAgentRecoveryError("wire_changed")
 	}
-	if request.preservesHistory() && openAIAgentRecoveryInputDigest(body) != request.inputDigest {
-		return openAIAgentRecoveryError("wire_changed")
+	expectedInput := request.inputDigest
+	if request.subagentDispatch && request.nativeReplayPrepared {
+		if request.nativeAccountID != account.ID {
+			return openAIAgentRecoveryRefusal(ctx, "route_identity")
+		}
+		expectedInput = request.nativeInputDigest
+	}
+	if request.preservesHistory() && openAIAgentRecoveryInputDigest(body) != expectedInput {
+		return openAIAgentRecoveryRefusal(ctx, "input_integrity")
 	}
 	if request.previousResponseID != "" && gjson.GetBytes(body, "previous_response_id").String() != request.previousResponseID {
 		return openAIAgentRecoveryError("owner_unavailable")
@@ -798,17 +801,22 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryCompaction(ctx context.Co
 	if request.disableOwnerBinding {
 		return s.checkOpenAIAgentRecoveryRecords(ctx, request, openAIAgentRecoveryBinding{})
 	}
-	// An omitted-history marker is not an owner. A previous recovery may have
-	// rebuilt this context without opaque items; never dereference or invent its
-	// producer when admitting a native compaction request.
 	if request.owner == nil {
-		return openAIAgentRecoveryError("owner_unavailable")
+		// Protecting a live assignment also covers plaintext and first-seen
+		// items. Only the intact, stateless request may use ordinary admission.
+		if !request.subagentDispatch || request.omittedHistory || request.omittedErrorHistory ||
+			request.previousResponseID != "" || openAI409HasProviderState(request.replaySource) || openAI409HasProviderState(body) {
+			return openAIRecoveryDiagnosticError("owner_unavailable", "owner_delivery_unknown", request)
+		}
+		// A newly published owner or delivery fence invalidates this first-use
+		// decision. Re-read the scoped records immediately before sending.
+		return s.checkOpenAIAgentRecoveryRecords(ctx, request, openAIAgentRecoveryBinding{})
 	}
 	model := gjson.GetBytes(body, "model").String()
 	url := req.URL.String()
 	if openAIAgentRecoveryWireDigest(url, req.Header, model) == request.owner.wire ||
 		openAIAgentRecoveryWireDigest(url, withoutOpenAIRemoteCompactionV2Feature(req.Header), model) == request.owner.wire {
-		return nil
+		return s.checkOpenAIAgentRecoveryRecords(ctx, request, *request.owner)
 	}
 	return openAIAgentRecoveryError("wire_changed")
 }

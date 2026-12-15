@@ -144,3 +144,44 @@ func TestIssue715HTTPNativeCompactionNeverGrantsOwner(t *testing.T) {
 	require.GreaterOrEqual(t, len(upstream.ids), 2)
 	require.Equal(t, int64(2), upstream.ids[1], "compaction is not a compatibility observation")
 }
+
+func TestSubagentNativeCompactionFirstUse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, accountType string
+		plain, namespace  bool
+	}{
+		{"readable", service.AccountTypeAPIKey, true, false},
+		{"encrypted", service.AccountTypeAPIKey, false, false},
+		{"tool namespace", service.AccountTypeAPIKey, false, true},
+		{"oauth", service.AccountTypeOAuth, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := issue715AccountsOfType(tc.accountType)
+			upstream := &issue715HeaderUpstream{issue715Upstream: &issue715Upstream{}}
+			handler := newOpenAIResponsesFailoverTestHandler(t, upstream, accounts[0])
+			body := issue715CompactionBody()
+			if tc.plain {
+				body = strings.Replace(body, `"type":"encrypted_content","encrypted_content":`, `"type":"input_text","text":`, 1)
+			}
+			if tc.namespace {
+				body = strings.Replace(body, `"type":"function_call_output"`, `"type":"function_call_output","namespace":"fixture"`, 1)
+			}
+			c, rec := newIssue715Context(t, body)
+			c.Request.Header.Set("x-codex-parent-thread-id", "fixture-parent")
+			c.Request.Header.Set("session_id", "fixture-child")
+			handler.Responses(c)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, []int64{1}, upstream.ids)
+			require.Contains(t, upstream.headers[0].Get("x-codex-beta-features"), "remote_compaction_v2")
+			sent := gjson.GetBytes(upstream.bodies[0], "input")
+			require.JSONEq(t, gjson.Get(body, "input.0").Raw, sent.Get("0").Raw)
+			require.Equal(t, "ledger balance 18; applied once", sent.Get("3.output").String())
+			require.Equal(t, "fc_715_once", sent.Get("3.call_id").String())
+			if tc.namespace {
+				require.False(t, sent.Get("3.namespace").Exists())
+			}
+			require.Equal(t, "compaction_trigger", sent.Get("@reverse.0.type").String())
+		})
+	}
+}

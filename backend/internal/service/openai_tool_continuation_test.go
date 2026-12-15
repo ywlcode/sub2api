@@ -161,6 +161,24 @@ func TestValidateFunctionCallOutputContextBytesMatchesMapValidation(t *testing.T
 			}},
 		},
 		{
+			name: "invalid_id_after_pair",
+			body: map[string]any{"input": []any{
+				map[string]any{"type": "function_call", "call_id": "call_1"},
+				map[string]any{"type": "function_call_output", "call_id": "call_1"},
+				map[string]any{"type": "function_call_output", "call_id": 42},
+			}},
+		},
+		{
+			name: "mixed_context_and_hosted_search",
+			body: map[string]any{"input": []any{
+				map[string]any{"type": "function_call_output", "call_id": "call_1"},
+				map[string]any{"type": "function_call", "call_id": "call_1"},
+				map[string]any{"type": "tool_search_output", "call_id": nil},
+				map[string]any{"type": "item_reference", "id": "call_2"},
+				map[string]any{"type": "function_call_output", "call_id": "call_2"},
+			}},
+		},
+		{
 			name: "all_codex_tool_outputs",
 			body: map[string]any{"input": []any{
 				map[string]any{"type": "function_call_output", "call_id": "call_function"},

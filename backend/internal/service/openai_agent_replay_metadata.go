@@ -52,7 +52,9 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentNativeReplay(ctx context.Contex
 	// configured for passthrough. The flattening adapter changes tool identities
 	// and is not an allowed projection for intact encrypted history.
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled() && !openAI409UsesNativeAPIKey(ctx, account)
-	stripNamespaces := clientHTTP && !r.disallowLearning && !passthroughEnabled &&
+	// Native v2 compaction uses the same HTTP /responses namespace policy as
+	// an ordinary subagent turn. The legacy /compact adapter is separate.
+	stripNamespaces := clientHTTP && (!r.disallowLearning || (r.nativeCompaction && r.subagentDispatch)) && !passthroughEnabled &&
 		shouldStripOpenAIResponsesInputNamespaces(account, OpenAIUpstreamTransportHTTPSSE, false) &&
 		!shouldFlattenOpenAIResponsesNamespaces(account, OpenAIUpstreamTransportHTTPSSE, false, false)
 	projected, err := s.projectOpenAIAgentAccountReplayWithNamespaces(ctx, account, r.replaySource, "http", stripNamespaces)

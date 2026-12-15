@@ -23,6 +23,46 @@ func pageContextRequest(t *testing.T, items ...any) []byte {
 	return body
 }
 
+func TestFunctionCallOutputMixedHistory(t *testing.T) {
+	const pair = `{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"ok"}`
+	const orphan = `{"type":"function_call_output","output":"unknown"}`
+	const extra = `{"type":"function_call_output","call_id":"b","output":"more"}`
+	const pointer = `"previous_response_id":"resp_prior",`
+	for _, tc := range []struct {
+		name, fields, items, wantError string
+	}{
+		{"missing last", "", pair + "," + orphan, "requires call_id"},
+		{"missing first", "", orphan + "," + pair, "requires call_id"},
+		{"missing with pointer", pointer, pair + "," + orphan, "requires call_id"},
+		{"blank", "", pair + `,{"type":"function_call_output","call_id":"  ","output":"x"}`, "requires call_id"},
+		{"non-string", "", pair + `,{"type":"function_call_output","call_id":42,"output":"x"}`, "requires call_id"},
+		{"result id only", "", pair + `,{"type":"function_call_output","id":"a","output":"x"}`, "requires call_id"},
+		{"unrelated call", "", pair + "," + extra, "matching"},
+		{"referenced", "", pair + "," + extra + `,{"type":"item_reference","id":"b"}`, ""},
+		{"pointer", pointer, pair + "," + extra, ""},
+		{"conversation", `"conversation":"conv_example",`, pair + "," + extra, ""},
+		{"empty conversation", `"conversation":null,`, pair + "," + extra, "matching"},
+		{"search call id fallback", "", pair + `,{"type":"tool_search_call","id":"s"},{"type":"tool_search_output","call_id":"s","execution":"client","tools":[]}`, ""},
+		{"server search", "", pair + `,{"type":"tool_search_output","execution":"server","call_id":null,"tools":[]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{` + tc.fields + `"input":[{"type":"function_call_output","namespace":"agent","name":"ide_context","output":"editor"},` + tc.items + `]}`)
+			normalized, changed := normalizeCodexUntrustedContext(body)
+			require.True(t, changed)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			ok := (&OpenAIGatewayHandler{}).validateFunctionCallOutputRequest(c, normalized, zap.NewNop())
+			require.Equal(t, tc.wantError == "", ok)
+			if ok {
+				require.False(t, c.Writer.Written())
+				return
+			}
+			require.Equal(t, 400, w.Code)
+			require.Contains(t, w.Body.String(), tc.wantError)
+		})
+	}
+}
+
 func TestNormalizeCodexPageContextFirstMessage(t *testing.T) {
 	open := `{"page_id":null}`
 	selected := "Companion Page snapshot part 1 of 1:\n" + `{"page_id":null,"document_view":null}`

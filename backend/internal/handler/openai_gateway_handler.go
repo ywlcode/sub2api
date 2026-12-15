@@ -2257,26 +2257,29 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 		return true
 	}
 
-	previousResponseID := gjson.GetBytes(body, "previous_response_id").String()
-	if strings.TrimSpace(previousResponseID) != "" || validation.HasToolCallContext {
-		return true
-	}
-
+	// A prior response can supply the call context, never the result's own ID.
 	if validation.HasFunctionCallOutputMissingCallID {
 		reqLog.Warn("openai.request_validation_failed",
 			zap.String("reason", "function_call_output_missing_call_id"),
 		)
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id. Include the original tool call ID on both HTTP and Responses WebSocket v2 requests.")
 		return false
 	}
-	if validation.HasItemReferenceForAllCallIDs {
+	if validation.ContextCoversAllCallIDs || strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").Str) != "" {
 		return true
+	}
+	// A mixed history may also reference a call stored in the conversation.
+	if validation.HasToolCallContext {
+		conversation := gjson.GetBytes(body, "conversation")
+		if strings.TrimSpace(conversation.Str) != "" || strings.TrimSpace(conversation.Get("id").Str) != "" {
+			return true
+		}
 	}
 
 	reqLog.Warn("openai.request_validation_failed",
 		zap.String("reason", "function_call_output_missing_item_reference"),
 	)
-	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires item_reference ids matching each call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
+	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires a matching tool call or item_reference for each call_id in the supplied history")
 	return false
 }
 
