@@ -1638,14 +1638,22 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			respBody = s.redactAgentIdentitySensitiveBody(ctx, account, respBody)
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-			if resp.StatusCode == http.StatusBadRequest && isOpenAIInvalidEncryptedContentError(upstreamCode, extractUpstreamErrorMessage(respBody)) {
+			invalidCiphertext := resp.StatusCode == http.StatusBadRequest && isOpenAIInvalidEncryptedContentError(upstreamCode, extractUpstreamErrorMessage(respBody))
+			routeRejected := resp.StatusCode == http.StatusConflict && isOpenAI409RouteRejection(respBody)
+			if invalidCiphertext {
 				markInvalidEncryptedContentLineage("http", body, respBody)
 				if retry, retryErr := recoverInvalidEncryptedContentHTTP(resp, respBody); retryErr != nil {
 					return nil, retryErr
 				} else if retry {
 					continue
 				}
-				if next, clean, changed := s.prepareOpenAI400HistoryRecovery(ctx, c, account, body, nativeHTTPAttempts); changed {
+			}
+			if invalidCiphertext || routeRejected {
+				prepare, reason := s.prepareOpenAI400HistoryRecovery, "encrypted_history_400_omitted"
+				if routeRejected {
+					prepare, reason = s.prepareOpenAI409HistoryRecovery, "encrypted_history_409_omitted"
+				}
+				if next, clean, changed := prepare(ctx, c, account, body, nativeHTTPAttempts); changed {
 					ctx, body = next, clean
 					c.Request = c.Request.WithContext(next)
 					requestView, reqBody = newOpenAIRequestView(body), nil
@@ -1654,7 +1662,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 						Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
 						UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
-						Kind: "retry", Reason: "encrypted_history_400_omitted",
+						Kind: "retry", Reason: reason,
 						Message: "Eligible historical ciphertext omitted; one same-account recovery scheduled with context loss",
 					})
 					beginUpstreamResponseModelObservation(c)

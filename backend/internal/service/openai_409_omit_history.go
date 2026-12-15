@@ -20,6 +20,25 @@ import (
 
 const openAIHistoricalCiphertextOmitted = "[Historical encrypted content omitted by the gateway. Its contents are unavailable; do not infer missing instructions or results.]"
 
+// The same code also covers conflicting tool results. Only explicit route
+// refusals qualify for the existing, single same-account history retry.
+func isOpenAI409RouteRejection(body []byte) bool {
+	code, message := openAIEncryptedRejectionFields(body)
+	if code != "continuation_context_unavailable" {
+		return false
+	}
+	switch message {
+	case "Cannot verify the previous task on this route. Keep the conversation and continue from the last confirmed progress; do not repeat completed tool actions.",
+		"The upstream cannot safely continue this history on another account; restore the original account or provide complete readable context.":
+		return true
+	}
+	return false
+}
+
+func (s *OpenAIGatewayService) prepareOpenAI409HistoryRecovery(ctx context.Context, c *gin.Context, account *Account, body []byte, attempts int) (context.Context, []byte, bool) {
+	return s.prepareOpenAIRejectedHistoryRecovery(ctx, c, account, body, attempts, SettingKeyOpenAI409OmitEncryptedHistoryEnabled, openAI409HistoryDiagnosticKey)
+}
+
 // This rare refusal path reads the persisted switch directly. A missing value,
 // unavailable store or canceled request never opts a request into data loss.
 func (s *SettingService) IsOpenAI409OmitEncryptedHistoryEnabled(ctx context.Context) bool {

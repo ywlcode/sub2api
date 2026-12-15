@@ -465,8 +465,9 @@ func setOpsUpstreamError(c *gin.Context, upstreamStatusCode int, upstreamMessage
 
 const openAI400HistoryDiagnosticKey = "openai_400_history_diagnostic"
 const openAI200HistoryDiagnosticKey = "openai_200_history_diagnostic"
+const openAI409HistoryDiagnosticKey = "openai_409_history_diagnostic"
 
-// The 400 and 200 Betas share this diagnostic shape. Only fixed decisions and
+// The rejected-history paths share this diagnostic shape. Only fixed decisions and
 // booleans reach the existing Ops event JSON.
 // Applied means a replacement was prepared, not that upstream received it.
 type OpenAI400HistoryDiagnostic struct {
@@ -512,6 +513,7 @@ func openAIHistoryDiagnostic(c *gin.Context, key string) *OpenAI400HistoryDiagno
 type OpsUpstreamErrorEvent struct {
 	EncryptedHistory200 *OpenAI400HistoryDiagnostic `json:"encrypted_history_200,omitempty"`
 	EncryptedHistory400 *OpenAI400HistoryDiagnostic `json:"encrypted_history_400,omitempty"`
+	EncryptedHistory409 *OpenAI400HistoryDiagnostic `json:"encrypted_history_409,omitempty"`
 	AuthConnectionID    string                      `json:"auth_connection_id,omitempty"`
 	AtUnixMs            int64                       `json:"at_unix_ms,omitempty"`
 
@@ -585,6 +587,11 @@ func appendOpsUpstreamError(c *gin.Context, ev OpsUpstreamErrorEvent) {
 		ev.EncryptedHistory400 = openAI400HistoryDiagnostic(c)
 	} else {
 		ev.EncryptedHistory400 = sanitizeOpenAI400HistoryDiagnostic(ev.EncryptedHistory400)
+	}
+	if ev.EncryptedHistory409 == nil {
+		ev.EncryptedHistory409 = openAIHistoryDiagnostic(c, openAI409HistoryDiagnosticKey)
+	} else {
+		ev.EncryptedHistory409 = sanitizeOpenAI400HistoryDiagnostic(ev.EncryptedHistory409)
 	}
 	if ev.AuthConnectionID == "" {
 		ev.AuthConnectionID = c.GetString("openai_auth_connection_id")
