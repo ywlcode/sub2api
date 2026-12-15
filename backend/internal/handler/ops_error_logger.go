@@ -1163,11 +1163,12 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			logOpsStreamError(c, ops, status)
 			return
 		}
-		// Trust request validation and context-limit decisions made at the
-		// semantic boundary. Parsing the emitted SSE as an upstream failure
-		// would invent a provider status for a local rejection.
+		// A locally rejected request has no upstream response to infer from
+		// its SSE frame. RequestScoped alone also covers real provider 413s;
+		// treating those as recovered attempts would log the same error twice.
 		if marked, ok := service.GetOpsStreamError(c); ok && marked.RequestScoped &&
-			(service.IsOpsRequestScopedError(c) || service.IsOpsContextLimitRejection(marked.IntendedStatus, 0, marked.Code+" "+marked.Message)) {
+			((marked.IntendedStatus == http.StatusBadRequest && marked.ErrType == "invalid_request_error" && service.IsOpsRequestScopedError(c)) ||
+				service.IsOpsContextLimitRejection(marked.IntendedStatus, 0, marked.Code+" "+marked.Message)) {
 			logOpsStreamError(c, ops, status)
 			if opsStreamErrorsAllRequestScoped(service.GetOpsStreamErrors(c)) {
 				logOpsRecoveredUpstream(c, ops, status)
