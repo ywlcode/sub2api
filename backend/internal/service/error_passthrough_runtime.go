@@ -1,6 +1,9 @@
 package service
 
-import "github.com/gin-gonic/gin"
+import (
+	"github.com/Wei-Shaw/sub2api/internal/model"
+	"github.com/gin-gonic/gin"
+)
 
 const errorPassthroughServiceContextKey = "error_passthrough_service"
 
@@ -58,12 +61,7 @@ func applyErrorPassthroughRuleWithMessage(
 	errType = defaultErrType
 	errMsg = defaultErrMsg
 
-	svc := getBoundErrorPassthroughService(c)
-	if svc == nil {
-		return status, errType, errMsg, false
-	}
-
-	rule := svc.MatchRule(platform, upstreamStatus, responseBody)
+	rule := matchErrorPassthroughRule(c, platform, upstreamStatus, responseBody)
 	if rule == nil {
 		return status, errType, errMsg, false
 	}
@@ -78,12 +76,19 @@ func applyErrorPassthroughRuleWithMessage(
 		errMsg = *rule.CustomMessage
 	}
 
-	// 命中 skip_monitoring 时在 context 中标记，供 ops_error_logger 跳过记录。
-	if rule.SkipMonitoring {
-		c.Set(OpsSkipPassthroughKey, true)
-	}
-
 	// 与现有 failover 场景保持一致：命中规则时统一返回 upstream_error。
 	errType = "upstream_error"
 	return status, errType, errMsg, true
+}
+
+func matchErrorPassthroughRule(c *gin.Context, platform string, upstreamStatus int, responseBody []byte) *model.ErrorPassthroughRule {
+	svc := getBoundErrorPassthroughService(c)
+	if svc == nil {
+		return nil
+	}
+	rule := svc.MatchRule(platform, upstreamStatus, responseBody)
+	if rule != nil && rule.SkipMonitoring {
+		c.Set(OpsSkipPassthroughKey, true)
+	}
+	return rule
 }

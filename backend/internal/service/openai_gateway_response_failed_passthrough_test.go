@@ -87,6 +87,77 @@ func TestForwardAsChatCompletions_ResponseFailed_PassthroughRule(t *testing.T) {
 	require.Contains(t, errMsg, "context window")
 }
 
+func TestResponsesStreamErrorRuleAfterOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const upstream = "status_code=502, 请求报错，参数或者服务异常，请联系管理员查看详细日志"
+	const start = "event: response.output_text.delta\n" + `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
+	const failed = "event: response.failed\n" +
+		`data: {"response":{"error":{"code":"server_error","message":"` + upstream + `","param":"","type":"server_error"},"status":"failed"},"sequence_number":13,"type":"response.failed"}` + "\n\n"
+	const bare = "event: error\n" + `data: {"type":"error","error":{"code":"server_error","message":"` + upstream + `"}}` + "\n\n"
+	safe := "Our servers are currently overloaded. Please try again later."
+	status := http.StatusBadGateway
+	for _, mode := range []string{"native", "passthrough"} {
+		for _, tc := range []struct {
+			name, terminal, accountType, platform string
+			keepBody                              bool
+			want                                  string
+		}{
+			{"failed", failed, AccountTypeAPIKey, PlatformOpenAI, false, safe},
+			{"bare_at_eof", bare, AccountTypeOAuth, PlatformOpenAI, false, safe},
+			{"bare_then_failed", bare + failed, AccountTypeOAuth, PlatformOpenAI, false, safe},
+			{"allow_original", failed, AccountTypeAPIKey, PlatformOpenAI, true, upstream},
+			{"other_platform_rule", failed, AccountTypeAPIKey, PlatformGrok, false, upstream},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				rules := &ErrorPassthroughService{}
+				rules.setLocalCache([]*model.ErrorPassthroughRule{{
+					Enabled: true, Platforms: []string{tc.platform}, MatchMode: model.MatchModeAll,
+					ErrorCodes: []int{502, 503}, ResponseCode: &status, CustomMessage: &safe, PassthroughBody: tc.keepBody,
+				}})
+				BindErrorPassthroughService(c, rules)
+				svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{LogUpstreamErrorBody: true}}}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(start + tc.terminal))}
+				account := &Account{ID: 185, Platform: PlatformOpenAI, Type: tc.accountType}
+				var err error
+				if mode == "passthrough" {
+					_, err = svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "gpt-6.3-astra", "gpt-6.3-astra")
+				} else {
+					_, err = svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "gpt-6.3-astra", "gpt-6.3-astra")
+				}
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.False(t, errors.As(err, &failover))
+				require.Equal(t, http.StatusOK, rec.Code)
+				wire := rec.Body.String()
+				require.Contains(t, wire, `"delta":"partial"`)
+				require.NotContains(t, wire, "event: error")
+				require.Equal(t, 1, strings.Count(wire, "event: response.failed"))
+				_, terminal, ok := strings.Cut(wire, "event: response.failed\ndata: ")
+				require.True(t, ok)
+				require.True(t, gjson.Valid(terminal))
+				require.Equal(t, tc.want, gjson.Get(terminal, "response.error.message").String())
+				require.Equal(t, "server_error", gjson.Get(terminal, "response.error.code").String())
+				if tc.want == safe {
+					require.NotContains(t, wire, upstream)
+				}
+				if tc.terminal != bare {
+					require.Equal(t, int64(13), gjson.Get(terminal, "sequence_number").Int())
+					events := c.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
+					require.Len(t, events, 1)
+					require.Equal(t, "stream_failed", events[0].Kind)
+					require.Equal(t, http.StatusBadGateway, events[0].UpstreamStatusCode)
+					require.Equal(t, upstream, events[0].Message)
+					require.Contains(t, events[0].Detail, upstream)
+				}
+			})
+		}
+	}
+}
+
 func TestResponsesStreamAccessStateFailoverPrecedesPassthroughRule(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stream := "event: response.failed\n" +

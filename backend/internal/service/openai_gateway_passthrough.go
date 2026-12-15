@@ -2344,6 +2344,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				return
 			}
 			clientPayload = rewritten
+		} else if openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			clientPayload = rewriteOpenAIStreamErrorMessage(c, account, bareErrorPayload, clientPayload)
 		}
 		if !writePendingLines() {
 			return
@@ -2608,9 +2610,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 			}
 			imageCounter.AddSSEData(dataBytes)
 			if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
+				c, account, originalData,
 				dataBytes,
 				eventType,
-				openAIStreamClientOutputStarted(c, clientOutputStarted),
+				!suppressCurrentEvent && openAIStreamClientOutputStarted(c, clientOutputStarted),
 			); sanitized {
 				dataBytes = sanitizedData
 				trimmedData = strings.TrimSpace(string(sanitizedData))

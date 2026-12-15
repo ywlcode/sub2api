@@ -860,6 +860,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					return resultWithUsage(), errOpenAIErrorPassthroughForwarded
 				}
 				clientPayload = rewritten
+			} else if openAIStreamClientOutputStarted(c, clientOutputStarted) {
+				clientPayload = rewriteOpenAIStreamErrorMessage(c, account, bareErrorPayload, clientPayload)
 			}
 			if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), clientPayload, failedMessage)); err != nil {
 				handlePendingWriteError(err)
@@ -1277,9 +1279,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
 			}
 			if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
+				c, account, originalData,
 				dataBytes,
 				eventType,
-				openAIStreamClientOutputStarted(c, clientOutputStarted),
+				!suppressCurrentEvent && openAIStreamClientOutputStarted(c, clientOutputStarted),
 			); sanitized {
 				dataBytes = sanitizedData
 				data = string(sanitizedData)
@@ -2871,7 +2874,7 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 	return "event: response.failed\ndata: " + string(payload) + "\n\n"
 }
 
-func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string, clientOutputStarted bool) ([]byte, bool) {
+func sanitizeOpenAIResponseFailedEventForClient(c *gin.Context, account *Account, original, payload []byte, eventType string, clientOutputStarted bool) ([]byte, bool) {
 	eventType = strings.TrimSpace(eventType)
 	isFailedEvent := eventType == "response.failed"
 	if (!isFailedEvent && eventType != "error") || len(payload) == 0 || !gjson.ValidBytes(payload) {
@@ -2884,10 +2887,7 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 	if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(updated); changed {
 		updated = rewritten
 	}
-	if !isFailedEvent {
-		return updated, !bytes.Equal(updated, payload)
-	}
-	if clientOutputStarted && isOpenAIContextWindowError(extractOpenAISSEErrorMessage(payload), payload) {
+	if isFailedEvent && clientOutputStarted && isOpenAIContextWindowError(extractOpenAISSEErrorMessage(payload), payload) {
 		errorPath := ""
 		switch {
 		case gjson.GetBytes(updated, "response.error").Exists():
@@ -2908,7 +2908,10 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 			updated = next
 		}
 	}
-	if !gjson.GetBytes(updated, "response").Exists() {
+	if clientOutputStarted {
+		updated = rewriteOpenAIStreamErrorMessage(c, account, original, updated)
+	}
+	if !isFailedEvent || !gjson.GetBytes(updated, "response").Exists() {
 		return updated, !bytes.Equal(updated, payload)
 	}
 	for _, path := range []string{

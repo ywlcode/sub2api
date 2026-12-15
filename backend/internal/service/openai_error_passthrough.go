@@ -84,6 +84,33 @@ func rewriteOpenAIForbiddenErrorForClient(c *gin.Context, account *Account, payl
 	return clientPayload, status, true
 }
 
+// An established SSE stream cannot change HTTP status or replay the request.
+// Match the original failure, but only replace messages in the client copy;
+// protocol codes, account health and Ops evidence still use the upstream error.
+func rewriteOpenAIStreamErrorMessage(c *gin.Context, account *Account, original, client []byte) []byte {
+	if account == nil || !gjson.ValidBytes(original) {
+		return client
+	}
+	message := extractOpenAISSEErrorMessage(original)
+	status := openAIStreamFailedEventSemanticStatus(original, message)
+	if status == http.StatusForbidden {
+		// The dedicated forbidden/cyber path has already handled these events.
+		return client
+	}
+	rule := matchErrorPassthroughRule(c, account.Platform, status, openAIStreamFailedEventPassthroughBody(original, message))
+	if rule == nil || rule.PassthroughBody || rule.CustomMessage == nil {
+		return client
+	}
+	for _, path := range []string{"response.error.message", "error.message", "message", "detail"} {
+		if gjson.GetBytes(client, path).Type == gjson.String {
+			if next, err := sjson.SetBytes(client, path, *rule.CustomMessage); err == nil {
+				client = next
+			}
+		}
+	}
+	return client
+}
+
 func writeOpenAIErrorPassthroughClientError(c *gin.Context, status int, payload []byte) {
 	body := openAIStreamFailedEventPassthroughBody(payload, "")
 	MarkResponseCommitted(c)
