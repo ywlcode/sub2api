@@ -206,12 +206,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		normalized, err := normalizeGPT63ResponsesRequest(body, model)
 		if err != nil {
-			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
-				MarkResponseCommitted(c)
-				writeOpenAICompactSSEFailureMessage(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			} else {
-				writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			}
+			writeOpenAIResponsesInvalidRequest(c, err.Error())
 			return nil, err
 		}
 		body = normalized

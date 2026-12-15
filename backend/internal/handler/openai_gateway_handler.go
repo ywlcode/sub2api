@@ -1477,7 +1477,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					reqLog.Warn("openai.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
-				if !service.IsOpenAITurnAdmissionError(err) {
+				if !service.IsOpenAITurnAdmissionError(err) && !service.IsOpsRequestScopedError(c) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -5095,6 +5095,9 @@ func openAIForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForwa
 	if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward ||
 		service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward {
 		return false
+	}
+	if service.IsResponseCommitted(c) && service.IsOpsRequestScopedError(c) {
+		return true
 	}
 	var incomplete *service.OpenAIWSSSEIncompleteError
 	if errors.As(err, &incomplete) && incomplete.ResponseWritten {

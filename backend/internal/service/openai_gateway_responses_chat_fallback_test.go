@@ -20,6 +20,33 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestForwardResponses_ChatFallbackErrorOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		outbound   int
+	}{
+		{"local_validation", `{"model":"gpt-6.3-astra","input":"hello","reasoning":{"effort":"minimal"}}`, http.StatusBadRequest, 0},
+		{"malformed_upstream", `{"model":"gpt-5.4","input":"hello"}`, http.StatusBadGateway, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+			upstream := &httpUpstreamRecorder{resp: newOpenAIRejectedFieldTestResponse(http.StatusOK, "{")}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			_, err := svc.forwardResponsesViaRawChatCompletions(c.Request.Context(), c, forceChatResponsesFallbackAccount(), []byte(tc.body), time.Now())
+			require.Error(t, err)
+			require.Len(t, upstream.bodies, tc.outbound)
+			require.Equal(t, tc.status, rec.Code)
+			require.True(t, IsResponseCommitted(c))
+			require.Equal(t, tc.outbound == 0, IsOpsRequestScopedError(c))
+			require.True(t, gjson.ValidBytes(rec.Body.Bytes()))
+			require.NotEmpty(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+		})
+	}
+}
+
 func TestForwardResponses_ChatFallbackPreservesProvidedStartTime(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {

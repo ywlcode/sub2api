@@ -38,7 +38,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if compact {
 		rewritten, err := buildDeepSeekCompactChatBody(body)
 		if err != nil {
-			writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			writeOpenAIResponsesInvalidRequest(c, err.Error())
 			return nil, fmt.Errorf("build deepseek compact chat body: %w", err)
 		}
 		body = rewritten
@@ -50,12 +50,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 
 	var responsesReq apicompat.ResponsesRequest
 	if err := json.Unmarshal(body, &responsesReq); err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+		writeOpenAIResponsesInvalidRequest(c, "Failed to parse request body")
 		return nil, fmt.Errorf("parse responses request: %w", err)
 	}
 	originalModel := strings.TrimSpace(responsesReq.Model)
 	if originalModel == "" {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
+		writeOpenAIResponsesInvalidRequest(c, "model is required")
 		return nil, fmt.Errorf("missing model in request")
 	}
 
@@ -69,7 +69,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	// 为带 namespace 字段的 function_call 项。
 	effectiveTools, err := apicompat.EffectiveResponsesTools(&responsesReq)
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesInvalidRequest(c, err.Error())
 		return nil, fmt.Errorf("resolve responses tools: %w", err)
 	}
 	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
@@ -88,17 +88,17 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		}
 	}
 	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesInvalidRequest(c, err.Error())
 		return nil, err
 	}
 	if astraResponsesEffort(body, upstreamModel) == "persistent" {
 		err := fmt.Errorf("persistent reasoning requires a Responses-capable account")
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesInvalidRequest(c, err.Error())
 		return nil, err
 	}
 	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
 		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesInvalidRequest(c, err.Error())
 		return nil, err
 	}
 	customTools := apicompat.CustomToolNames(effectiveTools)
@@ -114,7 +114,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		ReasoningContentByID: s.reasoningContentByID,
 	})
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesInvalidRequest(c, err.Error())
 		return nil, fmt.Errorf("convert responses to chat completions: %w", err)
 	}
 
@@ -155,7 +155,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	chatBody = stripDeepSeekUnsupportedChatResponseFormat(account, chatBody)
 	chatBody, err = normalizeMistralChatRequest(account, chatBody)
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesInvalidRequest(c, err.Error())
 		return nil, err
 	}
 	if account.Platform == PlatformMistral {

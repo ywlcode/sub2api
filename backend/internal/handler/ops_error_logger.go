@@ -1163,11 +1163,11 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			logOpsStreamError(c, ops, status)
 			return
 		}
-		// A complete context rejection has already been classified at the
-		// semantic boundary. The captured terminal's generic message cannot
-		// discard its request ownership or SLA exclusion.
+		// Trust request validation and context-limit decisions made at the
+		// semantic boundary. Parsing the emitted SSE as an upstream failure
+		// would invent a provider status for a local rejection.
 		if marked, ok := service.GetOpsStreamError(c); ok && marked.RequestScoped &&
-			service.IsOpsContextLimitRejection(marked.IntendedStatus, 0, marked.Code+" "+marked.Message) {
+			(service.IsOpsRequestScopedError(c) || service.IsOpsContextLimitRejection(marked.IntendedStatus, 0, marked.Code+" "+marked.Message)) {
 			logOpsStreamError(c, ops, status)
 			if opsStreamErrorsAllRequestScoped(service.GetOpsStreamErrors(c)) {
 				logOpsRecoveredUpstream(c, ops, status)
@@ -2410,7 +2410,7 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	phase = classifyOpsPhase(errType, message, code)
 	if service.IsOpsRequestScopedError(c) {
 		// 失败由请求内容决定：只按错误类型分类，上游错误上下文不参与归因。
-		isBusinessLimited = classifyOpsIsBusinessLimited(errType, phase, code, status, message)
+		isBusinessLimited = errType == "invalid_request_error" || classifyOpsIsBusinessLimited(errType, phase, code, status, message)
 		return phase, isBusinessLimited, classifyOpsErrorOwner(phase, message), classifyOpsErrorSource(phase, message)
 	}
 	routingCapacityLimited := isOpsRoutingCapacityLimited(c)

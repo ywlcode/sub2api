@@ -571,9 +571,22 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	return &ccResp, usage, nil
 }
 
-// writeOpenAIResponsesFallbackError 以 /v1/responses 回退路径的既有错误格式回写
-// （裸 error 对象；不调用 MarkResponseCommitted，与原内联写法保持一致）。
+// Only pre-dispatch validation owns this marker. The shared writer also
+// handles errors from an actual Chat Completions upstream.
+func writeOpenAIResponsesInvalidRequest(c *gin.Context, message string) {
+	MarkOpsRequestScopedError(c, "invalid_request_error")
+	writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", message)
+}
+
+// Commit a single terminal response. A stream request still gets JSON until
+// compact or slot-wait keepalive has actually committed SSE headers.
 func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, message string) {
+	MarkResponseCommitted(c)
+	if StopOpenAICompactSSEKeepaliveCommitted(c) ||
+		(c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		writeOpenAICompactSSEFailureMessage(c, statusCode, errType, message)
+		return
+	}
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,

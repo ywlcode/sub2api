@@ -116,7 +116,10 @@ func writeOpenAICompactSSEFailureMessageParam(c *gin.Context, statusCode int, er
 	if c == nil {
 		return
 	}
-	MarkOpsStreamError(c, errType, message, statusCode)
+	MarkOpsStreamErrorValue(c, OpsStreamError{
+		ErrType: errType, Message: message, IntendedStatus: statusCode,
+		RequestScoped: IsOpsRequestScopedError(c),
+	})
 	payload, err := json.Marshal(map[string]any{
 		"type":            "response.failed",
 		"sequence_number": 0,
