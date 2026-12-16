@@ -1354,17 +1354,37 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		return resultWithUsage(), nil
 	}
 
-	// handleScanErr logs scanner errors if meaningful.
-	handleScanErr := func(err error) {
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+	writeInterruptionError := func(readErr error) {
+		if !clientOutputStarted || clientDisconnected || c.Request.Context().Err() != nil {
+			return
+		}
+		if readErr != nil {
+			s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_read_error", "OpenAI messages stream read error")
+		}
+		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream interrupted")
+		MarkResponseCommitted(c)
+	}
+
+	// A peer reset already writes its own typed terminal event. Never append a
+	// generic interruption to it, including on the keepalive path.
+	handleScanErr := func(err error) (*OpenAIForwardResult, error) {
+		releaseHeld()
+		if !clientDisconnected {
+			if resetErr, handled := handleOpenAIHTTP2PeerReset(c, account, requestID, err); handled {
+				return resultWithUsage(), resetErr
+			}
+		}
+		writeInterruptionError(err)
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai messages stream: read error",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
 		}
+		return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
-		if !clientOutputStarted && c.Request.Context().Err() != nil {
+		if c.Request.Context().Err() != nil {
 			clientDisconnected = true
 		}
 		result := resultWithUsage()
@@ -1376,6 +1396,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return result, s.newOpenAIStreamFailoverError(c, account, false, requestID, nil, message)
 		}
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)
+		writeInterruptionError(nil)
 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
@@ -1406,14 +1427,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			handleScanErr(err)
-			releaseHeld()
-			if !clientDisconnected {
-				if resetErr, handled := handleOpenAIHTTP2PeerReset(c, account, requestID, err); handled {
-					return resultWithUsage(), resetErr
-				}
-			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
+			return handleScanErr(err)
 		}
 		if frame, ok := parser.Finish(); ok {
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
@@ -1485,14 +1499,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				return missingTerminalErr()
 			}
 			if ev.err != nil {
-				handleScanErr(ev.err)
-				releaseHeld()
-				if !clientDisconnected {
-					if resetErr, handled := handleOpenAIHTTP2PeerReset(c, account, requestID, ev.err); handled {
-						return resultWithUsage(), resetErr
-					}
-				}
-				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)
+				return handleScanErr(ev.err)
 			}
 			lastDataAt = time.Now()
 			line := ev.line
@@ -1521,6 +1528,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				zap.Duration("interval", streamInterval),
 			)
 			releaseHeld()
+			writeInterruptionError(errOpenAISSEIdle)
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:

@@ -341,3 +341,21 @@ func TestOpenAIMessagesHTTPStatusFailoverExhaustedIgnoresPassthroughRule(t *test
 	require.NotEqual(t, http.StatusTeapot, rec.Code, "body: %q", body)
 	require.Equal(t, "Upstream service temporarily unavailable", gjson.Get(body, "error.message").String(), "body: %q", body)
 }
+
+func TestOpenAIMessagesReadErrorAfterContentEndsOnce(t *testing.T) {
+	rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+		accounts: preContentAccounts(2),
+		respond: func(int) (*http.Response, error) {
+			const stream = preContentHandlerCreated + `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
+			return preContentSSEResponse(io.NopCloser(io.MultiReader(strings.NewReader(stream), unexpectedEOFReader{}))), nil
+		},
+	})
+	require.Equal(t, 1, upstream.calls())
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	require.Contains(t, body, `"text":"partial"`)
+	require.NotContains(t, body, "event: message_stop")
+	require.Equal(t, 1, strings.Count(body, "event: error"))
+	requireEndsWithSSEError(t, body)
+	require.Contains(t, body, "Upstream stream interrupted")
+}
