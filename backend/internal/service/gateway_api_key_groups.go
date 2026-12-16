@@ -8,7 +8,7 @@ func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, mod
 	ctx = s.withGroupContext(ctx, group)
 	platform, forced, err := s.resolvePlatform(ctx, &group.ID, group, model)
 	if err != nil {
-		return APIKeyGroupAvailability{}, nil
+		return APIKeyGroupAvailability{}, err
 	}
 	if group.Platform == PlatformComposite {
 		decision, ok, err := s.resolveCompositeRouteDecision(ctx, group, model, CompositeRouteEndpointAny)
@@ -25,9 +25,7 @@ func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, mod
 		ctx, _ = WithGatewayTokenRequestPricing(ctx)
 		ctx = s.withGatewayProfitControlGate(ctx, &group.ID)
 	}
-	if s.checkChannelPricingRestriction(ctx, &group.ID, model) {
-		return APIKeyGroupAvailability{}, nil
-	}
+	restricted := s.checkChannelPricingRestriction(ctx, &group.ID, model)
 	routingModel := model
 	if rewrite, ok := channelRewriteForRoutingModel(ctx, routingModel); ok {
 		routingModel = rewrite.publicModel
@@ -36,6 +34,9 @@ func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, mod
 	ctx = channelMapping.WithModelRoutingContext(ctx, routingModel)
 	if channelMapping.MappedModel != "" {
 		model = channelMapping.MappedModel
+	}
+	if restricted {
+		return s.unavailableAPIKeyGroup(ctx, group.ID, model, platform), nil
 	}
 	accounts, _, err := s.listSchedulableAccounts(ctx, &group.ID, platform, forced)
 	if err != nil {
@@ -60,7 +61,7 @@ func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, mod
 		eligible = append(eligible, AccountWithConcurrency{ID: account.ID, MaxConcurrency: account.Concurrency})
 	}
 	if len(eligible) == 0 {
-		return APIKeyGroupAvailability{}, nil
+		return s.unavailableAPIKeyGroup(ctx, group.ID, model, platform), nil
 	}
 	if s.concurrencyService == nil {
 		return APIKeyGroupAvailability{Available: true}, nil
@@ -70,6 +71,14 @@ func (s *GatewayService) ProbeAPIKeyGroup(ctx context.Context, group *Group, mod
 		return APIKeyGroupAvailability{}, err
 	}
 	return groupAvailabilityFromLoads(eligible, loads), nil
+}
+
+// Preserve the routing context and mapped model, not the reduced scheduler
+// pool: a supporting account may be absent from that pool during a cooldown.
+func (s *GatewayService) unavailableAPIKeyGroup(ctx context.Context, groupID int64, model, platform string) APIKeyGroupAvailability {
+	return APIKeyGroupAvailability{DiagnoseModel: func() ModelAvailabilityDiagnosis {
+		return s.DiagnoseModelAvailabilityForPlatform(ctx, &groupID, model, platform)
+	}}
 }
 
 // A full account can still accept queued work in the preferred group.

@@ -96,8 +96,20 @@ func ResolveResponsesWebSocketGroup(c *gin.Context, frame []byte) (*service.APIK
 	return key, nil
 }
 
-// Keep the status private in the HTTP handshake; after upgrade the handler
-// maps these ordinary authorization errors to WS policy/retry close codes.
-func ResponsesWebSocketGroupErrorRetryable(err error) bool {
-	return infraerrors.Code(err) >= http.StatusInternalServerError
+// After the upgrade only expose known selection failures, never internal
+// routing or authorization errors in a WebSocket close reason.
+func ResponsesWebSocketGroupFailure(c *gin.Context, err error) (reason string, retryable bool) {
+	if infraerrors.Code(err) >= http.StatusInternalServerError {
+		return "No selected group is currently available for this request", true
+	}
+	switch infraerrors.Reason(err) {
+	case service.ErrAPIKeyGroupModelNotFound.Reason:
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		MarkIngressRejected(c, IngressRejectModelNotAllowed)
+		return service.ErrAPIKeyGroupModelNotFound.Message, false
+	case service.ErrDailyLimitExceeded.Reason, service.ErrWeeklyLimitExceeded.Reason, service.ErrMonthlyLimitExceeded.Reason:
+		return infraerrors.Message(err), false
+	default:
+		return "No selected group is available for this request", false
+	}
 }

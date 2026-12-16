@@ -94,6 +94,10 @@ func selectAPIKeyRequestGroup(c *gin.Context, keys *service.APIKeyService, subsc
 	selected, err := resolveAPIKeyRequestGroup(c, keys, subscriptions, cfg, key, google, nil)
 	if err != nil {
 		status, reason, message := infraerrors.Code(err), infraerrors.Reason(err), infraerrors.Message(err)
+		if status == http.StatusNotFound && reason == service.ErrAPIKeyGroupModelNotFound.Reason {
+			rejectAPIKeyMappedModel(c, message)
+			return nil, err
+		}
 		if status >= 500 {
 			message = "No selected group is currently available for this request"
 		}

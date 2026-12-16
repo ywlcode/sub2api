@@ -3202,11 +3202,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	if middleware2.ResponsesWebSocketGroupPending(c) {
 		selected, selectErr := middleware2.ResolveResponsesWebSocketGroup(c, firstMessage)
 		if selectErr != nil {
+			reason, retryable := middleware2.ResponsesWebSocketGroupFailure(c, selectErr)
 			status := coderws.StatusPolicyViolation
-			if middleware2.ResponsesWebSocketGroupErrorRetryable(selectErr) {
+			if retryable {
 				status = coderws.StatusTryAgainLater
 			}
-			closeOpenAIClientWS(wsConn, status, "No selected group is available for this request")
+			closeOpenAIClientWS(wsConn, status, reason)
 			return
 		}
 		apiKey = selected

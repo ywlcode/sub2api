@@ -16,10 +16,15 @@ const maxAPIKeyGroups = 5
 // without requiring a concrete model or a schedulable inference account.
 const APIKeyGroupKindModelList = "model_list"
 
+var ErrAPIKeyGroupModelNotFound = infraerrors.NotFound("model_not_found", "The requested model is not supported by any configured account in the eligible groups")
+
 // APIKeyGroupAvailability describes a snapshot, not a reservation. The selected
 // group's normal admission and account scheduler still own the final checks.
 type APIKeyGroupAvailability struct {
 	Available bool
+	// Only consult persistent model configuration if every fallback failed.
+	// A missing diagnosis is not evidence that the model is unsupported.
+	DiagnoseModel func() ModelAvailabilityDiagnosis
 }
 
 type APIKeyGroupRouter interface {
@@ -216,8 +221,12 @@ func (s *APIKeyService) SelectRequestGroup(ctx context.Context, key *APIKey, mod
 	if s.groupRouter == nil || s.localAuth != nil {
 		return nil, infraerrors.ServiceUnavailable("MULTI_GROUP_ROUTING_UNAVAILABLE", "Multi-group routing is unavailable on this gateway")
 	}
-	eligible := false
-	var lastErr error
+	var billingErr, probeErr error
+	var unavailable []APIKeyGroupAvailability
+	model := ""
+	if len(models) > 0 {
+		model = models[0]
+	}
 	for _, id := range key.ConfiguredGroupIDs() {
 		group, err := s.requestGroup(ctx, id)
 		if err != nil {
@@ -254,7 +263,7 @@ func (s *APIKeyService) SelectRequestGroup(ctx context.Context, key *APIKey, mod
 					if errors.Is(subErr, ErrBillingServiceUnavailable) {
 						return nil, subErr
 					}
-					lastErr = subErr
+					billingErr = subErr
 					continue
 				}
 			}
@@ -280,28 +289,45 @@ func (s *APIKeyService) SelectRequestGroup(ctx context.Context, key *APIKey, mod
 		if kind == APIKeyGroupKindModelList {
 			return candidate, nil
 		}
-		eligible = true
-		model := ""
-		if len(models) > 0 {
-			model = models[0]
-		}
 		availability, err := s.groupRouter.ProbeAPIKeyGroup(ctx, group, model, kind)
 		if err != nil {
-			lastErr = err
+			probeErr = err
 			continue
 		}
-		if !availability.Available {
-			continue
+		if availability.Available {
+			return candidate, nil
 		}
-		return candidate, nil
+		unavailable = append(unavailable, availability)
 	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	if !eligible {
+	// Once any permitted group passed billing, another group's quota no
+	// longer explains the failure, regardless of the configured order.
+	if len(unavailable) == 0 && probeErr == nil {
+		if billingErr != nil {
+			return nil, billingErr
+		}
 		return nil, infraerrors.Forbidden("NO_ELIGIBLE_API_KEY_GROUP", "No selected group permits this request or has usable billing entitlement")
 	}
-	return nil, infraerrors.ServiceUnavailable("NO_AVAILABLE_API_KEY_GROUP", "No selected group currently has accounts available for this model")
+	if probeErr == nil && model != "" && allGroupsLackModel(unavailable) {
+		return nil, ErrAPIKeyGroupModelNotFound
+	}
+	err := infraerrors.ServiceUnavailable("NO_AVAILABLE_API_KEY_GROUP", "No selected group currently has accounts available for this model")
+	if probeErr != nil {
+		return nil, err.WithCause(probeErr)
+	}
+	return nil, err
+}
+
+func allGroupsLackModel(groups []APIKeyGroupAvailability) bool {
+	for _, group := range groups {
+		if group.DiagnoseModel == nil {
+			return false
+		}
+		diag := group.DiagnoseModel()
+		if !diag.Complete || !diag.HasAccountsInPool || diag.HasModelSupport {
+			return false
+		}
+	}
+	return len(groups) > 0
 }
 
 // checkRequestGroupSubscription reuses the normal auth metadata cache and live

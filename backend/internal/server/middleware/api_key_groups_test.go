@@ -4,6 +4,7 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,103 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type multiGroupFailureProbe struct {
+	groups    []int64
+	diagnosis service.ModelAvailabilityDiagnosis
+}
+
+func (p *multiGroupFailureProbe) ProbeAPIKeyGroup(_ context.Context, group *service.Group, _, _ string) (service.APIKeyGroupAvailability, error) {
+	p.groups = append(p.groups, group.ID)
+	return service.APIKeyGroupAvailability{DiagnoseModel: func() service.ModelAvailabilityDiagnosis { return p.diagnosis }}, nil
+}
+
+func TestMultiGroupExhaustedSubscriptionErrorResponses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	now := time.Now()
+	limit := 10.0
+	groups := map[int64]*service.Group{
+		1: {ID: 1, Status: service.StatusActive, Platform: service.PlatformComposite, SubscriptionType: service.SubscriptionTypeSubscription, DailyLimitUSD: &limit},
+		2: {ID: 2, Status: service.StatusActive, Platform: service.PlatformComposite},
+	}
+	subs := &stubUserSubscriptionRepo{getActive: func(context.Context, int64, int64) (*service.UserSubscription, error) {
+		return &service.UserSubscription{ID: 20, UserID: 7, GroupID: 1, Status: service.SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour),
+			DailyWindowStart: &now, WeeklyWindowStart: &now, MonthlyWindowStart: &now, DailyUsageUSD: limit}, nil
+	}}
+	subscriptions := service.NewSubscriptionService(nil, subs, nil, nil, cfg)
+	t.Cleanup(subscriptions.Stop)
+	for _, tc := range []struct {
+		path    string
+		balance float64
+		status  int
+		code    string
+	}{
+		{"/v1/chat/completions", 10, 404, "model_not_found"},
+		{"/v1/responses", 10, 404, "model_not_found"},
+		{"/v1/messages", 10, 404, "not_found_error"},
+		{"/v1beta/models/missing:generateContent", 10, 404, "NOT_FOUND"},
+		{"/v1/responses", 10, 503, "NO_AVAILABLE_API_KEY_GROUP"},
+		{"/v1/responses", 0, 429, "DAILY_LIMIT_EXCEEDED"},
+	} {
+		t.Run(tc.path+"/"+tc.code, func(t *testing.T) {
+			key := &service.APIKey{ID: 10, Key: "group-error-test", UserID: 7, Status: service.StatusActive, GroupIDs: []int64{1, 2},
+				GroupID: &groups[1].ID, Group: groups[1], User: &service.User{ID: 7, Status: service.StatusActive, Balance: tc.balance}}
+			keys := service.NewAPIKeyService(&stubApiKeyRepo{getByKey: func(context.Context, string) (*service.APIKey, error) {
+				return key, nil
+			}}, nil, modelListGroupRepo{groups: groups}, subs, nil, nil, cfg)
+			probe := &multiGroupFailureProbe{diagnosis: service.ModelAvailabilityDiagnosis{Complete: true, HasAccountsInPool: true, HasModelSupport: tc.status == 503}}
+			keys.SetGroupRouter(probe)
+			auth := gin.HandlerFunc(NewAPIKeyAuthMiddleware(keys, subscriptions, cfg))
+			pattern := tc.path
+			if strings.HasPrefix(tc.path, "/v1beta/") {
+				auth = APIKeyAuthWithSubscriptionGoogle(keys, subscriptions, cfg)
+				pattern = "/v1beta/models/*modelAction"
+			}
+			r := gin.New()
+			r.POST(pattern, func(c *gin.Context) {
+				c.Next()
+				if tc.status == 404 {
+					require.Equal(t, service.OpsClientBusinessLimitedReasonLocalModelConfiguration, service.OpsClientBusinessLimitedReason(c))
+				}
+			}, auth, func(*gin.Context) { t.Fatal("rejected request reached inference handler") })
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"missing","stream":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+key.Key)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			require.True(t, json.Valid(w.Body.Bytes()), w.Body.String())
+			require.Contains(t, w.Body.String(), `"`+tc.code+`"`)
+			if tc.balance == 0 {
+				require.Empty(t, probe.groups)
+			} else {
+				require.Equal(t, []int64{2}, probe.groups)
+			}
+
+			if tc.path != "/v1/responses" || tc.balance == 0 {
+				return // With no entitlement, authentication fails before the WS upgrade.
+			}
+			checkedFrame := false
+			r.GET(tc.path, auth, func(c *gin.Context) {
+				require.True(t, ResponsesWebSocketGroupPending(c))
+				_, err := ResolveResponsesWebSocketGroup(c, []byte(`{"type":"response.create","model":"missing"}`))
+				require.Error(t, err)
+				reason, retryable := ResponsesWebSocketGroupFailure(c, err)
+				require.Equal(t, tc.status == 503, retryable)
+				require.Contains(t, reason, map[int]string{404: "model is not supported", 503: "currently available"}[tc.status])
+				require.False(t, c.Writer.Written(), "do not write HTTP errors after the upgrade")
+				checkedFrame = true
+			})
+			ws := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			ws.Header.Set("Upgrade", "websocket")
+			ws.Header.Set("Connection", "Upgrade")
+			ws.Header.Set("Authorization", "Bearer "+key.Key)
+			r.ServeHTTP(httptest.NewRecorder(), ws)
+			require.True(t, checkedFrame)
+		})
+	}
+}
 
 type modelListGroupRepo struct {
 	service.GroupRepository
