@@ -339,9 +339,14 @@ func TestForwardMessages_ChatFallbackStreamIdleTimeoutSkipsFinalize(t *testing.T
 func TestCCStreamIdlePartialLineAndSlowConsumer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pr, pw := io.Pipe()
-		defer pw.Close()
-		defer pr.Close()
+		writerDone := make(chan struct{})
+		defer func() {
+			_ = pr.Close()
+			<-writerDone // The writer may still be asleep when the idle timer fires.
+		}()
 		go func() {
+			defer close(writerDone)
+			defer pw.Close()
 			if _, err := io.WriteString(pw, "data: first\r\n"); err != nil {
 				return
 			}
