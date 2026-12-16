@@ -164,6 +164,11 @@
     "github.com/Wei-Shaw/sub2api/pkg/pluginapi/v1": 0.005
   },
   "focus_groups": {
+    "github.com/Wei-Shaw/sub2api/internal/handler/admin": [
+      {
+        "TestAdminReportPostgresColdNinetyDaysAndCoveredRead": 98.0
+      }
+    ],
     "github.com/Wei-Shaw/sub2api/internal/repository": [
       {
         "TestCacheBillingJournalRecoveryAndConflictingRetry": 4.407,
@@ -235,30 +240,32 @@
       {
         "TestAPIKeyCacheSubscriberProbesIdleSocketAndDetectsBlackhole": 14.508,
         "TestAccountsToService_LargeActiveAccountSetDoesNotExceedPostgresParameterLimit": 0.076,
-        "TestBatchSubmitSnapshotDatabaseRoundTripThenSettlement": 9.464,
         "TestOAuthDegradationOutboxSchedulerChain": 20.862,
         "TestProviderProfitChargesLargeWindowAtomicReplay": 16.948,
-        "TestSiteAccountSwitchChangesGrantAndRoutingWithoutRestart": 15.33,
-        "TestSiteAuthCacheRecoversAfterRolledBackInstall": 12.301,
         "TestSiteAuthCacheTracksConfigCommitsNotMoneyOrHeartbeats": 13.602,
         "TestSiteContractReviewedColumnsAndCachePricing": 15.994,
-        "TestSiteContractUltrafastBillingAndProxyIsolation": 12.083,
         "TestSiteDeferredClockBillRetriesWithoutBlockingOthers": 16.344,
-        "TestSiteDeliveredReceiptLossRetransmitsWithoutDoubleCharge": 12.755,
-        "TestSiteDeliveryPoisonLostACKAndCacheOutage": 23.955,
         "TestSiteModerationAllPlatformsChangesOnlySecondaryAdmission": 16.055,
         "TestSiteReconciliationManualSettlementAndWaiver": 15.076,
+        "TestSiteReviewLegacyLimitedKeyForwardsToPrimary": 15.885,
+        "TestSiteReviewSecondaryRetentionProtectsUnsettledMoney": 20.113,
+        "TestSmartProtocolPassthroughPartialBilling": 18.736,
+        "TestUsageBillingRawQuoteBoundarySurvivesStorageWithoutDoubleRounding": 11.195,
+        "TestUserLiveLoadRegionalCreateSDPTerminalFailureClosesJoint": 1.522
+      },
+      {
+        "TestBatchSubmitSnapshotDatabaseRoundTripThenSettlement": 9.464,
+        "TestSiteAccountSwitchChangesGrantAndRoutingWithoutRestart": 15.33,
+        "TestSiteAuthCacheRecoversAfterRolledBackInstall": 12.301,
+        "TestSiteContractUltrafastBillingAndProxyIsolation": 12.083,
+        "TestSiteDeliveredReceiptLossRetransmitsWithoutDoubleCharge": 12.755,
+        "TestSiteDeliveryPoisonLostACKAndCacheOutage": 23.955,
         "TestSiteReconciliationRetriesLegacyRejectedBill": 14.088,
         "TestSiteRejectedIdentityCollisionDoesNotRollbackOtherBills": 12.206,
         "TestSiteRequestPolicyDependenciesAndQuality": 15.777,
-        "TestSiteReviewLegacyLimitedKeyForwardsToPrimary": 15.885,
-        "TestSiteReviewSecondaryRetentionProtectsUnsettledMoney": 20.113,
         "TestSiteTimingReconcilesArrivalOrderAndClientRetries": 15.596,
         "TestSiteUploadDuringSnapshotKeepsReceiptsAndDebitsTogether": 11.899,
-        "TestSmartProtocolPassthroughPartialBilling": 18.736,
-        "TestUsageBillingRawQuoteBoundarySurvivesStorageWithoutDoubleRounding": 11.195,
-        "TestUsageClientContextPersistence": 46.738,
-        "TestUserLiveLoadRegionalCreateSDPTerminalFailureClosesJoint": 1.522
+        "TestUsageClientContextPersistence": 46.738
       }
     ],
     "github.com/Wei-Shaw/sub2api/internal/service": [

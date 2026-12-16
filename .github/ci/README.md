@@ -19,13 +19,13 @@ python3 -m pip install PyYAML==6.0.3
 python3 -m unittest discover -s .github/ci -p 'test_*.py' -v
 ```
 
-验证使用临时 Git 仓库和模拟 GitHub 返回值。分片回归会用本机 Go 在临时小模块中实际执行 5 个单元分片和 10 个集成分片，无需 Docker 或产品数据库。
+验证使用临时 Git 仓库和模拟 GitHub 返回值。分片回归会用本机 Go 在临时小模块中实际执行 5 个单元分片和 12 个集成分片，无需 Docker 或产品数据库。
 
 ## Go 测试并行与耗时报告
 
-后端选择器分别决定 `unit-test` 和 `integration-test`。单元测试用 5 个 runner，集成测试用 10 个 `integration-shard` runner。`integration-test` 合并并验证十片结果，`test` 仍是后端总检查。复用集成证据要求十个 worker 和汇总 job 全部成功，且源码、helper、权重、worker 和汇总定义一致。手动、标签与发布分支 push 仍全量运行，已取消的工作流不再排队汇总。
+后端选择器分别决定 `unit-test` 和 `integration-test`。单元测试用 5 个 runner，集成测试用 12 个 `integration-shard` runner。`integration-test` 合并并验证十二片结果，`test` 仍是后端总检查。复用集成证据要求十二个 worker 和汇总 job 全部成功，且源码、helper、权重、worker 和汇总定义一致。手动、标签与发布分支 push 仍全量运行，已取消的工作流不再排队汇总。
 
-`.github/ci/go_tests.py` 用对应 build tag 的 `go list ./...` 动态发现全部包。单元测试的 `handler` 和 `service` 各拆两组，集成测试的 `repository` 拆四组、`service` 拆两组。两套权重分别在 `go-test-weights.json` 和 `go-integration-weights.json` 中。每个包的 `focus_groups` 由若干互斥的顶层测试名清单组成，每组用精确的 `-run` 表达式执行。另有一组用 `-skip` 排除全部已列名称，自动接收新增和改名的测试。子测试跟随父项。各组与其余整包按历史耗时从重到轻分配到当前最轻的分片。新包按 1 秒估算，零耗时包按数量分散。
+`.github/ci/go_tests.py` 用对应 build tag 的 `go list ./...` 动态发现全部包。单元测试的 `handler` 和 `service` 各拆两组，集成测试的 `repository` 拆五组，`handler/admin`、`service` 各拆两组。两套权重分别在 `go-test-weights.json` 和 `go-integration-weights.json` 中。每个包的 `focus_groups` 由若干互斥的顶层测试名清单组成，每组用精确的 `-run` 表达式执行。另有一组用 `-skip` 排除全部已列名称，自动接收新增和改名的测试。子测试跟随父项。各组与其余整包按历史耗时从重到轻分配到当前最轻的分片。新包按 1 秒估算，零耗时包按数量分散。
 
 单元整包继续用 `make test-unit-packages`，拆包用相同的 `go test -json -tags=unit` 加分组参数。嵌套收款模块的 `test-collection` 在第 0 片执行一次。各单元分片检查包结束事件，对拆分包另外用 `go test -list` 枚举当前顶层 Test、Fuzz 和 Example，核对本片应执行的清单。
 
@@ -42,7 +42,7 @@ python3 -m unittest discover -s .github/ci -p 'test_*.py' -v
 - `*.jsonl`：原始 `go test -json` 事件流，可直接使用 jq；make 命令回显等非 JSON 文本保留在 `.log` 中。
 - `*.log`：还原的测试输出；编译器 stderr 另见 Actions 日志。
 - `timings.json`、`summary.md`：命令墙钟时间、退出码、package / case 最慢 30 项、pass/fail/skip 计数。
-- `shards.json`：单元五片包列表；集成包含当前完整包清单及十片分配。汇总工件保留原 `integration.jsonl`、`integration.log`、`timings.json` 和 `summary.md`。原始流按片拼接，拆分包每组各有一条包完成事件；每次命令墙钟时间独立记录，不将并行命令耗时相加当作 CI 墙钟。
+- `shards.json`：单元五片包列表；集成包含当前完整包清单及十二片分配。汇总工件保留原 `integration.jsonl`、`integration.log`、`timings.json` 和 `summary.md`。原始流按片拼接，拆分包每组各有一条包完成事件；每次命令墙钟时间独立记录，不将并行命令耗时相加当作 CI 墙钟。
 
 [Go JSON 事件](https://pkg.go.dev/cmd/test2json)中的 Elapsed 不包含编译和 runner 排队；命中测试缓存时可能回放之前的耗时，嵌套/并行用例也不能直接累加。对比 Actions 的排队时间、每组最慢的 job/step 墙钟、汇总时间及缓存命中情况，再评估实际加速。
 
@@ -54,7 +54,11 @@ python3 -m unittest discover -s .github/ci -p 'test_*.py' -v
 2. **预计或实测有超出 600 秒的风险时，必须在同次改动中给受影响的矩阵至少增加 1 片，重新分配并复算。** 同步修改工作流矩阵、集成片数常量（若涉及集成）、权重和回归用例。若单个测试或固定开销就超预算，先拆分测试或降低重复开销，保留断言和隔离。
 3. 在候选 SHA 上核对各片成功、覆盖完整和最慢耗时。记录 run、缓存状态和超预算原因，检查冷、热缓存的差异。保留超时样本，修正后复测。禁止通过超时截断、跳测或只选最快的重跑样本达标。
 
-### 5 + 10 的估算依据
+### 5 + 12 的估算依据
+
+[49776074321](https://github.com/ywlcode/sub2api/actions/runs/49776074321) 全部成功，但集成第 8 片整片 601 秒，第 1 片 598 秒。第 8 片两项报表分别运行 103、48 秒；第 1 片的数据库测试组为 256 秒。拆开报表测试，把原数据库组按权重分为两组，共增加两片。每个分包的新增测试继续由补集接收，汇总校验仍要求所有分片和顶层测试完整。
+
+### 原 5 + 10 的估算依据
 
 2026-12-16 [49772311491](https://github.com/ywlcode/sub2api/actions/runs/49772311491) 的单元最慢 586 秒，集成第 0、4、5 片分别 733、674、602 秒（含失败样本）。单元增加一片分担整包；集成把 `repository` 补集里合计约 153 秒的 38 项移入新的具名组，按实测耗时的 1.3 倍估重。分配依据包含各片的编译与数据库启动开销；增加并行度避免把整包与慢组堆在同一个 runner。测试目标、片内串行和完整性校验不变。下方保留原矩阵的估算来源。
 
