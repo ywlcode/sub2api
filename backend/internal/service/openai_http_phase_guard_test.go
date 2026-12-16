@@ -77,7 +77,7 @@ func TestOpenAIForwardFirstOutputTimeoutDoesNotExpireNextUpload(t *testing.T) {
 		// The first account accepts the body and returns HTTP 200, but its
 		// stream never advances past the preamble.
 		reader, writer := io.Pipe()
-		defer writer.Close()
+		defer func() { require.NoError(t, writer.Close()) }()
 		first := newStreamLineageSSEResponse()
 		first.Body = reader
 		go func() { _, _ = io.WriteString(writer, streamLineageCreatedEvent) }()
@@ -108,7 +108,8 @@ func TestOpenAIForwardFirstOutputTimeoutDoesNotExpireNextUpload(t *testing.T) {
 		require.Equal(t, 1, strings.Count(rec.Body.String(), "response.completed"))
 		require.NotContains(t, rec.Body.String(), "response.failed")
 		require.NotContains(t, rec.Body.String(), "upload_timeout")
-		events := c.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
+		events, ok := c.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
+		require.True(t, ok)
 		require.Len(t, events, 1)
 		require.Equal(t, "first_output_timeout", events[0].Kind)
 		require.Equal(t, account.ID, events[0].AccountID)
