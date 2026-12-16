@@ -1207,7 +1207,7 @@ type GatewayConfig struct {
 	OpenAIFirstOutputTimeoutSeconds int `mapstructure:"openai_first_output_timeout_seconds"`
 	// Only authenticated plugin responses may opt into early metadata delivery.
 	OpenAIPluginSSEEarlyEventsEnabled bool `mapstructure:"openai_plugin_sse_early_events_enabled"`
-	// HTTP submission deadline shared across retries; zero disables it.
+	// HTTP submission timeout shared until a successful write or response; zero disables it.
 	OpenAIUploadTimeoutSeconds int `mapstructure:"openai_upload_timeout_seconds"`
 	// Non-OpenAI shared HTTP sends: upload deadline (0 disables) and the maximum
 	// billing drain after a disconnected client has received upstream headers.

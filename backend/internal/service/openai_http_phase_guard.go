@@ -19,13 +19,14 @@ type openAIHTTPBudgetKey struct{}
 
 const openAIHTTPBudgetGinKey = "openai_http_phase_budget"
 
-// This state belongs to the inbound request, not to a selected account. All
-// Forward calls on the same Gin context therefore consume the same deadlines.
+// The pre-output budget spans the entire inbound request. Only attempts that
+// have not finished submitting the request share an upload deadline.
 type openAIHTTPBudget struct {
 	mu             sync.Mutex
 	started        time.Time
 	preOutputLimit time.Duration
 	uploadDeadline time.Time
+	uploadDone     <-chan struct{}
 	progress       chan struct{}
 	progressOnce   sync.Once
 }
@@ -148,18 +149,6 @@ func (s *OpenAIGatewayService) guardOpenAIHTTPRequest(req *http.Request, account
 		return req, nil
 	}
 	uploadLimit := s.openAIUploadTimeout(account)
-	budget.mu.Lock()
-	if uploadLimit > 0 {
-		candidate := time.Now().Add(uploadLimit)
-		if budget.uploadDeadline.IsZero() || candidate.Before(budget.uploadDeadline) {
-			budget.uploadDeadline = candidate
-		}
-	}
-	uploadDeadline := budget.uploadDeadline
-	budget.mu.Unlock()
-	if uploadLimit <= 0 {
-		uploadDeadline = time.Time{}
-	}
 	var totalDeadline time.Time
 	if budget.preOutputLimit > 0 {
 		select {
@@ -168,18 +157,18 @@ func (s *OpenAIGatewayService) guardOpenAIHTTPRequest(req *http.Request, account
 			totalDeadline = budget.started.Add(budget.preOutputLimit)
 		}
 	}
-	if uploadDeadline.IsZero() && totalDeadline.IsZero() {
+	if uploadLimit <= 0 && totalDeadline.IsZero() {
 		return req, nil
 	}
 	ctx, cancel := context.WithCancelCause(req.Context())
 	g := &openAIHTTPPhaseGuard{ctx: ctx, cancel: cancel, uploaded: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
+	uploadDeadline := budget.beginUpload(uploadLimit, g.uploaded)
 	// Reject an already expired budget before another upstream submission.
-	if (!uploadDeadline.IsZero() && !time.Now().Before(uploadDeadline)) || (!totalDeadline.IsZero() && !time.Now().Before(totalDeadline)) {
-		phase := "pre_output_budget"
-		if !uploadDeadline.IsZero() && !time.Now().Before(uploadDeadline) {
-			phase = "upload_timeout"
-		}
-		cancel(&openAIHTTPPhaseTimeout{phase: phase})
+	now := time.Now()
+	if !uploadDeadline.IsZero() && !now.Before(uploadDeadline) {
+		g.expireUpload()
+	} else if !totalDeadline.IsZero() && !now.Before(totalDeadline) {
+		cancel(&openAIHTTPPhaseTimeout{phase: "pre_output_budget"})
 	}
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 		if info.Err == nil {
@@ -190,7 +179,36 @@ func (s *OpenAIGatewayService) guardOpenAIHTTPRequest(req *http.Request, account
 	return req.Clone(httptrace.WithClientTrace(ctx, trace)), g
 }
 
+func (b *openAIHTTPBudget) beginUpload(limit time.Duration, done <-chan struct{}) time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// A successful write or early response ended the previous upload. Time
+	// spent waiting for headers or model output must not expire the next one.
+	// Only inspect the last attempt: a late callback on an older transport
+	// must never clear the deadline of a newer upload.
+	select {
+	case <-b.uploadDone:
+		b.uploadDeadline = time.Time{}
+	default:
+	}
+	b.uploadDone = done
+	if limit <= 0 {
+		return time.Time{}
+	}
+	candidate := time.Now().Add(limit)
+	if b.uploadDeadline.IsZero() || candidate.Before(b.uploadDeadline) {
+		b.uploadDeadline = candidate
+	}
+	return b.uploadDeadline
+}
+
 func (g *openAIHTTPPhaseGuard) uploadComplete() { g.uploadOnce.Do(func() { close(g.uploaded) }) }
+
+// Completion and expiry compete for the same decision. If expiry wins, a
+// delayed WroteRequest or response must not reopen the exhausted budget.
+func (g *openAIHTTPPhaseGuard) expireUpload() {
+	g.uploadOnce.Do(func() { g.cancel(&openAIHTTPPhaseTimeout{phase: "upload_timeout"}) })
+}
 
 func (g *openAIHTTPPhaseGuard) watch(uploadDeadline, totalDeadline time.Time, progress <-chan struct{}) {
 	defer close(g.done)
@@ -227,14 +245,8 @@ func (g *openAIHTTPPhaseGuard) watch(uploadDeadline, totalDeadline time.Time, pr
 			}
 			totalCh, progress = nil, nil
 		case <-uploadCh:
-			select {
-			case <-g.uploaded:
-				uploadCh, uploaded = nil, nil
-				continue
-			default:
-			}
-			g.cancel(&openAIHTTPPhaseTimeout{phase: "upload_timeout"})
-			return
+			g.expireUpload()
+			uploadCh, uploaded = nil, nil
 		case <-totalCh:
 			select {
 			case <-progress:

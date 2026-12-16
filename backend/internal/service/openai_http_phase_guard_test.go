@@ -44,10 +44,18 @@ func TestOpenAIUploadDeadlineSurvivesDetachAndDoesNotAuthorizeReplay(t *testing.
 		var failover *UpstreamFailoverError
 		require.False(t, errors.As(err, &failover))
 		require.Equal(t, http.StatusGatewayTimeout, c.Writer.Status())
+
+		// A late transport callback must not turn a terminal upload timeout
+		// into a completed submission that can start another upload.
+		httptrace.ContextClientTrace(req.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		retry, next := svc.guardOpenAIHTTPRequest(phaseGuardTestRequest(t, svc, c), account)
+		defer next.close()
+		require.ErrorAs(t, context.Cause(retry.Context()), &phaseErr)
+		require.Equal(t, "upload_timeout", phaseErr.phase)
 	})
 }
 
-func TestOpenAIHTTPDeadlinesAreSharedAcrossAccountAttempts(t *testing.T) {
+func TestOpenAIHTTPUnfinishedUploadSharesDeadlineAcrossAccountAttempts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAIUploadTimeoutSeconds: 2, OpenAIPreOutputBudgetSeconds: 3}}}
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -61,6 +69,72 @@ func TestOpenAIHTTPDeadlinesAreSharedAcrossAccountAttempts(t *testing.T) {
 		var phaseErr *openAIHTTPPhaseTimeout
 		require.ErrorAs(t, context.Cause(req.Context()), &phaseErr)
 		require.Equal(t, "upload_timeout", phaseErr.phase, "second account must not get another full upload budget")
+	})
+}
+
+func TestOpenAIForwardFirstOutputTimeoutDoesNotExpireNextUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The first account accepts the body and returns HTTP 200, but its
+		// stream never advances past the preamble.
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		first := newStreamLineageSSEResponse()
+		first.Body = reader
+		go func() { _, _ = io.WriteString(writer, streamLineageCreatedEvent) }()
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			first, newStreamLineageSSEResponse(streamLineageDeltaEvent, streamLineageDoneEvent),
+		}}
+		svc := newStreamLineageHTTPService(upstream)
+		svc.cfg.Gateway.OpenAIUploadTimeoutSeconds = 120
+		svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 180
+		c, rec := newStreamLineageTestContext("first-output-failover")
+		body := []byte(`{"model":"gpt-6.3-astra","stream":true,"input":"hello"}`)
+		account := newStreamLineageHTTPAccount()
+		start := time.Now()
+		_, err := svc.Forward(context.Background(), c, account, body)
+		var failover *UpstreamFailoverError
+		require.ErrorAs(t, err, &failover)
+		require.Contains(t, string(failover.ResponseBody), "first_output_timeout")
+		require.True(t, failover.SafeToFailoverAfterWrite)
+		require.Equal(t, 180*time.Second, time.Since(start))
+		require.Empty(t, rec.Body.String())
+
+		next := newStreamLineageHTTPAccount()
+		next.ID++
+		result, err := svc.Forward(context.Background(), c, next, body)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Len(t, upstream.requests, 2)
+		require.Equal(t, 1, strings.Count(rec.Body.String(), "response.completed"))
+		require.NotContains(t, rec.Body.String(), "response.failed")
+		require.NotContains(t, rec.Body.String(), "upload_timeout")
+		events := c.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
+		require.Len(t, events, 1)
+		require.Equal(t, "first_output_timeout", events[0].Kind)
+		require.Equal(t, account.ID, events[0].AccountID)
+	})
+}
+
+func TestOpenAIHTTPCompletedWriteEndsUploadDeadlineBeforeHeaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAIUploadTimeoutSeconds: 120}}}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		req, first := svc.guardOpenAIHTTPRequest(phaseGuardTestRequest(t, svc, c), &Account{ID: 1, Platform: PlatformOpenAI})
+		httptrace.ContextClientTrace(req.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		time.Sleep(180 * time.Second)
+		_, err := first.finish(nil, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		account := &Account{ID: 2, Platform: PlatformOpenAI, Extra: map[string]any{"openai_upload_timeout_seconds": 10}}
+		retry, next := svc.guardOpenAIHTTPRequest(phaseGuardTestRequest(t, svc, c), account)
+		defer next.close()
+		time.Sleep(9 * time.Second)
+		require.NoError(t, retry.Context().Err())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		var phaseErr *openAIHTTPPhaseTimeout
+		require.ErrorAs(t, context.Cause(retry.Context()), &phaseErr)
+		require.Equal(t, "upload_timeout", phaseErr.phase)
 	})
 }
 
@@ -156,7 +230,7 @@ func TestOpenAIHTTPBudgetKeepsOwnerCancellationAndClosesWatchers(t *testing.T) {
 
 func TestOpenAIPreOutputBudgetDoesNotRestartAfterResponseOrAccountSwitch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAIPreOutputBudgetSeconds: 3}}}
+		svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAIUploadTimeoutSeconds: 2, OpenAIPreOutputBudgetSeconds: 3}}}
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		firstReq, first := svc.guardOpenAIHTTPRequest(phaseGuardTestRequest(t, svc, c), &Account{Platform: PlatformOpenAI})
 		response, err := first.finish(&http.Response{Request: firstReq, Body: io.NopCloser(strings.NewReader(""))}, nil)

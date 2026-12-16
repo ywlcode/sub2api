@@ -255,3 +255,43 @@ func TestPR612HeaderTimeoutFailoverSucceedsWithSecondAccount(t *testing.T) {
 	require.Equal(t, int32(2), submissions.Load(), "first header timeout should fail over to the second account")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
+
+func TestResponsesFirstOutputTimeoutRetriesAfterUploadWindow(t *testing.T) {
+	var submissions atomic.Int32
+	accounts := make(chan string, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || gjson.GetBytes(body, "input").String() != "synthetic" {
+			t.Error("expected a complete synthetic POST")
+		}
+		if submissions.Add(1) > 2 {
+			http.Error(w, "unexpected extra attempt", http.StatusBadRequest)
+			return
+		}
+		accounts <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		if submissions.Load() == 1 {
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stalled\"}}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_healthy\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+	}))
+	defer upstream.Close()
+	cfg := pr612HTTPConfig()
+	cfg.Gateway.OpenAIUploadTimeoutSeconds = 1
+	cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 2
+	h := pr612HTTPHandler(t, cfg, upstream.URL, "responses")
+	h.maxAccountSwitches = 2
+	c, rec := newOpenAIResponsesFailoverTestContext(t, t.Context())
+	c.Request.Body = io.NopCloser(strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"synthetic"}`))
+	h.Responses(c)
+
+	require.Equal(t, int32(2), submissions.Load(), rec.Body.String())
+	require.NotEqual(t, <-accounts, <-accounts, "must switch accounts")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "resp_healthy")
+	require.NotContains(t, rec.Body.String(), "resp_stalled")
+	require.NotContains(t, rec.Body.String(), "response.failed")
+}

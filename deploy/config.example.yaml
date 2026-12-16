@@ -338,7 +338,8 @@ gateway:
   # Trusted OpenAI OAuth plugin metadata delivery; opt-in and requires a compatible signed plugin.
   # 提前提交会缩小首正文前的故障切换窗口；元数据不改变语义 TTFT。
   openai_plugin_sse_early_events_enabled: false
-  # Opt-in HTTP upload/submission deadline shared across account/proxy retries.
+  # Account/proxy retries share a deadline until the body is sent or headers arrive.
+  # A later permitted retry starts a new upload; the pre-output budget stays shared.
   # accounts.extra.openai_upload_timeout_seconds overrides it (0 disables).
   openai_upload_timeout_seconds: 0
   # Non-OpenAI shared HTTP forwarding (DeepSeek/Kimi/GLM/Grok, Anthropic/Gemini).
