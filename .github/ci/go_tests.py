@@ -10,7 +10,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 UNIT_WEIGHTS = Path(__file__).with_name('go-test-weights.json')
 BACKEND = ROOT / 'backend'
-INTEGRATION_TOTAL = 6
+UNIT_TOTAL = 5
+INTEGRATION_TOTAL = 10
 GO_TEST = {
     'unit': ['go', 'test', '-json', '-tags=unit'],
     'integration': ['go', 'test', '-json', '-count=1', '-tags=integration', '-timeout=30m'],

@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import yaml
 
+from go_tests import INTEGRATION_TOTAL, UNIT_TOTAL
+
 SPEC = importlib.util.spec_from_file_location('ci_select', Path(__file__).with_name('select_jobs.py'))
 ci = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci)
@@ -227,7 +229,7 @@ class WiringTests(unittest.TestCase):
             self.assertEqual(set(workflow['jobs']['changes']['outputs']), set(scopes), filename)
             for job in scopes:
                 if (filename, job) == ('backend-ci.yml', 'unit-test'):
-                    self.assertEqual(workflow['jobs'][job]['strategy']['matrix']['shard'], list(range(4)))
+                    self.assertEqual(workflow['jobs'][job]['strategy']['matrix']['shard'], list(range(UNIT_TOTAL)))
                 if (filename, job) == ('backend-ci.yml', 'integration-test'):
                     gate = workflow['jobs'][job]
                     self.assertEqual(gate['needs'], ['changes', 'integration-shard'])
@@ -235,7 +237,7 @@ class WiringTests(unittest.TestCase):
                     worker = workflow['jobs']['integration-shard']
                     self.assertEqual(worker['needs'], 'changes')
                     self.assertEqual(worker['if'], "needs.changes.outputs['integration-test'] == 'true'")
-                    self.assertEqual(worker['strategy'], {'fail-fast': False, 'matrix': {'shard': list(range(6))}})
+                    self.assertEqual(worker['strategy'], {'fail-fast': False, 'matrix': {'shard': list(range(INTEGRATION_TOTAL))}})
                     for helper in ('go_tests.py', 'integration_shards.py', 'go-integration-weights.json'):
                         self.assertTrue(ci.matches('.github/ci/' + helper, scopes[job]))
                     continue

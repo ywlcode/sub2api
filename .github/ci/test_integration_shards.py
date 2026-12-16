@@ -22,7 +22,7 @@ class IntegrationShardsTests(unittest.TestCase):
         self.assertEqual(shlex.split(command), [*go_tests.GO_TEST['integration'], './...'])
 
     def test_reference_balance_and_dynamic_packages(self):
-        cases = [(go_tests.UNIT_WEIGHTS, 'unit_seconds', 4), (ci.WEIGHTS, 'package_seconds', ci.TOTAL)]
+        cases = [(go_tests.UNIT_WEIGHTS, 'unit_seconds', go_tests.UNIT_TOTAL), (ci.WEIGHTS, 'package_seconds', ci.TOTAL)]
         for path, key, total in cases:
             history = json.loads(path.read_text())
             weights = history[key].copy()
@@ -99,7 +99,7 @@ func Example() { fmt.Println(42)
                     self.assertEqual(tests[item, 'pass'], 1, item)
                 self.assertEqual(tests['TestFocusNew', 'skip'], 1)
                 self.assertIn('fixture', (merged / 'integration.log').read_text())
-                self.assertEqual(set(summary['shard_attempts']), {str(i) for i in range(6)})
+                self.assertEqual(set(summary['shard_attempts']), {str(i) for i in range(ci.TOTAL)})
                 owner = next(r['shard'] for r in summary['runs']
                              if '-skip' in r['command'] and r['command'][-1] == repo_name)
                 first = inputs / f'{key}{owner}-1'

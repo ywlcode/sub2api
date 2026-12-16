@@ -97,12 +97,15 @@ func TestHeavyNew(t *testing.T) { t.Skip("fixture") }
             seen = []
             with patch.object(runner, 'BACKEND', backend), patch.object(runner, 'UNIT_WEIGHTS', weights), \
                     patch.dict('os.environ', env):
-                for index in range(4):
+                for index in range(runner.UNIT_TOTAL):
                     output = root / str(index)
-                    with patch.object(sys, 'argv', ['go_tests.py', 'unit', '--shard', str(index), '--total', '4',
+                    with patch.object(sys, 'argv', ['go_tests.py', 'unit', '--shard', str(index), '--total', str(runner.UNIT_TOTAL),
                                                     '--output', str(output)]):
                         self.assertEqual(runner.main(), 0)
                     report = json.loads((output / 'timings.json').read_text())
+                    if not report['runs']:
+                        self.assertEqual(json.loads((output / 'shards.json').read_text())[index], [])
+                        continue
                     run = report['runs'][-1]
                     seen.extend((e['Package'], e['Test']) for e in run['events'] if 'Test' in e)
                     units = json.loads((output / 'shards.json').read_text())[index]
