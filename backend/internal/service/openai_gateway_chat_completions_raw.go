@@ -386,7 +386,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
+	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: s.ccStreamReader(resp.Body), flush: flushToClient})
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
@@ -467,6 +467,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		})
 	}
 	for scanner.Scan() {
+		// ScanLines may return a final unterminated fragment after Close.
+		if errors.Is(scanner.Err(), errAnthropicNativeStreamIdle) {
+			break
+		}
 		line := scanner.Text()
 		upstreamLine := line
 		// Error frames must be complete before becoming authoritative. In
@@ -600,7 +604,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(normalizationErr)
 	}
 	scanErr := scanner.Err()
-	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
+	if errors.Is(scanErr, errAnthropicNativeStreamIdle) {
+		if terminal.Terminated() {
+			// The provider finished but kept the connection open.
+			scanErr = nil
+		} else if !clientDisconnected {
+			s.reportCCStreamIdle(c, account, originalModel, requestID, "openai chat_completions raw")
+		}
+	} else if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),
 			zap.String("request_id", requestID),

@@ -246,7 +246,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 	}
 
-	scan := s.scanCCStream(c, resp, account, "openai messages chat fallback", requestID, startTime, emitChunk, func(payload []byte, status int) {
+	scan := s.scanCCStream(c, resp, account, upstreamModel, "openai messages chat fallback", requestID, startTime, emitChunk, func(payload []byte, status int) {
 		errType := gjson.GetBytes(payload, "error.type").String()
 		message := gjson.GetBytes(payload, "error.message").String()
 		MarkResponseCommitted(c)

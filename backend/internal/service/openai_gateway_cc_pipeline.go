@@ -311,6 +311,64 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	return resp, nil
 }
 
+// ccIdleReader keeps the scanner, billing delimiters and downstream flush on
+// the same goroutine. Only time blocked on an upstream read counts. Fragments
+// without a complete SSE line share the previous line's remaining budget.
+type ccIdleReader struct {
+	body                io.ReadCloser
+	interval, remaining time.Duration
+	timer               *time.Timer
+	closed              chan struct{}
+}
+
+func (s *OpenAIGatewayService) ccStreamReader(body io.ReadCloser) io.Reader {
+	interval := anthropicNativeStreamInterval(s.cfg)
+	if interval <= 0 {
+		return body
+	}
+	return &ccIdleReader{body: body, interval: interval, remaining: interval, closed: make(chan struct{})}
+}
+
+func (r *ccIdleReader) Read(p []byte) (int, error) {
+	start := time.Now()
+	if r.timer == nil {
+		r.timer = time.AfterFunc(r.remaining, func() {
+			_ = r.body.Close()
+			close(r.closed)
+		})
+	} else {
+		r.timer.Reset(r.remaining)
+	}
+	n, err := r.body.Read(p)
+	if !r.timer.Stop() {
+		// Wait for Close before the caller's deferred cleanup. The close
+		// itself can surface as EOF or cancellation, neither is the cause.
+		<-r.closed
+		return n, errAnthropicNativeStreamIdle
+	}
+	if bytes.IndexByte(p[:n], '\n') >= 0 {
+		r.remaining = r.interval
+	} else {
+		r.remaining -= time.Since(start)
+		if r.remaining <= 0 && err == nil {
+			_ = r.body.Close()
+			return n, errAnthropicNativeStreamIdle
+		}
+	}
+	return n, err
+}
+
+func (s *OpenAIGatewayService) reportCCStreamIdle(c *gin.Context, account *Account, model, requestID, prefix string) {
+	if c.Request == nil || c.Request.Context().Err() != nil {
+		return
+	}
+	logger.L().Warn(prefix+": data interval timeout", zap.String("request_id", requestID),
+		zap.String("model", model), zap.Duration("interval", anthropicNativeStreamInterval(s.cfg)))
+	if s.rateLimitService != nil {
+		s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, model)
+	}
+}
+
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。
 type ccStreamScanState struct {
 	// Usage 为 include_usage chunk 中最近一次出现的用量（上游可能重复发送，
@@ -322,7 +380,7 @@ type ccStreamScanState struct {
 	SawDone bool
 	// SemanticFailure is authoritative only after valid JSON and an SSE delimiter.
 	SemanticFailure []byte
-	// Err 为上游语义失败或 scanner 读错误（客户端 context 取消会原样带出）。
+	// Err 为上游语义失败、读间隔超时或 scanner 读错误（客户端 context 取消会原样带出）。
 	// 非 nil 时调用方必须跳过 finalize 并返回 usage-incomplete 错误，避免
 	// 把上游截断伪装成正常收尾。
 	Err error
@@ -336,6 +394,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 	c *gin.Context,
 	resp *http.Response,
 	account *Account,
+	upstreamModel string,
 	logPrefix string,
 	requestID string,
 	startTime time.Time,
@@ -352,8 +411,12 @@ func (s *OpenAIGatewayService) scanCCStream(
 	stagingEvent := false
 	eventBytes := 0
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
+	scanner := s.newUpstreamSSEScanner(s.ccStreamReader(resp.Body))
 	for scanner.Scan() {
+		// ScanLines may return a final unterminated fragment after Close.
+		if errors.Is(scanner.Err(), errAnthropicNativeStreamIdle) {
+			break
+		}
 		line := scanner.Text()
 		if eventType, ok := extractOpenAISSEEventLine(line); ok && eventType == "error" {
 			stagingEvent = true
@@ -488,7 +551,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 	}
 
 	if err := scanner.Err(); err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, errAnthropicNativeStreamIdle) {
+			s.reportCCStreamIdle(c, account, upstreamModel, requestID, logPrefix)
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn(logPrefix+": stream read error",
 				zap.Error(err),
 				zap.String("request_id", requestID),
