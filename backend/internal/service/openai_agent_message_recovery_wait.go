@@ -136,6 +136,7 @@ func (s *OpenAIGatewayService) retainOpenAIAgentRecovery(ctx context.Context, re
 			return openAIAgentRecoveryError("store_unavailable")
 		}
 		for key := range request.known {
+			key = request.inputRecordKey(key)
 			retained, err := cache.RefreshOpenAIAgentRecovery(ctx, hex.EncodeToString(key[:]), encodeOpenAIAgentRecoveryBinding(*request.owner), ttl)
 			if err != nil {
 				return openAIAgentRecoveryError("store_unavailable")
@@ -151,12 +152,14 @@ func (s *OpenAIGatewayService) retainOpenAIAgentRecovery(ctx context.Context, re
 	defer state.mu.Unlock()
 	now, until := time.Now(), time.Now().Add(ttl)
 	for key := range request.known {
+		key = request.inputRecordKey(key)
 		binding, found := state.bindings[key]
 		if !found || !binding.expiresAt.After(now) || binding.conflicted || binding.failed || binding.pending != "" || !sameOpenAIAgentRecoveryRoute(binding, *request.owner) {
 			return openAIAgentRecoveryError("owner_unavailable")
 		}
 	}
 	for key := range request.known {
+		key = request.inputRecordKey(key)
 		binding := state.bindings[key]
 		if until.After(binding.expiresAt) {
 			binding.expiresAt = until

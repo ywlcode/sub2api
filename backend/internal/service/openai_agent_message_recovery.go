@@ -85,6 +85,7 @@ type openAIAgentRecoveryRequest struct {
 	lookupErr            error
 	toolResult           bool
 	known                map[[32]byte]bool
+	consumerKeys         map[[32]byte][32]byte // non-nil for scoped children, entries only for producer misses
 	keys                 [][32]byte
 	items                [][32]byte
 	owner                *openAIAgentRecoveryBinding
@@ -156,12 +157,26 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	for _, item := range request.items {
 		request.keys = append(request.keys, request.itemKey(item))
 	}
+	var thread string
+	if request.subagentDispatch && len(request.keys) > 0 {
+		thread = openAIAgentConsumerThread(c, body)
+		if thread != "" {
+			request.consumerKeys = make(map[[32]byte][32]byte, len(request.keys))
+		}
+	}
 	state := &s.agentMessageRecovery
 	shared, _ := s.cache.(OpenAIAgentRecoveryCache)
 	storeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	for _, key := range request.keys {
 		binding, found, err := s.awaitOpenAIAgentRecovery(storeCtx, shared, state, key)
+		// The original producer (including legacy observations and delivery
+		// fences) always takes precedence over a child-local consumption.
+		if err == nil && !found && thread != "" {
+			scoped := openAIAgentConsumerKey(key, thread)
+			request.consumerKeys[key] = scoped
+			binding, found, err = s.awaitOpenAIAgentRecovery(storeCtx, shared, state, scoped)
+		}
 		request.diagnostics.owners.observe(binding, found, err)
 		if err != nil {
 			detail := openAIRecoveryOwnerDetail(binding, found)
@@ -600,65 +615,81 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 }
 
 func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryRecords(ctx context.Context, request *openAIAgentRecoveryRequest, binding openAIAgentRecoveryBinding) error {
+	if len(request.keys) == 0 {
+		return nil
+	}
 	observed := *request
 	observed.diagnostics.owners = openAIRecoveryOwnerCounts{observed: true, total: len(request.keys), unexamined: len(request.keys)}
 	request = &observed // Actual-send counts must not mutate the original proof.
 	shared, _ := s.cache.(OpenAIAgentRecoveryCache)
+	state := &s.agentMessageRecovery
 	if shared != nil {
-		storeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		for _, key := range request.keys {
-			raw, err := shared.GetOpenAIAgentRecovery(storeCtx, hex.EncodeToString(key[:]))
-			if err != nil {
-				return openAIRecoveryDiagnosticError("store_unavailable", "owner_lookup_unavailable", request)
-			}
-			old, found, err := decodeOpenAIAgentRecoveryBinding(raw)
-			if err != nil {
-				return openAIRecoveryDiagnosticError("store_unavailable", "owner_lookup_unavailable", request)
-			}
-			request.diagnostics.owners.observe(old, found, nil)
-			if !request.completedOwnerUnchanged(key, old, found) {
-				return openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(old, found), request)
-			}
-			if found && (old.conflicted || old.failed || old.pending != "" || (!request.disableOwnerBinding && !sameOpenAIAgentRecoveryRoute(old, binding))) {
-				return openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(old, found), request)
-			}
-			if !found && request.known[key] {
-				return openAIRecoveryDiagnosticError("owner_unavailable", "owner_delivery_unknown", request)
-			}
-		}
 	} else {
-		state := &s.agentMessageRecovery
 		state.mu.Lock()
 		defer state.mu.Unlock()
-		for _, key := range request.keys {
+	}
+	read := func(key [32]byte) (openAIAgentRecoveryBinding, bool, error) {
+		if shared == nil {
 			old, exists := state.bindings[key]
-			found := exists && time.Now().Before(old.expiresAt)
-			request.diagnostics.owners.observe(old, found, nil)
-			if !request.completedOwnerUnchanged(key, old, found) {
-				return openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(old, found), request)
-			}
-			if found && (old.conflicted || old.failed || old.pending != "" || (!request.disableOwnerBinding && !sameOpenAIAgentRecoveryRoute(old, binding))) {
-				return openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(old, found), request)
-			}
-			if (request.subagentDispatch || request.disableOwnerBinding) && !found && request.known[key] {
-				return openAIRecoveryDiagnosticError("owner_unavailable", "owner_delivery_unknown", request)
-			}
+			return old, exists && time.Now().Before(old.expiresAt), nil
+		}
+		raw, err := shared.GetOpenAIAgentRecovery(ctx, hex.EncodeToString(key[:]))
+		if err != nil {
+			return openAIAgentRecoveryBinding{}, false, err
+		}
+		return decodeOpenAIAgentRecoveryBinding(raw)
+	}
+	for _, key := range request.keys {
+		// A producer may have reserved the item since admission. Never let
+		// a child-local hit hide that fence or replace a lost producer record.
+		old, found, err := read(key)
+		if scoped, ok := request.consumerKeys[key]; ok && err == nil && !found {
+			old, found, err = read(scoped)
+		}
+		if err != nil {
+			return openAIRecoveryDiagnosticError("store_unavailable", "owner_lookup_unavailable", request)
+		}
+		request.diagnostics.owners.observe(old, found, nil)
+		if !request.completedOwnerUnchanged(key, old, found) {
+			return openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(old, found), request)
+		}
+		if found && (old.conflicted || old.failed || old.pending != "" || (!request.disableOwnerBinding && !sameOpenAIAgentRecoveryRoute(old, binding))) {
+			return openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(old, found), request)
+		}
+		if !found && request.known[key] && (shared != nil || request.subagentDispatch || request.disableOwnerBinding) {
+			return openAIRecoveryDiagnosticError("owner_unavailable", "owner_delivery_unknown", request)
 		}
 	}
 	return nil
 }
 
 func (s *OpenAIGatewayService) publishOpenAIAgentRecoveryInputs(ctx context.Context, request *openAIAgentRecoveryRequest, binding openAIAgentRecoveryBinding) {
-	keys := append([][32]byte(nil), request.keys...)
+	if len(request.keys) == 0 {
+		return
+	}
 	shared, _ := s.cache.(OpenAIAgentRecoveryCache)
 	if shared != nil {
 		storeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		for _, key := range keys {
+		route := encodeOpenAIAgentRecoveryBinding(binding)
+		for _, key := range request.keys {
+			record := request.inputRecordKey(key)
+			// Consuming a proven producer's output can extend its exact
+			// binding, but cannot recreate or overwrite a raced delivery.
+			var err error
+			if request.consumerKeys != nil && record == key {
+				if cache, ok := shared.(OpenAIAgentRecoveryRetentionCache); ok {
+					_, err = cache.RefreshOpenAIAgentRecovery(storeCtx, hex.EncodeToString(key[:]), route, time.Until(binding.expiresAt))
+				}
+			} else {
+				err = shared.PublishOpenAIAgentRecovery(storeCtx, hex.EncodeToString(record[:]), route, time.Until(binding.expiresAt))
+			}
 			// After delivery a failed publication cannot be undone. It loses
 			// future availability; it never authorizes an unproven owner.
-			if err := shared.PublishOpenAIAgentRecovery(storeCtx, hex.EncodeToString(key[:]), encodeOpenAIAgentRecoveryBinding(binding), time.Until(binding.expiresAt)); err != nil {
+			if err != nil {
 				logger.L().Warn("openai.agent_recovery_publish_failed", zap.Int64("account_id", binding.accountID), zap.Error(err))
 				break
 			}
@@ -678,8 +709,14 @@ func (s *OpenAIGatewayService) publishOpenAIAgentRecoveryInputs(ctx context.Cont
 			}
 		}
 	}
-	for _, key := range keys {
+	for _, input := range request.keys {
+		key := request.inputRecordKey(input)
 		old, exists := state.bindings[key]
+		if request.consumerKeys != nil && key == input {
+			if !exists || !time.Now().Before(old.expiresAt) || old.conflicted || old.failed || old.pending != "" || !sameOpenAIAgentRecoveryRoute(old, binding) {
+				continue
+			}
+		}
 		if exists && time.Now().Before(old.expiresAt) && (old.conflicted || old.failed || old.pending != "" || !sameOpenAIAgentRecoveryRoute(old, binding)) {
 			old.conflicted = true
 			state.bindings[key] = old

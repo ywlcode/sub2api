@@ -119,6 +119,13 @@ func (d *openAIAgentRecoveryDelivery) reserve(items [][32]byte) error {
 	defer cancel()
 	for _, item := range items {
 		key := d.request.itemKey(item)
+		if d.request.consumerKeys != nil {
+			// An echo of inherited input is not a new generation. Do not
+			// reserve a session-wide owner or rotate its provenance epoch.
+			if _, consumed := d.request.consumerKeys[key]; consumed || d.request.known[key] {
+				continue
+			}
+		}
 		epochKey := d.request.shadowEpochKey(item)
 		if shared, ok := d.service.cache.(OpenAIAgentRecoveryEpochCache); ok && d.request.userID > 0 && !d.epochs[epochKey] {
 			d.epochs[epochKey] = true
