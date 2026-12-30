@@ -90,27 +90,31 @@ func (s *openAISSEJSONDocumentScanner) nextLine() (string, bool) {
 	sawEmpty := false
 	for s.scanner.Scan() {
 		line := s.scanner.Text()
-		if !s.inEvent {
-			if line == "" && sawEmpty {
-				prefix = prefix[:0]
-				size, sawEmpty = 0, false
+		// A named Responses event is already unambiguous. Its payload and
+		// delimiter can pass through without probing for heartbeat prefixes.
+		if s.inEvent || (len(prefix) == 0 && strings.HasPrefix(line, "event: response.")) {
+			s.inEvent = line != ""
+			return line, true
+		}
+		if line == "" && sawEmpty {
+			prefix = prefix[:0]
+			size, sawEmpty = 0, false
+			continue
+		}
+		if len(prefix) < maxPrefixLines && size+len(line) <= maxPrefixBytes {
+			data, isData := extractOpenAISSEDataLine(line)
+			empty := (isData && data == "") || line == "data"
+			event, _ := extractOpenAISSEEventLine(line)
+			if empty || event == "keepalive" || event == "ping" || event == "message" ||
+				(len(prefix) > 0 && strings.HasPrefix(line, ":")) ||
+				strings.HasPrefix(line, "id:") || strings.HasPrefix(line, "retry:") {
+				sawEmpty = sawEmpty || empty
+				size += len(line)
+				prefix = append(prefix, line)
 				continue
 			}
-			if len(prefix) < maxPrefixLines && size+len(line) <= maxPrefixBytes {
-				data, isData := extractOpenAISSEDataLine(line)
-				empty := (isData && data == "") || line == "data"
-				event, _ := extractOpenAISSEEventLine(line)
-				if empty || event == "keepalive" || event == "ping" || event == "message" ||
-					(len(prefix) > 0 && strings.HasPrefix(line, ":")) ||
-					strings.HasPrefix(line, "id:") || strings.HasPrefix(line, "retry:") {
-					sawEmpty = sawEmpty || empty
-					size += len(line)
-					prefix = append(prefix, line)
-					continue
-				}
-			}
 		}
-		s.inEvent = line != "" && (s.inEvent || !strings.HasPrefix(line, ":"))
+		s.inEvent = line != "" && !strings.HasPrefix(line, ":")
 		if len(prefix) == 0 {
 			return line, true
 		}
