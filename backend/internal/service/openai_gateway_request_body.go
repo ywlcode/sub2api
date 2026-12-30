@@ -1356,7 +1356,7 @@ func collectOpenAIContentBreakpointEdits(content gjson.Result, edits *[]jsonSpan
 	return editErr
 }
 
-func stripOpenAIInputFieldsAndContentBreakpoints(body []byte, itemKeys ...string) ([]byte, bool, error) {
+func stripOpenAIInputFields(body []byte, stripContentBreakpoints bool, itemKeys ...string) ([]byte, bool, error) {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body, false, nil
@@ -1381,7 +1381,13 @@ func stripOpenAIInputFieldsAndContentBreakpoints(body []byte, itemKeys ...string
 			}
 			itemChanged = true
 		}
-		if itemChanged {
+		if !itemChanged {
+			if stripContentBreakpoints {
+				editErr = collectOpenAIContentBreakpointEdits(item.Get("content"), &edits)
+			}
+			return editErr == nil
+		}
+		if stripContentBreakpoints {
 			var innerEdits []jsonSpanEdit
 			if err := collectOpenAIContentBreakpointEdits(gjson.Parse(raw).Get("content"), &innerEdits); err != nil {
 				editErr = err
@@ -1395,18 +1401,13 @@ func stripOpenAIInputFieldsAndContentBreakpoints(body []byte, itemKeys ...string
 				}
 				raw = string(next)
 			}
-			edit, ok := newJSONSpanEdit(item, raw)
-			if !ok {
-				editErr = fmt.Errorf("locate input item edit")
-				return false
-			}
-			edits = append(edits, edit)
-			return true
 		}
-		if err := collectOpenAIContentBreakpointEdits(item.Get("content"), &edits); err != nil {
-			editErr = err
+		edit, ok := newJSONSpanEdit(item, raw)
+		if !ok {
+			editErr = fmt.Errorf("locate input item edit")
 			return false
 		}
+		edits = append(edits, edit)
 		return true
 	})
 	if editErr != nil {
@@ -1517,13 +1518,17 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 		normalized = next
 		changed = true
 	}
-	// Only remove compatibility fields on input items (and prompt_cache_breakpoint on content parts), never same-named user content.
-	if hasBreakpoint || bytes.Contains(normalized, []byte("internal_chat_message_metadata_passthrough")) {
-		next, inputChanged, err := stripOpenAIInputFieldsAndContentBreakpoints(
-			normalized,
-			"internal_chat_message_metadata_passthrough",
-			"prompt_cache_breakpoint",
-		)
+	// Metadata-only histories need no second scan of each message's content.
+	const metadata = "internal_chat_message_metadata_passthrough"
+	itemKeys := make([]string, 0, 2)
+	if mayEscape || bytes.Contains(normalized, []byte(metadata)) {
+		itemKeys = append(itemKeys, metadata)
+	}
+	if hasBreakpoint {
+		itemKeys = append(itemKeys, "prompt_cache_breakpoint")
+	}
+	if len(itemKeys) > 0 {
+		next, inputChanged, err := stripOpenAIInputFields(normalized, hasBreakpoint, itemKeys...)
 		if err != nil {
 			return body, false, fmt.Errorf("normalize oauth input compatibility fields: %w", err)
 		}

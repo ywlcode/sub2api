@@ -368,7 +368,7 @@ func removeOpenAIResponsesAllPromptCacheBreakpoints(body []byte) ([]byte, bool, 
 		retryBody = next
 		changed = true
 	}
-	next, inputChanged, err := stripOpenAIInputFieldsAndContentBreakpoints(retryBody, "prompt_cache_breakpoint")
+	next, inputChanged, err := stripOpenAIInputFields(retryBody, true, "prompt_cache_breakpoint")
 	if err != nil {
 		return nil, false, fmt.Errorf("delete rejected prompt_cache_breakpoint on input: %w", err)
 	}
@@ -387,7 +387,7 @@ func removeOpenAIResponsesRejectedContentCaches(body []byte, itemIndex, contentI
 	if !rejectedPart.IsObject() || !rejectedPart.Get("prompt_cache_breakpoint").Exists() {
 		return nil, "", false, nil
 	}
-	retryBody, changed, err := stripOpenAIInputFieldsAndContentBreakpoints(body)
+	retryBody, changed, err := stripOpenAIInputFields(body, true)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("delete rejected content prompt_cache_breakpoint: %w", err)
 	}
