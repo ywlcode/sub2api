@@ -849,26 +849,41 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRemovesNestedPromptCacheB
 }
 
 func TestOpenAIGatewayService_OAuthStripsNestedPromptCacheBreakpoints(t *testing.T) {
-	body := []byte(`{"model":"gpt-6.3-astra","stream":false,"prompt_cache_key":"copilot-key","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
-	upstream := &httpUpstreamRecorder{responses: []*http.Response{
-		newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}`),
-	}}
+	const request = `{"model":"gpt-6.3-astra","stream":false,"prompt_cache_key":"copilot-key","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`
+	forward := func(t *testing.T, body []byte) gjson.Result {
+		t.Helper()
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}`),
+		}}
+		result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
+			context.Background(),
+			newOpenAIRejectedFieldTestContext(body),
+			newOpenAIOAuthNamespaceTestAccount(),
+			body,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Len(t, upstream.bodies, 1)
+		require.NotContains(t, string(upstream.bodies[0]), "prompt_cache_breakpoint")
+		return gjson.ParseBytes(upstream.bodies[0])
+	}
 
-	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
-		context.Background(),
-		newOpenAIRejectedFieldTestContext(body),
-		newOpenAIOAuthNamespaceTestAccount(),
-		body,
-	)
+	t.Run("plain text system prompt is promoted once", func(t *testing.T) {
+		out := forward(t, []byte(request))
+		require.Contains(t, out.Get("instructions").String(), "sys1sys2")
+		require.Equal(t, int64(1), out.Get("input.#").Int())
+		require.Equal(t, "user", out.Get("input.0.role").String())
+		require.Equal(t, "hello", out.Get("input.0.content.0.text").String())
+	})
 
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Len(t, upstream.bodies, 1)
-	require.Equal(t, "developer", gjson.GetBytes(upstream.bodies[0], "input.0.role").String())
-	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.0.prompt_cache_breakpoint").Exists())
-	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.1.prompt_cache_breakpoint").Exists())
-	require.Equal(t, "sys1", gjson.GetBytes(upstream.bodies[0], "input.0.content.0.text").String())
-	require.Equal(t, "sys2", gjson.GetBytes(upstream.bodies[0], "input.0.content.1.text").String())
+	t.Run("JSON object mode keeps developer content", func(t *testing.T) {
+		body := strings.Replace(request, `"stream":false`, `"stream":false,"text":{"format":{"type":"json_object"}}`, 1)
+		out := forward(t, []byte(body))
+		require.Equal(t, "developer", out.Get("input.0.role").String())
+		require.Equal(t, "sys1", out.Get("input.0.content.0.text").String())
+		require.Equal(t, "sys2", out.Get("input.0.content.1.text").String())
+		require.Equal(t, "hello", out.Get("input.1.content.0.text").String())
+	})
 }
 
 func TestOpenAIGatewayService_APIKeyRetriesRejectedNestedPromptCacheBreakpoints(t *testing.T) {
