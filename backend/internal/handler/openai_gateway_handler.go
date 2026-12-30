@@ -5268,7 +5268,7 @@ func (h *OpenAIGatewayHandler) closeOpenAIWSFailoverExhausted(c *gin.Context, co
 		if failoverErr.Reason == service.OpenAIWSModelUnavailableReason {
 			intendedStatus = failoverErr.StatusCode
 			errorType, errorCode = "invalid_request_error", "model_not_found"
-			message = "Requested model is unavailable. Reconnect with complete context."
+			message = "Requested model is unavailable. Please reconnect with complete context."
 			closeStatus = coderws.StatusTryAgainLater
 			writeErrorFrame = true
 		} else if failoverErr.Stage == service.GatewayFailureStageAccountAuth {

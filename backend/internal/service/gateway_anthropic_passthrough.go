@@ -582,9 +582,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, bufio.ErrTooLong
 				}
 				if errorData.Len() > 0 {
-					errorData.WriteByte('\n')
+					_ = errorData.WriteByte('\n')
 				}
-				errorData.WriteString(data)
+				_, _ = errorData.WriteString(data)
 				inPartialEvent = true
 				continue
 			}
