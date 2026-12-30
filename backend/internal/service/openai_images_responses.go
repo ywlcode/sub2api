@@ -1089,7 +1089,7 @@ func buildOpenAIImagesStreamErrorBody(message string) []byte {
 	if strings.TrimSpace(message) == "" {
 		message = "upstream request failed"
 	}
-	body, _ = sjson.SetBytes(body, "error.message", message)
+	body, _ = sjson.SetBytes(body, "error.message", ClientFacingUpstreamMessage(message))
 	return body
 }
 
@@ -1105,6 +1105,7 @@ func buildOpenAIImagesStreamErrorBodyFromUpstream(err *OpenAIImagesUpstreamError
 	if param := strings.TrimSpace(err.Param); param != "" {
 		body, _ = sjson.SetBytes(body, "error.param", param)
 	}
+	body, _ = redactUpstreamErrorEvent(body)
 	return body
 }
 
@@ -1127,7 +1128,7 @@ func writeOpenAIImagesUpstreamErrorResponse(c *gin.Context, err *OpenAIImagesUps
 		errorObj["param"] = param
 	}
 	c.JSON(err.clientStatusCode(), gin.H{
-		"error": errorObj,
+		"error": clientFacingOpenAIError(errorObj),
 	})
 	return true
 }

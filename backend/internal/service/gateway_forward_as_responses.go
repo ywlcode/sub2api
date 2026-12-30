@@ -185,7 +185,7 @@ func (s *GatewayService) ForwardAsResponses(
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
 		if isAnthropicCompatSafetyRejection(respBody) {
-			writeResponsesError(c, http.StatusForbidden, "permission_error", upstreamMsg)
+			writeResponsesError(c, http.StatusForbidden, "permission_error", ClientFacingUpstreamMessage(upstreamMsg))
 			MarkResponseCommitted(c)
 			return nil, fmt.Errorf("upstream safety rejection: %s", upstreamMsg)
 		}
@@ -215,7 +215,7 @@ func (s *GatewayService) ForwardAsResponses(
 		}
 
 		// Non-failover error: return Responses-formatted error to client
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", ClientFacingUpstreamMessage(upstreamMsg))
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -515,7 +515,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if event.Type == "error" {
 			if isAnthropicCompatSafetyRejection([]byte(payload)) {
 				message := sanitizeUpstreamErrorMessage(gjson.Get(payload, "error.message").String())
-				writeResponsesError(c, http.StatusForbidden, "permission_error", message)
+				writeResponsesError(c, http.StatusForbidden, "permission_error", ClientFacingUpstreamMessage(message))
 				MarkResponseCommitted(c)
 				return nil, fmt.Errorf("upstream safety rejection: %s", message)
 			}

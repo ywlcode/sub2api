@@ -288,7 +288,7 @@ func readableWSRefusalEvidence(scenario string, terminal []byte, readErr error) 
 	var closeErr coderws.CloseError
 	if errors.As(readErr, &closeErr) {
 		if closeErr.Code == coderws.StatusTryAgainLater && (scenario == "off" || scenario == "b_disabled") &&
-			(strings.Contains(closeErr.Reason, "account eligibility changed") || strings.Contains(closeErr.Reason, "no available account")) {
+			(strings.Contains(closeErr.Reason, "account eligibility changed") || closeErr.Reason == service.ClientFacingUpstreamUnavailableMessage) {
 			return nil
 		}
 		if closeErr.Code == coderws.StatusPolicyViolation {

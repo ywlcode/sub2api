@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +74,7 @@ func TestClassifySelectionFailureError_RateLimitedPool(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, got.Status)
 	require.Equal(t, "rate_limit_error", got.ErrType)
 	require.Contains(t, got.Message, "rate-limited")
+	require.NotContains(t, got.Message, "accounts")
 	require.Equal(t, fallback, classifySelectionFailureError(fmt.Errorf("model_rate_limited=0"), fallback))
 	require.Equal(t, fallback, classifySelectionFailureError(fmt.Errorf("no available accounts"), fallback))
 }
@@ -321,6 +323,7 @@ func TestModelCapacityExhausted_ResponseAndRetryAfter(t *testing.T) {
 	require.Equal(t, "90", recorder.Header().Get("Retry-After"))
 	require.Equal(t, "gpt-6.1-sol", diag.calls[0].Model)
 	require.Contains(t, cls.Message, "public-sol")
+	require.NotContains(t, strings.ToLower(cls.Message), "account")
 	require.NotContains(t, cls.Message, "gpt-6.1-sol")
 	require.Contains(t, cls.Message, "availability may recover later")
 	h := &OpenAIGatewayHandler{}

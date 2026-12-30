@@ -446,7 +446,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if account.IsCopilotSDKEnabled() {
 				// In particular, 409 means a lost/foreign pending SDK turn, not a
 				// reason to fail over or rewrite fields and retry the request.
-				c.Data(resp.StatusCode, "application/json", probeBody)
+				clientBody, _ := redactUpstreamErrorEvent(probeBody)
+				c.Data(resp.StatusCode, "application/json", clientBody)
 				return nil, fmt.Errorf("copilot sidecar rejected request: %d", resp.StatusCode)
 			}
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, probeBody); retryErr != nil {
@@ -1130,7 +1131,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), resp.Header)
 		writeOpenAIErrorPassthroughClientError(c, status, clientBody)
 	} else if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
-		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
+		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, ClientFacingUpstreamMessage(upstreamMsg))
 	} else {
 		writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
 	}
@@ -3048,6 +3049,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		body = billing.project(originalBody, body, "json", *usage, result.responseID, result.imageCount, countGrokNativeSearchCallsFromJSONBytes(originalBody))
 	}
 	c.Writer.Header().Del("Content-Length")
+	body = clientFacingUpstreamJSON(body)
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		c.Data(resp.StatusCode, contentType, body)
@@ -3157,6 +3159,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithContext(ctx context
 		body = billing.project(terminalPayload, body, terminalType, *usage, result.responseID, result.imageCount, countGrokNativeSearchCallsFromSSEBody(bodyText))
 	}
 	c.Writer.Header().Del("Content-Length")
+	body = clientFacingUpstreamJSON(body)
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data
 		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。

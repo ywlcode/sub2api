@@ -863,13 +863,13 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			c, account.Platform, payload, message,
 		); matched {
 			if errMsg == "" {
-				errMsg = message
+				errMsg = ClientFacingUpstreamMessage(message)
 			}
 			MarkResponseCommitted(c)
 			writeChatCompletionsError(c, status, errType, errMsg)
 			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
 		}
-		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", message)
+		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", ClientFacingUpstreamMessage(message))
 		return nil, fmt.Errorf("upstream response failed: %s", message)
 	}
 	if strings.TrimSpace(finalResponse.Status) == "completed" {
@@ -1181,6 +1181,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			// Record the terminal outcome explicitly instead of relying on wire
 			// capture to distinguish it from a recovered upstream attempt.
 			MarkOpsStreamFailure(c, defaultErrType, openAIStreamFailedEventErrorCode(payloadBytes), defaultMsg, failureStatus)
+			defaultErrType, defaultMsg = clientFacingUpstreamError("", defaultErrType, defaultMsg)
 			errorPayload, _ := json.Marshal(gin.H{
 				"error": gin.H{
 					"type":    defaultErrType,

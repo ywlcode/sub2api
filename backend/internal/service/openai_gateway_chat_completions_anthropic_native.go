@@ -139,7 +139,7 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
-		writeChatCompletionsError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		writeChatCompletionsError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", ClientFacingUpstreamMessage(upstreamMsg))
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -602,7 +602,7 @@ func writeNativeAnthropicSemanticFailure(c *gin.Context, payload []byte, model s
 	clientMessage := message
 	if redacted, leaked := redactClientVisibleErrorBody(payload); leaked {
 		safeBody = redacted
-		clientMessage = clientFacingUpstreamUnavailableMessage
+		clientMessage = ClientFacingUpstreamUnavailableMessage
 	}
 	if c.Writer.Written() {
 		if contextRejected {

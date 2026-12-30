@@ -2315,6 +2315,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketTurns(ctx context.Context,
 					if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 						clientMessage = rewritten
 					}
+					clientMessage, _ = redactUpstreamErrorEvent(clientMessage)
 				}
 				if err := writeClientMessage(clientMessage); err != nil {
 					if isOpenAIWSClientDisconnectError(err) {

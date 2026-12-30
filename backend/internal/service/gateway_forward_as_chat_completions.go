@@ -178,7 +178,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
 		if isAnthropicCompatSafetyRejection(respBody) {
-			writeGatewayCCError(c, http.StatusForbidden, "permission_error", upstreamMsg)
+			writeGatewayCCError(c, http.StatusForbidden, "permission_error", ClientFacingUpstreamMessage(upstreamMsg))
 			MarkResponseCommitted(c)
 			return nil, fmt.Errorf("upstream safety rejection: %s", upstreamMsg)
 		}
@@ -207,7 +207,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			}
 		}
 
-		writeGatewayCCError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		writeGatewayCCError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", ClientFacingUpstreamMessage(upstreamMsg))
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -312,7 +312,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		if event.Type == "error" {
 			if isAnthropicCompatSafetyRejection([]byte(payload)) {
 				message := sanitizeUpstreamErrorMessage(gjson.Get(payload, "error.message").String())
-				writeGatewayCCError(c, http.StatusForbidden, "permission_error", message)
+				writeGatewayCCError(c, http.StatusForbidden, "permission_error", ClientFacingUpstreamMessage(message))
 				MarkResponseCommitted(c)
 				return nil, fmt.Errorf("upstream safety rejection: %s", message)
 			}

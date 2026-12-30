@@ -381,13 +381,13 @@ func (h *OpenAIGatewayHandler) admitOpenAIWSTurnForPricing(
 		if userRelease != nil {
 			userRelease()
 		}
-		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire account concurrency slot", err)
+		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, service.ClientFacingUpstreamUnavailableMessage, err)
 	}
 	if !accountAcquired {
 		if userRelease != nil {
 			userRelease()
 		}
-		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
+		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "Service is busy, please retry later", nil)
 	}
 	// 复核既有账务/权限策略；全部准入完成后才冻结本轮定价（计划 6.2.1）：
 	// 排队时间不得按排队前时刻计价，同一逻辑 turn 的换号重试不再进入这里。
@@ -1129,7 +1129,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			err = rpmAdmission.selectionError(err)
 			if isOpenAIRPMError(err) {
 				rpmAdmission.retryAfter(c, err)
-				cls := classifySelectionFailureError(err, noAccountErrorClassification{Status: http.StatusServiceUnavailable, ErrType: "api_error", Message: "OpenAI OAuth RPM protection is temporarily unavailable. Please retry later."})
+				cls := classifySelectionFailureError(err, noAccountErrorClassification{Status: http.StatusServiceUnavailable, ErrType: "api_error", Message: "Service is temporarily unavailable. Please retry later."})
 				h.handleStreamingAwareErrorWithCode(c, cls.Status, cls.ErrType, cls.Code, cls.Message, streamStarted, false)
 				return
 			}
@@ -1140,7 +1140,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if len(failedAccountIDs) == 0 {
 				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "No available accounts support /responses/compact", streamStarted)
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "The requested model does not currently support /responses/compact", streamStarted)
 					return
 				}
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform)
@@ -1872,7 +1872,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			err = rpmAdmission.selectionError(err)
 			if isOpenAIRPMError(err) {
 				rpmAdmission.retryAfter(c, err)
-				cls := classifySelectionFailureError(err, noAccountErrorClassification{Status: http.StatusServiceUnavailable, ErrType: "api_error", Message: "OpenAI OAuth RPM protection is temporarily unavailable. Please retry later."})
+				cls := classifySelectionFailureError(err, noAccountErrorClassification{Status: http.StatusServiceUnavailable, ErrType: "api_error", Message: "Service is temporarily unavailable. Please retry later."})
 				h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 				return
 			}
@@ -2906,7 +2906,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	}
 	if selection == nil || selection.Account == nil {
 		markOpsRoutingCapacityLimited(c)
-		writeError(http.StatusServiceUnavailable, "api_error", "", "No available accounts")
+		writeError(http.StatusServiceUnavailable, "api_error", "", service.ClientFacingUpstreamUnavailableMessage)
 		return nil, openAISlotAcquireFailed
 	}
 
@@ -2955,7 +2955,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	}
 	if selection.WaitPlan == nil {
 		markOpsRoutingCapacityLimited(c)
-		writeError(http.StatusServiceUnavailable, "api_error", "", "No available accounts")
+		writeError(http.StatusServiceUnavailable, "api_error", "", service.ClientFacingUpstreamUnavailableMessage)
 		return nil, openAISlotAcquireFailed
 	}
 
@@ -3659,7 +3659,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 			err = rpmAdmission.selectionError(err)
 			if errors.Is(err, service.ErrOpenAIRPMExhausted) {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "All eligible OpenAI OAuth accounts are at their per-minute request limit; retry after the current minute resets")
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "The per-minute request limit has been reached. Retry after the current minute resets.")
 				return
 			}
 			if errors.Is(err, service.ErrOpenAIRPMUnavailable) {
@@ -3673,7 +3673,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if lastFailoverErr != nil {
 				h.closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.ClientFacingUpstreamUnavailableMessage)
 			}
 			return
 		}
@@ -3681,7 +3681,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if lastFailoverErr != nil {
 				h.closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.ClientFacingUpstreamUnavailableMessage)
 			}
 			return
 		}
@@ -3706,7 +3706,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				reqLog.Debug("openai.websocket_account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 					reqLog.Warn("openai.websocket_profit_veto_attempts_exhausted", zap.Int("profit_veto_count", profitVetoCount))
-					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.ClientFacingUpstreamUnavailableMessage)
 					return
 				}
 				continue
@@ -3716,7 +3716,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "Service is busy, please retry later")
 				return
 			}
 			fastReleaseFunc, fastAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(
@@ -3726,11 +3726,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			)
 			if err != nil {
 				reqLog.Warn("openai.websocket_account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-				closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to acquire account concurrency slot")
+				closeOpenAIClientWS(wsConn, coderws.StatusInternalError, service.ClientFacingUpstreamUnavailableMessage)
 				return
 			}
 			if !fastAcquired {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "Service is busy, please retry later")
 				return
 			}
 			// 分组利润控制：WS 快速抢槽成功后终检，越线则释放
@@ -3743,7 +3743,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				reqLog.Debug("openai.websocket_account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 					reqLog.Warn("openai.websocket_profit_veto_attempts_exhausted", zap.Int("profit_veto_count", profitVetoCount))
-					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.ClientFacingUpstreamUnavailableMessage)
 					return
 				}
 				continue
@@ -4461,7 +4461,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 								zap.Int64("account_id", account.ID),
 								zap.Error(acquireErr),
 							)
-							closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
+							closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "Service is busy, please retry later")
 							return
 						}
 						currentAccountRelease = accountRelease
@@ -4821,7 +4821,7 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 			message = service.OpenAIImagesInsufficientBalanceMessage
 		}
 		service.SetOpsUpstreamError(c, failoverErr.StatusCode, message, "")
-		h.handleStreamingAwareErrorWithCode(c, status, "upstream_error", service.OpenAIImagesInsufficientBalanceCode, message, streamStarted, false)
+		h.handleStreamingAwareErrorWithCode(c, status, "upstream_error", "upstream_error", service.ClientFacingUpstreamUnavailableMessage, streamStarted, false)
 		return
 	}
 	if failoverErr.IsCredentialFailure() {
@@ -5268,7 +5268,7 @@ func (h *OpenAIGatewayHandler) closeOpenAIWSFailoverExhausted(c *gin.Context, co
 		if failoverErr.Reason == service.OpenAIWSModelUnavailableReason {
 			intendedStatus = failoverErr.StatusCode
 			errorType, errorCode = "invalid_request_error", "model_not_found"
-			message = "requested model is unavailable on eligible upstream accounts; reconnect with complete context"
+			message = "Requested model is unavailable. Reconnect with complete context."
 			closeStatus = coderws.StatusTryAgainLater
 			writeErrorFrame = true
 		} else if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
@@ -5305,7 +5305,7 @@ func (h *OpenAIGatewayHandler) closeOpenAIWSFailoverExhausted(c *gin.Context, co
 	if failoverErr != nil && failoverErr.StatusCode == http.StatusForbidden {
 		if status, clientMessage, matched := matchUpstreamErrorPassthrough(c, h.errorPassthroughService, failoverErr.StatusCode, failoverErr.ResponseBody); matched {
 			intendedStatus, errorType, message = status, "upstream_error", clientMessage
-			if code := gjson.GetBytes(failoverErr.ResponseBody, "error.code").String(); code != "" {
+			if code := gjson.GetBytes(failoverErr.ResponseBody, "error.code").String(); code != "" && service.ClientFacingUpstreamMessage(code) == code {
 				errorCode = code
 			}
 			writeErrorFrame = true

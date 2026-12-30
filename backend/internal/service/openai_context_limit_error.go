@@ -21,7 +21,7 @@ func (s *OpenAIGatewayService) writeOpenAIContextLimitError(resp *http.Response,
 		return false
 	}
 	if message == "" {
-		message = "Input exceeds the model context window. Compact the conversation and try again."
+		message = clientContextLimitMessage
 	}
 	const code = "context_length_exceeded"
 	// Keep the semantic code even if the provider supplies it only in error.code;
@@ -35,6 +35,9 @@ func (s *OpenAIGatewayService) writeOpenAIContextLimitError(resp *http.Response,
 			UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
 			Passthrough: passthrough, Kind: "http_error", Message: opsMessage,
 		})
+	}
+	if _, leaked := clientFacingUpstreamErrorMessage(message); leaked {
+		message = clientContextLimitMessage
 	}
 	if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
 		// HTTP headers have already been sent. Finish the existing SSE stream
@@ -60,6 +63,6 @@ func (s *OpenAIGatewayService) writeOpenAIContextLimitError(resp *http.Response,
 			break
 		}
 	}
-	c.JSON(status, gin.H{"error": errorPayload})
+	c.JSON(status, gin.H{"error": clientFacingOpenAIError(errorPayload)})
 	return true
 }

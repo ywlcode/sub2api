@@ -1858,8 +1858,12 @@ func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Cont
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	MarkResponseCommitted(c)
-	c.Data(resp.StatusCode, contentType, respBody)
+	if UpstreamErrorNeedsRedaction(respBody) {
+		_ = s.writeGoogleError(c, resp.StatusCode, ClientFacingUpstreamUnavailableMessage)
+	} else {
+		MarkResponseCommitted(c)
+		c.Data(resp.StatusCode, contentType, respBody)
+	}
 	if upstreamMsg == "" {
 		return fmt.Errorf("gemini upstream error: %d", resp.StatusCode)
 	}
@@ -2088,6 +2092,7 @@ func (s *GeminiMessagesCompatService) writeGeminiMappedError(c *gin.Context, acc
 		}
 	}
 
+	errType, errMsg = clientFacingUpstreamError("", errType, errMsg)
 	c.JSON(statusCode, gin.H{
 		"type":  "error",
 		"error": gin.H{"type": errType, "message": errMsg},

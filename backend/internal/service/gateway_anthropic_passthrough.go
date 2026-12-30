@@ -530,6 +530,8 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		keepaliveTimer.Reset(keepaliveInterval)
 	}
 	inPartialEvent := false
+	var errorData strings.Builder
+	errorEvent := false
 	clientModel := compositeClientModel(ctx, "")
 
 	for {
@@ -569,6 +571,38 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
+			// Buffer only explicit error data until the SSE boundary. A JSON
+			// escape or an internal address can span multiple data lines.
+			if event, ok := extractOpenAISSEEventLine(line); ok && event == "error" {
+				errorEvent = true
+			}
+			if data, ok := extractAnthropicSSEDataLine(line); ok && (errorEvent || gjson.Get(data, "type").String() == "error") {
+				errorEvent = true
+				if errorData.Len()+len(data)+1 > maxLineSize {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, bufio.ErrTooLong
+				}
+				if errorData.Len() > 0 {
+					errorData.WriteByte('\n')
+				}
+				errorData.WriteString(data)
+				inPartialEvent = true
+				continue
+			}
+			if errorEvent && line == "" {
+				raw := []byte(errorData.String())
+				errorEvent = false
+				errorData.Reset()
+				safe, _ := redactClientVisibleErrorBody(raw)
+				setOpsUpstreamError(c, resp.StatusCode, extractUpstreamErrorMessage(raw), "")
+				if !clientDisconnected {
+					for _, part := range strings.Split(string(safe), "\n") {
+						if _, err := io.WriteString(w, "data: "+part+"\n"); err != nil {
+							clientDisconnected = true
+							break
+						}
+					}
+				}
+			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
@@ -876,7 +910,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	body = restoreCompositeClientModel(ctx, body)
 	body = reverseToolNamesIfPresent(c, body)
-	c.Data(resp.StatusCode, contentType, body)
+	c.Data(resp.StatusCode, contentType, clientFacingUpstreamJSON(body))
 	return usage, nil
 }
 

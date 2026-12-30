@@ -1088,6 +1088,7 @@ func (s *GeminiMessagesCompatService) writeGeminiChatCompletionsMappedError(
 	if upstreamMsg != "" && errMsg == "Upstream request failed" {
 		errMsg = upstreamMsg
 	}
+	errType, errMsg = clientFacingUpstreamError("", errType, errMsg)
 	return writeError(c, statusCode, errType, errMsg)
 }
 

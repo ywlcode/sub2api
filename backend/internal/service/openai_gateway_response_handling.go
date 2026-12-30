@@ -2583,6 +2583,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		}
 	}
 	c.Writer.Header().Del("Content-Length")
+	body = clientFacingUpstreamJSON(body)
 	if deliveryErr == nil && !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		deliveryErr = writeOpenAINonStreamingBody(c, resp.StatusCode, contentType, body)
 	}
@@ -2752,6 +2753,7 @@ func (s *OpenAIGatewayService) handleSSEToJSONWithContext(ctx context.Context, r
 		}
 	}
 	c.Writer.Header().Del("Content-Length")
+	body = clientFacingUpstreamJSON(body)
 	if deliveryErr == nil && !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data
 		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
@@ -2856,7 +2858,7 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 		"created_at": createdAt,
 		"status":     "failed",
 		"output":     []any{},
-		"error":      errorBody,
+		"error":      clientFacingOpenAIError(errorBody),
 	}
 	if model = strings.TrimSpace(model); model != "" {
 		response["model"] = model
@@ -2909,6 +2911,7 @@ func sanitizeOpenAIResponseFailedEventForClient(c *gin.Context, account *Account
 			updated = next
 		}
 	}
+	updated, _ = redactUpstreamErrorEvent(updated)
 	if clientOutputStarted {
 		updated = rewriteOpenAIStreamErrorMessage(c, account, original, updated)
 	}
@@ -2944,10 +2947,11 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		message = "Upstream returned an invalid non-streaming response"
 	}
 	setOpsUpstreamError(c, http.StatusBadGateway, message, "")
+	clientMessage := ClientFacingUpstreamMessage(message)
 	// body-signal compact 心跳可能已把响应头提交为 200，此时只能以
 	// response.failed 终止事件回传错误，不能再写 JSON+状态码。
 	if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
-		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", message)
+		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", clientMessage)
 		return fmt.Errorf("non-streaming openai protocol error: %s", message)
 	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -2955,7 +2959,7 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 	c.JSON(http.StatusBadGateway, gin.H{
 		"error": gin.H{
 			"type":    "upstream_error",
-			"message": message,
+			"message": clientMessage,
 		},
 	})
 	return fmt.Errorf("non-streaming openai protocol error: %s", message)

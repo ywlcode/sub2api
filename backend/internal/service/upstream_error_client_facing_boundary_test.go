@@ -27,7 +27,7 @@ func TestClientFacingErrorStructuredFields(t *testing.T) {
 	} {
 		got, changed := redactClientVisibleErrorBody([]byte(body))
 		require.True(t, changed)
-		require.Equal(t, clientFacingUpstreamUnavailableMessage, gjson.GetBytes(got, "error.message").String())
+		require.Equal(t, ClientFacingUpstreamUnavailableMessage, gjson.GetBytes(got, "error.message").String())
 	}
 	ordinary := ` {"error":{"code":"invalid_request_error","message":"See https://docs.example.com/errors","param":"max_tokens"}} `
 	got, changed := redactClientVisibleErrorBody([]byte(ordinary))
@@ -50,7 +50,7 @@ func TestClientFacingErrorHTTP400AfterKeepalive(t *testing.T) {
 		svc := &GatewayService{cfg: &config.Config{}}
 		_, err := svc.handleErrorResponse(context.Background(), &http.Response{StatusCode: 400, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(raw))}, c, &Account{ID: 1, Platform: PlatformAnthropic})
 		require.Error(t, err)
-		require.Contains(t, rec.Body.String(), clientFacingUpstreamUnavailableMessage)
+		require.Contains(t, rec.Body.String(), ClientFacingUpstreamUnavailableMessage)
 		require.NotContains(t, rec.Body.String(), "insufficient_quota")
 		if started {
 			require.Equal(t, 200, rec.Code)
@@ -91,7 +91,7 @@ func TestClientFacingErrorStreamAndBufferedBoundaries(t *testing.T) {
 			require.NotContains(t, rec.Body.String(), "insufficient_quota")
 			switch route {
 			case "chat", "responses":
-				require.Contains(t, rec.Body.String(), clientFacingUpstreamUnavailableMessage)
+				require.Contains(t, rec.Body.String(), ClientFacingUpstreamUnavailableMessage)
 				recorded, ok := GetOpsStreamError(c)
 				require.True(t, ok)
 				require.Equal(t, "Request failed", recorded.Message)

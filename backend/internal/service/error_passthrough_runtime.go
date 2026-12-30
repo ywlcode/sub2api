@@ -71,7 +71,7 @@ func applyErrorPassthroughRuleWithMessage(
 		status = *rule.ResponseCode
 	}
 
-	errMsg = extractMessage(responseBody)
+	errMsg = ClientFacingUpstreamMessage(extractMessage(responseBody))
 	if !rule.PassthroughBody && rule.CustomMessage != nil {
 		errMsg = *rule.CustomMessage
 	}

@@ -174,7 +174,7 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 			if attempt == 0 {
 				c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{
 					"type":    "scheduling_error",
-					"message": "No available accounts",
+					"message": service.ClientFacingUpstreamUnavailableMessage,
 				}})
 				return
 			}
@@ -227,7 +227,7 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 	if account == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{
 			"type":    "scheduling_error",
-			"message": "No available accounts",
+			"message": service.ClientFacingUpstreamUnavailableMessage,
 		}})
 		return
 	}

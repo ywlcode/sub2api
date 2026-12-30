@@ -331,6 +331,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	result.Usage.NativeToolUsage = toolUsage.snapshot()
 	applyObservedUpstreamResponseModel(c, result)
 	body = billing.json(c, original, reverseToolNamesIfPresent(c, body), result)
+	body = clientFacingUpstreamJSON(body)
 	c.Writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	c.Data(resp.StatusCode, contentType, body)
 	return result, nil

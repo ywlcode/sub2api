@@ -204,7 +204,7 @@ func (h *OpenAIGatewayHandler) serveGrokVoiceWebSocket(c *gin.Context, ws grokVo
 	}
 	if selection == nil || selection.Account == nil || release == nil || upstream == nil {
 		if !candidateSeen {
-			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Grok accounts")
+			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ClientFacingUpstreamUnavailableMessage)
 		} else {
 			h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Grok "+strings.ReplaceAll(ws.name, "_", " ")+" upstream unavailable")
 		}
@@ -367,7 +367,7 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 			if last != nil {
 				h.handleFailoverExhausted(c, last, false)
 			} else {
-				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Grok accounts")
+				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", service.ClientFacingUpstreamUnavailableMessage)
 			}
 			return
 		}

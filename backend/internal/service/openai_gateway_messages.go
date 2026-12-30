@@ -730,13 +730,13 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			c, account.Platform, payload, message,
 		); matched {
 			if errMsg == "" {
-				errMsg = message
+				errMsg = ClientFacingUpstreamMessage(message)
 			}
 			MarkResponseCommitted(c)
 			writeAnthropicError(c, status, errType, errMsg)
 			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
 		}
-		writeAnthropicError(c, http.StatusBadGateway, "api_error", message)
+		writeAnthropicError(c, http.StatusBadGateway, "api_error", ClientFacingUpstreamMessage(message))
 		return nil, fmt.Errorf("upstream response failed: %s", message)
 	}
 	if strings.TrimSpace(finalResponse.Status) == "completed" {
@@ -1281,10 +1281,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					MarkResponseCommitted(c)
 				}
 				if !clientDisconnected {
+					clientType, clientMsg := clientFacingUpstreamError("", errType, errMsg)
 					if !clientOutputStarted && held.Len() == 0 {
-						writeAnthropicError(c, errStatus, errType, errMsg)
+						writeAnthropicError(c, errStatus, clientType, clientMsg)
 						clientOutputStarted = true
-					} else if emit(buildAnthropicStreamErrorSSE(errType, errMsg), true) == nil {
+					} else if emit(buildAnthropicStreamErrorSSE(clientType, clientMsg), true) == nil {
 						c.Writer.Flush()
 					}
 				}

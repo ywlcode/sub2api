@@ -165,7 +165,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	excluded, err := h.gatewayService.GeminiExplicitCacheExclusions(c.Request.Context(), apiKey.GroupID, 0)
 	if err != nil {
 		reqLog.Warn("gemini.cached_content.list_accounts_failed", zap.Error(err))
-		googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts support explicit context caching")
+		googleError(c, http.StatusServiceUnavailable, "Explicit context caching is currently unavailable")
 		return
 	}
 
@@ -357,7 +357,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		return
 	}
 	markOpsRoutingCapacityLimited(c)
-	googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts support explicit context caching")
+	googleError(c, http.StatusServiceUnavailable, "Explicit context caching is currently unavailable")
 }
 
 // Match the final account model while preserving visible input for admission.
@@ -673,7 +673,7 @@ func (h *GatewayHandler) acquireGeminiCachedContentAccountSlot(c *gin.Context, r
 	account := selection.Account
 	if selection.WaitPlan == nil {
 		markOpsRoutingCapacityLimited(c)
-		googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts")
+		googleError(c, http.StatusServiceUnavailable, service.ClientFacingUpstreamUnavailableMessage)
 		return nil, false
 	}
 	canWait, err := helper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
@@ -814,7 +814,7 @@ func writeGeminiCachedContentBillingError(c *gin.Context, err error) {
 
 // writeGeminiCachedContentUpstreamError 回写上游错误：缓存不存在统一返回标准 403（各上游形态不同且可能含上游资源 ID）；
 // 账号凭据或权限类错误不是客户端问题，统一改为 502；限流 / 不可用按普通 Gemini 路径处理（透传规则、通用映射），
-// 只有上游网关账号的这类响应反映持有缓存的上游账号状态，原样回写。
+// 上游网关账号保留状态码和普通错误，隐藏上游配额等内部信息。
 func (h *GatewayHandler) writeGeminiCachedContentUpstreamError(c *gin.Context, upErr *service.GeminiCachedContentUpstreamError) {
 	status := upErr.StatusCode
 	message := strings.TrimSpace(extractGoogleErrorMessage(upErr.Body))
@@ -830,6 +830,10 @@ func (h *GatewayHandler) writeGeminiCachedContentUpstreamError(c *gin.Context, u
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		googleError(c, http.StatusBadGateway, "Upstream account rejected the cached content request")
+		return
+	}
+	if service.UpstreamErrorNeedsRedaction(upErr.Body) {
+		googlePlatformError(c, status, service.ClientFacingUpstreamUnavailableMessage)
 		return
 	}
 	if len(upErr.Body) == 0 || !json.Valid(upErr.Body) {
@@ -883,7 +887,7 @@ func mergeAccountIDSets(a, b map[int64]struct{}) map[int64]struct{} {
 }
 
 // handleGeminiCachedContentFailoverExhausted 处理绑定缓存的请求在持有账号上重试耗尽：没有其他账号可换。
-// 上游网关账号的限流 / 不可用响应反映持有缓存的上游账号状态，原样返回供客户端判断；
+// 上游网关保留原始状态码，内部配额和连接信息只写入 Ops。
 // 其余（含官方账号）仍按普通 Gemini 路径处理：透传规则、通用映射。
 func (h *GatewayHandler) handleGeminiCachedContentFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError) {
 	if failoverErr == nil || !failoverErr.BoundUpstreamPassthrough || len(failoverErr.ResponseBody) == 0 || !json.Valid(failoverErr.ResponseBody) {
@@ -891,5 +895,9 @@ func (h *GatewayHandler) handleGeminiCachedContentFailoverExhausted(c *gin.Conte
 		return
 	}
 	service.SetOpsUpstreamError(c, failoverErr.StatusCode, service.ExtractUpstreamErrorMessage(failoverErr.ResponseBody), "")
+	if service.UpstreamErrorNeedsRedaction(failoverErr.ResponseBody) {
+		googlePlatformError(c, failoverErr.StatusCode, service.ClientFacingUpstreamUnavailableMessage)
+		return
+	}
 	c.Data(failoverErr.StatusCode, "application/json", failoverErr.ResponseBody)
 }

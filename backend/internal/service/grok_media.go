@@ -1450,7 +1450,7 @@ func writeGrokMediaErrorResponse(c *gin.Context, statusCode int, errType, messag
 	if code = sanitizeUpstreamErrorMessage(strings.TrimSpace(code)); code != "" {
 		payload["code"] = code
 	}
-	c.JSON(statusCode, gin.H{"error": payload})
+	c.JSON(statusCode, gin.H{"error": clientFacingOpenAIError(payload)})
 }
 
 func writeGrokMediaResponse(c *gin.Context, resp *http.Response, body []byte, filter *responseheaders.CompiledHeaderFilter) {

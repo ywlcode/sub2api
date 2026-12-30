@@ -711,9 +711,9 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if c.restoreToolNames != nil {
 			payload = c.restoreToolNames(payload)
 		}
-		if c.rewriteClientError != nil {
-			payload = c.rewriteClientError(payload)
-		}
+	}
+	if c.rewriteClientError != nil {
+		payload = c.rewriteClientError(payload)
 	}
 	if c.controlCtx != nil {
 		ctx = requestcapture.WithSession(ctx, requestcapture.FromContext(c.controlCtx))
@@ -1140,7 +1140,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		},
 		rewriteClientError: func(payload []byte) []byte {
 			clientPayload, _, _ := rewriteOpenAIForbiddenErrorForClient(c, account, payload, 0)
-			return clientPayload
+			return clientFacingUpstreamFrame(clientPayload)
 		},
 	}
 	// Read/filter and the subsequent upstream write share one relay goroutine.
@@ -1992,7 +1992,7 @@ func openAIWSPassthroughRelayClientClose(exit openaiwsv2.RelayExit, completedTur
 	}
 	var closeErr *OpenAIWSClientCloseError
 	if errors.As(exit.Err, &closeErr) {
-		return closeErr.StatusCode(), closeErr.Reason(), true
+		return closeErr.StatusCode(), ClientFacingUpstreamMessage(closeErr.Reason()), true
 	}
 	var activeTurnTimeoutErr *openAIWSPassthroughActiveTurnTimeoutError
 	if errors.As(exit.Err, &activeTurnTimeoutErr) {

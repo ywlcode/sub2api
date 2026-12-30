@@ -1103,7 +1103,7 @@ func resolveOpenAIWSFallbackErrorResponse(err error) (statusCode int, errType st
 			errType = "upstream_error"
 		}
 	}
-	clientMessage = upstreamMessage
+	clientMessage = ClientFacingUpstreamMessage(upstreamMessage)
 	return statusCode, errType, clientMessage, upstreamMessage, true
 }
 

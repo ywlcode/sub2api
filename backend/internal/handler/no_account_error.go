@@ -58,14 +58,14 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 		return noAccountErrorClassification{
 			Status:  http.StatusTooManyRequests,
 			ErrType: "rate_limit_error",
-			Message: "All eligible OpenAI OAuth accounts are at their per-minute request limit. Please retry after the current minute resets.",
+			Message: "The per-minute request limit has been reached. Please retry after the current minute resets.",
 		}
 	}
 	if errors.Is(err, service.ErrOpenAIRPMUnavailable) {
 		return noAccountErrorClassification{
 			Status:  http.StatusServiceUnavailable,
 			ErrType: "api_error",
-			Message: "OpenAI OAuth RPM protection is temporarily unavailable. Please retry later.",
+			Message: "Service is temporarily unavailable. Please retry later.",
 		}
 	}
 	// A 404 model_not_found fallback is authoritative and must not be downgraded
@@ -93,10 +93,10 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 		blocked, blockedErr := strconv.Atoi(match[3])
 		if poolErr == nil && blockedErr == nil && pool > 0 && pool == blocked {
 			fallback.Code = "image_capability_unavailable"
-			fallback.Message = "No eligible account can serve the requested image-generation tool. For a text-only turn, remove the image tool declaration; otherwise use a group with image-capable accounts."
+			fallback.Message = "The image-generation tool is unavailable. For a text-only turn, remove the image tool declaration."
 			if match[2] == "rate_limited" {
 				fallback.Code = "image_capacity_exhausted"
-				fallback.Message = "All eligible accounts are temporarily rate-limited for the requested image-generation tool. Please retry after image capacity recovers."
+				fallback.Message = "The requested image-generation tool is temporarily rate-limited. Please retry after image capacity recovers."
 			}
 			return fallback
 		}
@@ -112,7 +112,7 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 	return noAccountErrorClassification{
 		Status:  http.StatusTooManyRequests,
 		ErrType: "rate_limit_error",
-		Message: "All available accounts are currently rate-limited. Please retry later.",
+		Message: "Service is currently rate-limited. Please retry later.",
 	}
 }
 
@@ -169,11 +169,11 @@ func classifyNoAccountError(
 	if result.AllModelAccountsRateLimited() {
 		fallback.Code = "model_capacity_exhausted"
 		fallback.RetryAt = result.EarliestRateLimitResetAt
-		fallback.Message = fmt.Sprintf("Accounts supporting model %q are currently rate-limited. Earliest quota reset is %s; availability may recover later.", displayModel, fallback.RetryAt.UTC().Format(time.RFC3339))
+		fallback.Message = fmt.Sprintf("Model %q is currently rate-limited. Retry after %s, availability may recover later.", displayModel, fallback.RetryAt.UTC().Format(time.RFC3339))
 		return fallback
 	}
 	if result.HasAccountsInPool && !result.HasModelSupport {
-		message := fmt.Sprintf("Model %q is not supported by any configured account in this group", displayModel)
+		message := fmt.Sprintf("Model %q is not supported in this group", displayModel)
 		if result.HasRetiredSubscriptionModel {
 			message = fmt.Sprintf("Model %q targets GPT-5.5, which retired from Codex with ChatGPT sign-in on October 14, 2026. Select an available replacement such as GPT-6.1 Sol or GPT-6 Luna, or configure an API-key upstream that supports GPT-5.5.", displayModel)
 		}

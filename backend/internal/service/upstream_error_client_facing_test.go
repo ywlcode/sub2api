@@ -22,7 +22,7 @@ func TestClientFacingUpstreamError_HidesBalanceAndPoolState(t *testing.T) {
 	}
 	for _, message := range cases {
 		kind, got := clientFacingUpstreamError(PlatformAnthropic, "insufficient_quota", message)
-		if got != clientFacingUpstreamUnavailableMessage {
+		if got != ClientFacingUpstreamUnavailableMessage {
 			t.Fatalf("message %q leaked to client as %q", message, got)
 		}
 		if kind != "upstream_error" {
@@ -75,7 +75,7 @@ func TestRedactClientVisibleErrorBody_ReplacesLeakedMessage(t *testing.T) {
 	if err := json.Unmarshal(redacted, &parsed); err != nil {
 		t.Fatalf("redacted body is not valid JSON: %v", err)
 	}
-	if parsed.Error.Message != clientFacingUpstreamUnavailableMessage {
+	if parsed.Error.Message != ClientFacingUpstreamUnavailableMessage {
 		t.Fatalf("message not replaced: %q", parsed.Error.Message)
 	}
 	if parsed.Error.Type != "upstream_error" || parsed.Error.Code != "upstream_error" {
@@ -111,7 +111,7 @@ func TestRedactClientVisibleErrorBody_HandlesPlainText(t *testing.T) {
 	if err := json.Unmarshal(redacted, &parsed); err != nil {
 		t.Fatalf("plain-text redaction is not valid JSON: %v", err)
 	}
-	if parsed.Error.Message != clientFacingUpstreamUnavailableMessage {
+	if parsed.Error.Message != ClientFacingUpstreamUnavailableMessage {
 		t.Fatalf("unexpected message: %q", parsed.Error.Message)
 	}
 }
@@ -130,7 +130,7 @@ func TestRedactClientVisibleErrorBody_StripsUpstreamURLs(t *testing.T) {
 	if err := json.Unmarshal(redacted, &parsed); err != nil {
 		t.Fatalf("redacted body is not valid JSON: %v", err)
 	}
-	if parsed.Error.Message != clientFacingUpstreamUnavailableMessage {
+	if parsed.Error.Message != ClientFacingUpstreamUnavailableMessage {
 		t.Fatalf("upstream address still present: %q", parsed.Error.Message)
 	}
 }

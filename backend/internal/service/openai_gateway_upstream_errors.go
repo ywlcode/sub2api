@@ -857,7 +857,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	case 402:
 		statusCode = http.StatusBadGateway
 		errType = "upstream_error"
-		errMsg = "Upstream payment required: insufficient balance or billing issue"
+		errMsg = ClientFacingUpstreamUnavailableMessage
 	case 403:
 		statusCode = http.StatusBadGateway
 		errType = "upstream_error"
@@ -872,7 +872,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		errMsg = "Upstream request failed"
 	}
 	if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
-		errMsg = upstreamMsg
+		errMsg = ClientFacingUpstreamMessage(upstreamMsg)
 	}
 
 	c.JSON(statusCode, gin.H{
@@ -1055,6 +1055,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
-	writeError(c, resp.StatusCode, errType, upstreamMsg)
+	clientType, clientMsg := clientFacingUpstreamError("", errType, upstreamMsg)
+	writeError(c, resp.StatusCode, clientType, clientMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

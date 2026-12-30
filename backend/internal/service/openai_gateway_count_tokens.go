@@ -51,7 +51,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	body []byte,
 ) error {
 	if account == nil {
-		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
+		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", ClientFacingUpstreamUnavailableMessage)
 		return fmt.Errorf("responses input_tokens: missing account")
 	}
 
@@ -271,7 +271,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	defaultMappedModel string,
 ) error {
 	if account == nil {
-		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
+		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", ClientFacingUpstreamUnavailableMessage)
 		return fmt.Errorf("count_tokens: missing account")
 	}
 

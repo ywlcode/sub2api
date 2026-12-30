@@ -53,10 +53,10 @@ func rewriteOpenAIForbiddenErrorForClient(c *gin.Context, account *Account, payl
 	if !matched {
 		return payload, 0, false
 	}
-	clientPayload := payload
+	clientPayload, _ := redactUpstreamErrorEvent(payload)
 	rewrittenError := false
 	for _, path := range []string{"error", "response.error"} {
-		if !gjson.GetBytes(payload, path).IsObject() {
+		if !gjson.GetBytes(clientPayload, path).IsObject() {
 			continue
 		}
 		var err error

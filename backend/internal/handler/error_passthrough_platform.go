@@ -42,7 +42,7 @@ func matchUpstreamErrorPassthrough(c *gin.Context, rules *service.ErrorPassthrou
 	if !rule.PassthroughCode && rule.ResponseCode != nil {
 		status = *rule.ResponseCode
 	}
-	message := service.ExtractUpstreamErrorMessage(body)
+	message := service.ClientFacingUpstreamMessage(service.ExtractUpstreamErrorMessage(body))
 	if !rule.PassthroughBody && rule.CustomMessage != nil {
 		message = *rule.CustomMessage
 	}

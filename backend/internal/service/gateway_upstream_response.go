@@ -567,7 +567,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		if account.IsBedrock() && isBedrockContentFilterError(resp.StatusCode, body) && upstreamMsg != "" {
 			statusCode = http.StatusBadRequest
 			errType = "invalid_request_error"
-			errMsg = upstreamMsg
+			errMsg = ClientFacingUpstreamMessage(upstreamMsg)
 			break
 		}
 		statusCode = http.StatusBadGateway
@@ -996,7 +996,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		if eventName == "error" {
+		if eventName == "error" || (eventName == "" && gjson.Get(dataLine, "type").String() == "error") {
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 
@@ -1652,7 +1652,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	body = reverseToolNamesIfPresent(c, body)
 
 	// 写入响应
-	c.Data(resp.StatusCode, contentType, body)
+	c.Data(resp.StatusCode, contentType, clientFacingUpstreamJSON(body))
 
 	return &response.Usage, nil
 }

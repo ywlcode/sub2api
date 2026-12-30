@@ -478,7 +478,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if eventType, ok := extractOpenAISSEEventLine(line); ok && eventType == "error" {
 			stagingError = true
 		}
-		if payload, ok := extractOpenAISSEDataLine(line); ok && gjson.Get(payload, "error").IsObject() {
+		if payload, ok := extractOpenAISSEDataLine(line); ok && (gjson.Get(payload, "error").IsObject() || (strings.Contains(payload, `"error"`) && gjson.Get(payload, "type").String() == "error")) {
 			stagingError = true
 		}
 		if stagingError {
@@ -496,7 +496,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				continue
 			}
 			payload := strings.Join(pendingErrorData, "\n")
-			if gjson.Valid(payload) && (gjson.Get(payload, "error").IsObject() || gjson.Get(payload, "type").String() == "error") {
+			if gjson.Valid(payload) && (gjson.Get(payload, "error").IsObject() || (strings.Contains(payload, `"error"`) && gjson.Get(payload, "type").String() == "error")) {
 				requesttiming.Output(timingCtx, false, false, "failed")
 				if u := extractCCStreamUsage(payload); u != nil {
 					mergeOpenAIProtectionUsageEvidence(usage, u)
@@ -521,6 +521,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					}
 				}
 				pendingLines = nil
+				if safe, changed := redactUpstreamErrorEvent([]byte(payload)); changed {
+					setOpsUpstreamError(c, resp.StatusCode, extractOpenAISSEErrorMessage([]byte(payload)), "")
+					pendingErrorLines = []string{"data: " + string(safe) + "\n\n"}
+				}
 				for _, pending := range pendingErrorLines {
 					if _, writeErr := c.Writer.WriteString(pending); writeErr != nil {
 						clientDisconnected = true
@@ -819,6 +823,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		result.UpstreamTerminalEvent = "json"
 		respBody = rewriteCacheBillingClientUsage(billingCtx, respBody, APIProtocolChatCompletions, usage, result)
 	}
+	respBody = clientFacingUpstreamJSON(respBody)
 	c.Writer.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 	c.Writer.WriteHeader(http.StatusOK)
 	_, _ = c.Writer.Write(respBody)

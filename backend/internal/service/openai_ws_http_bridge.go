@@ -418,7 +418,7 @@ func buildOpenAIWSHTTPBridgeErrorEvent(statusCode int, message string, source ..
 		"type":            "error",
 		"sequence_number": 0,
 		"status":          statusCode,
-		"error":           errorBody,
+		"error":           clientFacingOpenAIError(errorBody),
 	}
 	body, err := json.Marshal(event)
 	if err != nil {
@@ -1051,6 +1051,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 			clientMessage = rewritten
 		}
+		clientMessage, _ = redactUpstreamErrorEvent(clientMessage)
 		messages := append(pendingClientMessages, clientMessage)
 		pendingClientMessages = nil
 		pendingClientMessageBytes = 0
@@ -1225,6 +1226,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 				clientMessage = rewritten
 			}
+			clientMessage, _ = redactUpstreamErrorEvent(clientMessage)
 		}
 		if !clientDisconnected && !suppressClientMessage {
 			isKeepalive := eventType == "keepalive"

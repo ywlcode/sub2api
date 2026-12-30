@@ -13,7 +13,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestOpenAIImagesBalanceExhaustionPreservesMachineReadableCause(t *testing.T) {
+func TestOpenAIImagesBalanceExhaustionKeepsCauseInOpsOnly(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, streamStarted := range []bool{false, true} {
 		recorder := httptest.NewRecorder()
@@ -28,11 +28,15 @@ func TestOpenAIImagesBalanceExhaustionPreservesMachineReadableCause(t *testing.T
 		}, streamStarted)
 		require.Equal(t, "23", recorder.Header().Get("Retry-After"))
 
+		require.Equal(t, service.OpenAIImagesInsufficientBalanceMessage, c.GetString(service.OpsUpstreamErrorMessageKey))
+		require.NotContains(t, recorder.Body.String(), service.OpenAIImagesInsufficientBalanceCode)
+		require.NotContains(t, recorder.Body.String(), service.OpenAIImagesInsufficientBalanceMessage)
+		require.Contains(t, recorder.Body.String(), service.ClientFacingUpstreamUnavailableMessage)
 		if streamStarted {
-			require.Contains(t, recorder.Body.String(), `"code":"insufficient_balance"`)
+			require.Contains(t, recorder.Body.String(), `"code":"upstream_error"`)
 		} else {
 			require.Equal(t, http.StatusPaymentRequired, recorder.Code)
-			require.Equal(t, service.OpenAIImagesInsufficientBalanceCode, gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
+			require.Equal(t, "upstream_error", gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
 		}
 	}
 }

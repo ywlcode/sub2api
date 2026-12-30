@@ -735,6 +735,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if rewritten, _, matched := rewriteOpenAIForbiddenErrorForClient(c, account, message, 0); matched {
 			message = rewritten
 		}
+		message = clientFacingUpstreamFrame(message)
 		frame := make([]byte, 0, len(message)+8)
 		frame = append(frame, "data: "...)
 		frame = append(frame, message...)

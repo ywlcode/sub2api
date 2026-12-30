@@ -242,7 +242,7 @@ func TestHandleGeminiCachedContentFailoverExhausted(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "bad key")
 }
 
-func TestWriteGeminiCachedContentUpstreamError_RateLimitMappedUnlessUpstreamGateway(t *testing.T) {
+func TestWriteGeminiCachedContentUpstreamError_HidesProviderQuota(t *testing.T) {
 	h := &GatewayHandler{}
 	apiKey := geminiCachedContentTestAPIKey(service.PlatformGemini)
 	quota := `{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED","details":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}}`
@@ -255,7 +255,14 @@ func TestWriteGeminiCachedContentUpstreamError_RateLimitMappedUnlessUpstreamGate
 	c, rec = newGeminiCachedContentTestContext(http.MethodPost, "/v1beta/cachedContents", apiKey)
 	h.writeGeminiCachedContentUpstreamError(c, &service.GeminiCachedContentUpstreamError{StatusCode: http.StatusTooManyRequests, Body: []byte(quota), UpstreamGateway: true})
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
-	require.JSONEq(t, quota, rec.Body.String(), "上游网关账号的限流反映持有缓存的上游账号状态，原样回写")
+	require.JSONEq(t, `{"error":{"code":429,"message":"Upstream service temporarily unavailable","status":"RESOURCE_EXHAUSTED"}}`, rec.Body.String())
+	require.Equal(t, "You exceeded your current quota", c.GetString(service.OpsUpstreamErrorMessageKey))
+
+	ordinary := `{"error":{"code":429,"message":"Retry after 30 seconds","status":"RESOURCE_EXHAUSTED"}}`
+	c, rec = newGeminiCachedContentTestContext(http.MethodPost, "/v1beta/cachedContents", apiKey)
+	h.writeGeminiCachedContentUpstreamError(c, &service.GeminiCachedContentUpstreamError{StatusCode: http.StatusTooManyRequests, Body: []byte(ordinary), UpstreamGateway: true})
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.JSONEq(t, ordinary, rec.Body.String())
 
 	c, rec = newGeminiCachedContentTestContext(http.MethodPost, "/v1beta/cachedContents", apiKey)
 	h.writeGeminiCachedContentUpstreamError(c, &service.GeminiCachedContentUpstreamError{StatusCode: http.StatusBadRequest, Body: []byte(`{"error":{"code":400,"message":"Cached content is too small","status":"INVALID_ARGUMENT"}}`)})
