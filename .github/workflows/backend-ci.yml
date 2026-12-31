@@ -48,8 +48,8 @@ jobs:
   shell:
     needs: changes
     if: needs.changes.outputs['shell'] == 'true'
-    # The container CLI is mocked, so these macOS checks are architecture-independent.
-    runs-on: macos-15
+    # Keep native stat and plutil while using the Intel pool for the mocked container CLI.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v6
         with:
