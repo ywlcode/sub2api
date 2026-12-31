@@ -106,6 +106,73 @@ func TestOpenAIResponsesCodexPageContextReachesUpstream(t *testing.T) {
 	}
 }
 
+func TestOpenAIResponsesCodexDispatchWithSearchHistory(t *testing.T) {
+	const pair = `{"type":"function_call","name":"lookup","call_id":"call_a","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_a","output":"ok"}`
+	const web = `{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"example"}}`
+	const hosted = `{"type":"tool_search_call","id":"tsc_1","execution":"server","call_id":null,"arguments":{"query":"example"}},` +
+		`{"type":"tool_search_output","id":"tso_1","execution":"server","call_id":null,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`
+	for _, tc := range []struct {
+		name, tool, history, wantType string
+	}{
+		{"web", "create_thread", web, "web_search_call"},
+		{"web follow-up", "send_message_to_thread", web, "web_search_call"},
+		{"hosted pair", "create_thread", hosted, "tool_search_output"},
+		{"hosted without item IDs", "send_message_to_thread", `{"type":"tool_search_call","execution":"server","arguments":{}},{"type":"tool_search_output","execution":"server","tools":[]}`, "tool_search_output"},
+		{"hosted result", "send_message_to_thread", `{"type":"tool_search_output","execution":"server","call_id":null,"tools":[]}`, "tool_search_output"},
+		{"implicit hosted result", "create_thread", `{"type":"tool_search_output","tools":[]}`, "tool_search_output"},
+		{"implicit hosted pair", "create_thread", `{"type":"tool_search_call","arguments":{}},{"type":"tool_search_output","tools":[]}`, "tool_search_output"},
+		{"client missing ID", "create_thread", `{"type":"tool_search_output","execution":"client","tools":[]}`, ""},
+		{"client call missing ID", "create_thread", `{"type":"tool_search_call","execution":"client","arguments":{}}`, ""},
+		{"invalid execution", "create_thread", `{"type":"tool_search_output","execution":false,"tools":[]}`, ""},
+		{"invalid ID", "create_thread", `{"type":"tool_search_output","call_id":42,"tools":[]}`, ""},
+		{"invalid tools", "create_thread", `{"type":"tool_search_output","execution":"server","tools":"bad"}`, ""},
+		{"missing function ID", "create_thread", hosted + `,{"type":"function_call_output","output":"unpaired"}`, ""},
+	} {
+		for _, accountType := range []string{service.AccountTypeAPIKey, service.AccountTypeOAuth} {
+			t.Run(accountType+"/"+tc.name, func(t *testing.T) {
+				upstream := &codexPageContextUpstreamOriginal{}
+				h := newOpenAIResponsesFailoverTestHandler(t, upstream, service.Account{
+					ID: 1, Platform: service.PlatformOpenAI, Type: accountType, Status: service.StatusActive, Schedulable: true,
+					Credentials: map[string]any{"api_key": "fixture", "access_token": "fixture"},
+				})
+				dispatch := `{"type":"function_call_output","namespace":"codex_app","name":"` + tc.tool + `","output":"` + delegationEnvelope + `"}`
+				body := `{"model":"gpt-6.3-astra","stream":true,"input":[` + pair + "," + tc.history + "," + dispatch + `]}`
+				c, rec := newAstraProFailoverContext(t, body)
+				c.Request.Header.Set("User-Agent", "Codex Desktop/0.180.0-alpha.5.1")
+				if tc.wantType == "web_search_call" {
+					// Web search history requires a key that permits opaque context.
+					key, ok := middleware.GetAPIKeyFromContext(c)
+					require.True(t, ok)
+					key.AllowLongContext = true
+				}
+				h.Responses(c)
+				if tc.wantType == "" {
+					require.Equal(t, http.StatusBadRequest, rec.Code)
+					require.Contains(t, rec.Body.String(), "requires call_id")
+					require.Empty(t, upstream.body)
+					return
+				}
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "resp_page_context")
+				input := gjson.GetBytes(upstream.body, "input")
+				require.Equal(t, delegationEnvelope, input.Get(`#(role=="user").content.0.text`).String())
+				require.Equal(t, "ok", input.Get(`#(type=="function_call_output").output`).String())
+				search := input.Get(`#(type=="` + tc.wantType + `")`)
+				require.True(t, search.Exists(), input.Raw)
+				require.Empty(t, search.Get("call_id").String())
+				if tc.wantType == "tool_search_output" {
+					history := gjson.Parse("[" + tc.history + "]")
+					require.JSONEq(t, history.Get(`#(type=="tool_search_output")`).Raw, search.Raw)
+					if call := history.Get(`#(type=="tool_search_call")`); call.Exists() {
+						require.JSONEq(t, call.Raw, input.Get(`#(type=="tool_search_call")`).Raw)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestOpenAIResponses_FunctionCallOutputAfterContextNormalization(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const history = `{"type":"function_call","name":"lookup","call_id":"call_a","arguments":"{}"},` +

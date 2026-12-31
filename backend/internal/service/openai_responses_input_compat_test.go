@@ -97,6 +97,8 @@ func TestWebSocketCompatibilityPreservesNamedDelegation(t *testing.T) {
 					input := []any{}
 					if withHistory {
 						input = append(input,
+							map[string]any{"type": "tool_search_call", "id": "tsc_1", "execution": "server", "call_id": nil, "arguments": map[string]any{"query": "lookup"}},
+							map[string]any{"type": "tool_search_output", "id": "tso_1", "execution": "server", "call_id": nil, "tools": []any{}},
 							map[string]any{"type": "function_call", "call_id": "fc_history", "name": "lookup", "arguments": "{}"},
 							map[string]any{"type": "function_call_output", "call_id": "fc_history", "output": "historical result"},
 						)

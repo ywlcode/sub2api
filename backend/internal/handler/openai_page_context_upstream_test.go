@@ -43,6 +43,7 @@ func TestFunctionCallOutputMixedHistory(t *testing.T) {
 		{"conversation", `"conversation":"conv_example",`, pair + "," + extra, ""},
 		{"empty conversation", `"conversation":null,`, pair + "," + extra, "matching"},
 		{"search call id fallback", "", pair + `,{"type":"tool_search_call","id":"s"},{"type":"tool_search_output","call_id":"s","execution":"client","tools":[]}`, ""},
+		{"server item ID cannot pair", "", pair + `,{"type":"tool_search_call","id":"s","execution":"server","arguments":{}},{"type":"function_call_output","call_id":"s","output":"orphan"}`, "matching"},
 		{"server search", "", pair + `,{"type":"tool_search_output","execution":"server","call_id":null,"tools":[]}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

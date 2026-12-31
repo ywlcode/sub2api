@@ -48,7 +48,7 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 			}
 			continue
 		}
-		if !isCodexToolCallContextItemType(itemType) {
+		if !isCodexToolCallContextItemType(itemType) || IsHostedToolSearchItem(item) {
 			continue
 		}
 		if id := strings.TrimSpace(firstNonEmptyString(item["call_id"], item["id"])); id != "" {
@@ -60,7 +60,7 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 	normalized := make([]any, 0, len(input))
 	for _, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
-		if !ok || !isCodexToolCallOutputItemType(strings.TrimSpace(firstNonEmptyString(item["type"]))) {
+		if !ok || !isCodexToolCallOutputItemType(strings.TrimSpace(firstNonEmptyString(item["type"]))) || IsHostedToolSearchItem(item) {
 			normalized = append(normalized, rawItem)
 			continue
 		}

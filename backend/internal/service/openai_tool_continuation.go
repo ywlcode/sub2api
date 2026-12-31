@@ -57,6 +57,32 @@ func isCodexToolCallOutputItemType(typ string) bool {
 	return false
 }
 
+// IsHostedToolSearchItem identifies native server discovery history without a
+// client pairing ID. An item ID identifies the history entry itself. Require
+// the discovery payload so malformed or client-side results stay on the normal
+// call_id validation path.
+func IsHostedToolSearchItem(item map[string]any) bool {
+	kind, _ := item["type"].(string)
+	if kind != "tool_search_call" && kind != "tool_search_output" {
+		return false
+	}
+	if id := item["call_id"]; id != nil && id != "" {
+		return false
+	}
+	execution, exists := item["execution"]
+	if exists && execution != "server" && execution != "" {
+		return false
+	}
+	if kind == "tool_search_output" {
+		_, ok := item["tools"].([]any)
+		return ok
+	}
+	// Without explicit execution, keep the legacy item-ID fallback for
+	// calls that can still be paired with a client result.
+	_, ok := item["arguments"].(map[string]any)
+	return ok && (execution == "server" || item["id"] == nil)
+}
+
 // NeedsToolContinuation 判定请求是否需要工具调用续链处理。
 // 满足以下任一信号即视为续链：previous_response_id、input 内包含工具输出/item_reference、
 // 或显式声明 tools/tool_choice。
@@ -171,6 +197,9 @@ type toolOutputValidation struct {
 func (v *toolOutputValidation) observe(kind, id, execution string) {
 	id = strings.TrimSpace(id)
 	switch {
+	case kind == "tool_search_call" && execution == "server":
+		// A server discovery item ID cannot pair with a client result.
+		return
 	case isCodexToolCallOutputItemType(kind):
 		// Hosted tool discovery has no client call ID, including the implicit
 		// server form accepted by native Responses providers.
@@ -243,7 +272,11 @@ func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValid
 			if strings.TrimSpace(id) == "" {
 				id = item.Get("id").Str
 			}
-			validation.observe(kind, id, "")
+			execution := ""
+			if kind == "tool_search_call" {
+				execution = item.Get("execution").Str
+			}
+			validation.observe(kind, id, execution)
 		}
 		return true
 	})

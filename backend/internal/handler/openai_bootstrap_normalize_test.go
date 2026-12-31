@@ -15,6 +15,7 @@ func bootstrapDifferentialSeeds() [][]byte {
 	delegation := `{"type":"function_call_output","namespace":"codex_tui","name":"create_thread","output":"` + delegationEnvelope + `"}`
 	history := `{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"done"}`
 	seeds := [][]byte{nil, []byte(`null`), []byte(`{`), []byte(`{"input":"ordinary"}`), []byte(`{"input":[{"role":"user","content":"function_call_output"}]}`)}
+	seeds = append(seeds, []byte(`{"input":[{"type":"tool_search_output","execution":"server","call_id":null,"tools":[]},`+auto+","+delegation+`]}`))
 	for _, items := range []string{auto, delegation, auto + "," + delegation, delegation + "," + auto, history + "," + auto, history + "," + delegation, `{"type":"item_reference","id":"anchor"},` + delegation} {
 		for _, prefix := range []string{``, `"previous_response_id":"resp_1",`, `"previous_response_id":null,`, `"large_number":9007199254740993,`, `"ambiguous":1,"ambiguous":2,`} {
 			raw := []byte(`{` + prefix + `"input":[` + items + `]}`)

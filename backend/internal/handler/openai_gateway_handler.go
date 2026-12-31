@@ -2355,7 +2355,7 @@ func normalizeCodexBootstrapObject(request map[string]any, isCandidate func(map[
 			if strings.TrimSpace(stringField(item, "id")) == "" {
 				return false
 			}
-		case isResponsesServerSideCallType(typ):
+		case isResponsesServerSideCallType(typ), service.IsHostedToolSearchItem(item):
 			continue
 		case typ == "tool_search_call" && strings.TrimSpace(stringField(item, "id")) != "":
 			continue
